@@ -604,6 +604,16 @@ namespace SimsOnlineServerHost
             d["MP_OUTFIT_SIG"] = HandleMpOutfitSig;          // CAS online: the keys of every outfit of a Sim, per category
             d["MP_OUTFIT_GET"] = HandleMpOutfitGet;          // CAS online: a category's outfits as recipes (parts, presets, colours, morphs)
             d["MP_OUTFIT_SET"] = HandleMpOutfitSet;          // CAS online: rebuild recipes with SimBuilder and replace a category's outfits
+            d["MP_BUILD_ALLOW"] = HandleMpBuildAllow;        // build/buy online: 1 = this player may enter build/buy mode (nobody else is building)
+            d["MP_FUNDS"] = HandleMpFunds;                    // family funds online: a household's funds
+            d["MP_FUNDS_ADD"] = HandleMpFundsAdd;            // family funds online: apply another game's difference
+            d["MP_BUILD_DIAG"] = HandleMpBuildDiag;          // diagnosis: why a mode switch does not happen
+            d["MP_BUILD_STATE"] = HandleMpBuildState;        // build/buy online: mode, number of finished sessions, whether the lot changed
+            d["MP_LOT_OBJECTS"] = HandleMpLotObjects;        // build/buy online: every object of a lot (id, type, position)
+            d["MP_LOT_TEST_REMOVE"] = HandleMpLotTestRemove; // test: delete one object of a type, like buy mode would
+            d["MP_LOT_INFO"] = HandleMpLotInfo;              // build/buy online: a lot's objects and worth, to compare games
+            d["MP_LOT_EXPORT"] = HandleMpLotExport;          // build/buy online: the game's own lot export (walls, floors, objects, styles)
+            d["MP_LOT_IMPORT"] = HandleMpLotImport;          // build/buy online: the game's own lot import onto an existing lot
             d["MP_OUTFIT_WEAR"] = HandleMpOutfitWear;        // CAS online: put a Sim in the outfit its owner is wearing
             d["MP_OUTFIT_STAGE"] = HandleMpOutfitStage;      // CAS online: a recipe's hex, in pieces (a bridge frame is 4080 bytes)
             d["MP_OUTFIT_TEST"] = HandleMpOutfitTest;        // test: change a Sim's hair colour in a category the way CAS would
@@ -18783,16 +18793,28 @@ namespace SimsOnlineServerHost
                         sEnableBuildField = typeof(InWorldState).GetField("mEnableBuildMode", BindingFlags.NonPublic | BindingFlags.Instance);
                     }
 
-                    if ((sEnableBuyField != null && (bool)sEnableBuyField.GetValue(inWorld))
-                        || (sEnableBuildField != null && (bool)sEnableBuildField.GetValue(inWorld)))
+                    if (!sMpBuildAllowed)
                     {
-                        inWorld.EnableBuyMode = false;
-                        inWorld.EnableBuildMode = false;
+                        if ((sEnableBuyField != null && (bool)sEnableBuyField.GetValue(inWorld))
+                            || (sEnableBuildField != null && (bool)sEnableBuildField.GetValue(inWorld)))
+                        {
+                            inWorld.EnableBuyMode = false;
+                            inWorld.EnableBuildMode = false;
+                            sMpBuildButtonsOff = true;
+                        }
+                    }
+                    else if (sMpBuildButtonsOff)
+                    {
+                        // Build/buy online is on again: give the buttons back (only the ones we switched off).
+                        inWorld.EnableBuyMode = true;
+                        inWorld.EnableBuildMode = true;
+                        sMpBuildButtonsOff = false;
                     }
                 }
 
-                InWorldState.SubState state = GameStates.GetCurrentSubState();
-                if (state == InWorldState.SubState.BuildMode || state == InWorldState.SubState.BuyMode
+                InWorldState.SubState state = MpCurrentSubState();
+                TrackBuildState(state);
+                if ((!sMpBuildAllowed && (state == InWorldState.SubState.BuildMode || state == InWorldState.SubState.BuyMode))
                     || state == InWorldState.SubState.EditTown || state == InWorldState.SubState.BlueprintMode)
                 {
                     GameStates.TransitionToLiveMode();
@@ -18852,10 +18874,24 @@ namespace SimsOnlineServerHost
         private static void HandleMpTestRules(BridgeCommand command)
         {
             string what = command.Parts.Length > 2 ? command.Parts[2] : string.Empty;
+            if (what == "edit")
+            {
+                sBuildHadEdits = sBuildWasBuilding; // test: as if the player edited the lot (the engine's undo event only fires from the real UI)
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "edits=" + (sBuildHadEdits ? "1" : "0")));
+                return;
+            }
+
+            if (what == "live")
+            {
+                GameStates.TransitionToLiveMode();
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "state=" + MpCurrentSubState().ToString()));
+                return;
+            }
+
             if (what == "buy")
             {
                 GameStates.TransitionToBuyMode();
-                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "state=" + GameStates.GetCurrentSubState().ToString()));
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "state=" + MpCurrentSubState().ToString()));
                 return;
             }
 
@@ -18864,7 +18900,7 @@ namespace SimsOnlineServerHost
                 InWorldState iw = GetInWorldState();
                 string flags = iw != null && sEnableBuyField != null
                     ? ";buyEnabled=" + sEnableBuyField.GetValue(iw).ToString() + ";buildEnabled=" + sEnableBuildField.GetValue(iw).ToString() : ";flags=?";
-                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "state=" + GameStates.GetCurrentSubState().ToString() + flags
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "state=" + MpCurrentSubState().ToString() + flags
                     + ";agingStopped=" + sMpGuardAgingStopped.ToString(CultureInfo.InvariantCulture)
                     + ";pregnancyCleared=" + sMpGuardPregnancyCleared.ToString(CultureInfo.InvariantCulture)
                     + ";fed=" + sMpGuardFed.ToString(CultureInfo.InvariantCulture)
@@ -19514,6 +19550,484 @@ namespace SimsOnlineServerHost
             Sim active = Sim.ActiveActor;
             ulong desc = active != null && active.SimDescription != null ? active.SimDescription.SimDescriptionId : 0;
             SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "desc=" + desc.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        // --- Build/Buy online: the lot as a snapshot ----------------------------------------------------------------
+        // Walls, floors, roofs and terrain are native data, not C# objects, so they cannot be listed and copied one by
+        // one. The game can export a lot's whole content to its export bin (what "save lot to library" does: walls,
+        // floors, objects and the custom patterns of Create a Style) and import it onto a lot (BinCommon.PlaceLotContents:
+        // Sims are moved off the lot, the lot is bulldozed, the content is imported).
+        private static Lot MpLotById(string text)
+        {
+            ulong id = ulong.Parse(text, CultureInfo.InvariantCulture);
+            if (id == 0)
+            {
+                Household home = Household.ActiveHousehold;
+                return home == null ? null : home.LotHome;
+            }
+
+            return LotManager.GetLot(id);
+        }
+
+        private static string MpLotReport(Lot lot)
+        {
+            int objects = 0;
+            foreach (GameObject obj in lot.GetObjects<GameObject>())
+            {
+                objects++;
+            }
+
+            return "lot=" + lot.LotId.ToString(CultureInfo.InvariantCulture) + ";objects=" + objects.ToString(CultureInfo.InvariantCulture)
+                + ";worth=" + World.GetLotWorth(lot.LotId).ToString(CultureInfo.InvariantCulture)
+                + ";empty=" + World.GetEmptyLotWorth(lot.LotId).ToString(CultureInfo.InvariantCulture);
+        }
+
+        // MP_LOT_INFO|corr|lotId (0 = the active household's home lot)
+        private static void HandleMpLotInfo(BridgeCommand command)
+        {
+            Lot lot = command.Parts.Length > 2 ? MpLotById(command.Parts[2]) : null;
+            if (lot == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_LOT_INFO: lot not found."));
+                return;
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", MpLotReport(lot)));
+        }
+
+        // The game's own lot routines yield (Simulator.Sleep), and a yield cannot cross a reflection Invoke ("Attempting to
+        // yield in a non-yielding context"). A delegate is an ordinary managed call, so these are called through delegates.
+        private delegate bool MpPlaceLotContentsDelegate(Lot lot, ulong lotContentsId, ref LotRotationAngle angle, ref LotPosition position, bool showProcessingDialog, bool forceBulldozeSpawners);
+        private delegate System.Collections.Generic.List<Sim> MpKickSimsDelegate(Lot lot, bool moveToNearbyPos);
+        private delegate void MpPlaceSimDelegate(Sim sim, Lot lot, ref Vector3 offsetHint);
+
+        // --- Build/Buy online: one builder at a time, the lot is exported when they leave the mode --------------------
+        // The app tells the mod whether building is allowed (nobody else is building) and watches the mode: when the
+        // player leaves build or buy mode with changes, the app exports the lot and the other games import it.
+        private static bool sMpBuildAllowed;
+        private static bool sMpBuildButtonsOff;
+        private static bool sBuildWasBuilding;
+        private static InWorldState.SubState sBuildKind;
+        private static string sBuildEntrySig = string.Empty;
+        private static ulong sBuildEntryLot;
+        private static int sBuildSessions;
+        private static bool sBuildChanged;
+        private static ulong sBuildLastLot;
+
+        private static void HandleMpBuildAllow(BridgeCommand command)
+        {
+            sMpBuildAllowed = command.Parts.Length > 2 && command.Parts[2] == "1";
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "buildAllowed=" + (sMpBuildAllowed ? "1" : "0")));
+        }
+
+        // What the lot looks like: its worth, how many objects, and where they are. Equal before and after = nothing changed.
+        private static string MpLotSignature(Lot lot)
+        {
+            long hash = 0;
+            int count = 0;
+            foreach (GameObject obj in lot.GetObjects<GameObject>())
+            {
+                count++;
+                Vector3 p = obj.Position;
+                hash += (long)obj.GetType().Name.Length * 31 + (long)(p.x * 100f) * 7 + (long)(p.y * 100f) * 13 + (long)(p.z * 100f) * 17;
+            }
+
+            return World.GetLotWorth(lot.LotId).ToString(CultureInfo.InvariantCulture) + ":" + count.ToString(CultureInfo.InvariantCulture) + ":" + hash.ToString(CultureInfo.InvariantCulture);
+        }
+
+        // The engine calls this every time the player edits the lot in build or buy mode (the length of its undo list
+        // changes): the one reliable sign that something was really built, bought, moved or deleted. Sims and objects keep
+        // moving on their own meanwhile, so comparing the lot before and after gives false alarms.
+        private static bool sUndoHooked;
+        private static bool sBuildHadEdits;
+
+        private static void MpOnUndoRedoChanged(object sender, EventArgs args)
+        {
+            uint undoLen;
+            if (args != null && uint.TryParse(MpReadMember(args, "UndoListLen"), out undoLen) && undoLen > 0 && sBuildWasBuilding)
+            {
+                sBuildHadEdits = true;
+            }
+        }
+
+        private static void HookUndoEvent()
+        {
+            if (sUndoHooked)
+            {
+                return;
+            }
+
+            sUndoHooked = true;
+            World.OnUndoRedoStateChangeCallback = (EventHandler)Delegate.Combine(World.OnUndoRedoStateChangeCallback, new EventHandler(MpOnUndoRedoChanged));
+        }
+
+        private static void TrackBuildState(InWorldState.SubState state)
+        {
+            HookUndoEvent();
+            bool building = state == InWorldState.SubState.BuildMode || state == InWorldState.SubState.BuyMode;
+            if (building && !sBuildWasBuilding)
+            {
+                sBuildHadEdits = false;
+                Household home = Household.ActiveHousehold;
+                Lot lot = home == null ? null : home.LotHome;
+                sBuildKind = state;
+                sBuildEntryLot = lot == null ? 0 : lot.LotId;
+                sBuildEntrySig = lot == null ? string.Empty : MpLotSignature(lot);
+            }
+            else if (!building && sBuildWasBuilding)
+            {
+                Lot lot = sBuildEntryLot == 0 ? null : LotManager.GetLot(sBuildEntryLot);
+                sBuildChanged = sBuildHadEdits;
+                sBuildLastLot = sBuildEntryLot;
+                sBuildSessions++;
+            }
+
+            sBuildWasBuilding = building;
+        }
+
+        // MP_BUILD_DIAG|corr: why the game does not switch to buy mode (the fields GotoBuyMode looks at).
+        private static void HandleMpBuildDiag(BridgeCommand command)
+        {
+            StringBuilder sb = new StringBuilder();
+            try
+            {
+                InWorldState inWorld = GetInWorldState();
+                FieldInfo single = typeof(GameStates).GetField("sSingleton", BindingFlags.NonPublic | BindingFlags.Static);
+                object states = single != null ? single.GetValue(null) : null;
+                FieldInfo topMachine = typeof(GameStates).GetField("mStateMachine", BindingFlags.NonPublic | BindingFlags.Instance);
+                object top = topMachine != null && states != null ? topMachine.GetValue(states) : null;
+                sb.Append("topCur=").Append(MpReadMember(top, "CurStateId")).Append(";topPending=").Append(MpReadMember(top, "PendingStateId"));
+                FieldInfo subMachine = typeof(InWorldState).GetField("mStateMachine", BindingFlags.NonPublic | BindingFlags.Instance);
+                object sub = subMachine != null && inWorld != null ? subMachine.GetValue(inWorld) : null;
+                sb.Append(";subCur=").Append(MpReadMember(sub, "CurStateId")).Append(";subPending=").Append(MpReadMember(sub, "PendingStateId"));
+                FieldInfo dlg = typeof(InWorldState).GetField("sStateChangeDialogUp", BindingFlags.NonPublic | BindingFlags.Static);
+                sb.Append(";dialogUp=").Append(dlg == null ? "?" : dlg.GetValue(null));
+                sb.Append(";mQuitting=").Append(MpReadMember(null, "?"));
+            }
+            catch (Exception e)
+            {
+                sb.Append(";erro=").Append(e.GetType().Name).Append(':').Append(e.Message);
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", sb.ToString()));
+        }
+
+        // GameStates.GetCurrentSubState() returns the state to RETURN to (live mode), not the one the game is in.
+        // The real current sub-state is the id in the in-world state machine.
+        private static InWorldState.SubState MpCurrentSubState()
+        {
+            try
+            {
+                InWorldState inWorld = GetInWorldState();
+                FieldInfo subMachine = typeof(InWorldState).GetField("mStateMachine", BindingFlags.NonPublic | BindingFlags.Instance);
+                object sub = inWorld != null && subMachine != null ? subMachine.GetValue(inWorld) : null;
+                int id;
+                if (sub != null && int.TryParse(MpReadMember(sub, "CurStateId"), out id))
+                {
+                    return (InWorldState.SubState)id;
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            return GameStates.GetCurrentSubState();
+        }
+
+        private static string MpReadMember(object target, string name)
+        {
+            if (target == null)
+            {
+                return "null";
+            }
+
+            const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            PropertyInfo prop = target.GetType().GetProperty(name, all);
+            if (prop != null)
+            {
+                return Convert.ToString(prop.GetValue(target, null), CultureInfo.InvariantCulture);
+            }
+
+            FieldInfo field = target.GetType().GetField(name, all);
+            return field == null ? "?" : Convert.ToString(field.GetValue(target), CultureInfo.InvariantCulture);
+        }
+
+        // --- Family funds online: the money of a household is kept equal by sending DIFFERENCES --------------------------
+        private static Household MpHouseholdById(string text)
+        {
+            ulong id = ulong.Parse(text, CultureInfo.InvariantCulture);
+            if (id == 0)
+            {
+                return Household.ActiveHousehold;
+            }
+
+            foreach (Household h in Household.sHouseholdList)
+            {
+                if (h != null && h.HouseholdId == id)
+                {
+                    return h;
+                }
+            }
+
+            return null;
+        }
+
+        // MP_FUNDS|corr|householdId (0 = the active household)
+        private static void HandleMpFunds(BridgeCommand command)
+        {
+            Household h = command.Parts.Length > 2 ? MpHouseholdById(command.Parts[2]) : null;
+            if (h == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_FUNDS: household not found."));
+                return;
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "funds=" + h.FamilyFunds.ToString(CultureInfo.InvariantCulture)
+                + ";household=" + h.HouseholdId.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        // MP_FUNDS_ADD|corr|householdId|delta: another game's spending or earnings, applied here (no "money" events).
+        private static void HandleMpFundsAdd(BridgeCommand command)
+        {
+            Household h = command.Parts.Length > 3 ? MpHouseholdById(command.Parts[2]) : null;
+            if (h == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_FUNDS_ADD: household not found."));
+                return;
+            }
+
+            int delta = int.Parse(command.Parts[3], CultureInfo.InvariantCulture);
+            h.SetFamilyFunds(h.FamilyFunds + delta, false);
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "funds=" + h.FamilyFunds.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        // MP_BUILD_STATE|corr: "state=..;building=0/1;sessions=N;changed=0/1;lot=id"
+        private static void HandleMpBuildState(BridgeCommand command)
+        {
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "state=" + MpCurrentSubState().ToString()
+                + ";building=" + (sBuildWasBuilding ? "1" : "0") + ";sessions=" + sBuildSessions.ToString(CultureInfo.InvariantCulture)
+                + ";changed=" + (sBuildChanged ? "1" : "0") + ";lot=" + sBuildLastLot.ToString(CultureInfo.InvariantCulture)
+                + ";homeLot=" + (Household.ActiveHousehold != null && Household.ActiveHousehold.LotHome != null ? Household.ActiveHousehold.LotHome.LotId.ToString(CultureInfo.InvariantCulture) : "0")));
+        }
+
+        // MP_LOT_OBJECTS|corr|lotId: "id,Type,x,y,z;..." for every object on the lot (the app pairs two games' lists by
+        // type and position, because an imported lot gets new object ids in each game).
+        private static void HandleMpLotObjects(BridgeCommand command)
+        {
+            Lot lot = command.Parts.Length > 2 ? MpLotById(command.Parts[2]) : null;
+            if (lot == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_LOT_OBJECTS: lot not found."));
+                return;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            foreach (GameObject obj in lot.GetObjects<GameObject>())
+            {
+                if (obj is Sim)
+                {
+                    continue;
+                }
+
+                Vector3 p = obj.Position;
+                sb.Append(obj.ObjectId.Value.ToString(CultureInfo.InvariantCulture)).Append(',').Append(obj.GetType().Name).Append(',')
+                    .Append(p.x.ToString("0.##", CultureInfo.InvariantCulture)).Append(',').Append(p.y.ToString("0.##", CultureInfo.InvariantCulture)).Append(',')
+                    .Append(p.z.ToString("0.##", CultureInfo.InvariantCulture)).Append(';');
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", sb.Length == 0 ? "-" : sb.ToString()));
+        }
+
+        // MP_LOT_TEST_REMOVE|corr|typeText: test helper, like deleting an object in buy mode.
+        private static void HandleMpLotTestRemove(BridgeCommand command)
+        {
+            Household home = Household.ActiveHousehold;
+            Lot lot = home == null ? null : home.LotHome;
+            string text = command.Parts.Length > 2 ? command.Parts[2] : string.Empty;
+            if (lot != null && text.Length > 0)
+            {
+                foreach (GameObject obj in lot.GetObjects<GameObject>())
+                {
+                    if (!(obj is Sim) && obj.GetType().Name.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        string name = obj.GetType().Name;
+                        obj.Destroy();
+                        SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "removed=" + name));
+                        return;
+                    }
+                }
+            }
+
+            SendLine(BridgeCodec.Error(command.CorrelationId, "MP_LOT_TEST_REMOVE: nothing matched."));
+        }
+
+        private sealed class MpLotJob
+        {
+            private readonly string mCorr;
+            private readonly string mKind;
+            private readonly string mLot;
+            private readonly string mName;
+            private readonly bool mDirect;
+
+            public MpLotJob(string corr, string kind, string lot, string name, bool direct)
+            {
+                mDirect = direct;
+                mCorr = corr;
+                mKind = kind;
+                mLot = lot;
+                mName = name;
+            }
+
+            public void Run()
+            {
+                try
+                {
+                    Lot lot = MpLotById(mLot);
+                    if (lot == null)
+                    {
+                        SendLine(BridgeCodec.Error(mCorr, mKind + ": lot not found."));
+                        return;
+                    }
+
+                    int start = System.Environment.TickCount;
+                    if (mKind == "MP_LOT_EXPORT")
+                    {
+                        ulong content = DownloadContent.StoreLotContents((IExportableContent)lot, lot.LotId);
+                        if (content == 0)
+                        {
+                            SendLine(BridgeCodec.Error(mCorr, "MP_LOT_EXPORT: the game would not store the lot."));
+                            return;
+                        }
+
+                        string name = DownloadContent.ExportLotContentsToExportBin(content);
+                        SendLine(BridgeCodec.SimStatusProbe(mCorr, "ok", "content=" + content.ToString(CultureInfo.InvariantCulture)
+                            + ";name=" + (name == null ? "-" : name) + ";ms=" + (System.Environment.TickCount - start).ToString(CultureInfo.InvariantCulture) + ";" + MpLotReport(lot)));
+                    }
+                    else
+                    {
+                        ulong oldId = 0;
+                        ulong content = DownloadContent.ImportLotContentsFromExportBin(mName, ref oldId);
+                        if (content == 0)
+                        {
+                            SendLine(BridgeCodec.Error(mCorr, "MP_LOT_IMPORT: the game found nothing to import as \"" + mName + "\"."));
+                            return;
+                        }
+
+                        // BinCommon is internal to the game's assembly: called by reflection.
+                        Type binCommon = typeof(Lot).Assembly.GetType("Sims3.Gameplay.BinCommon");
+                        MethodInfo place = binCommon == null ? null : binCommon.GetMethod("PlaceLotContents", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                        if (place == null)
+                        {
+                            SendLine(BridgeCodec.Error(mCorr, "MP_LOT_IMPORT: BinCommon.PlaceLotContents not found."));
+                            return;
+                        }
+
+                        bool placed;
+                        string kicked = "-";
+                        if (mDirect)
+                        {
+                            // The game's own steps one by one: Sims off the lot, bulldoze, import, Sims back.
+                            MethodInfo kick = binCommon.GetMethod("KickSimsOffLot", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                            MethodInfo putBack = binCommon.GetMethod("PlaceSimOnLot", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                            MpKickSimsDelegate kickDelegate = kick == null ? null : (MpKickSimsDelegate)Delegate.CreateDelegate(typeof(MpKickSimsDelegate), kick);
+                            MpPlaceSimDelegate putBackDelegate = putBack == null ? null : (MpPlaceSimDelegate)Delegate.CreateDelegate(typeof(MpPlaceSimDelegate), putBack);
+                            System.Collections.Generic.List<Sim> moved = kickDelegate == null ? null : kickDelegate(lot, true);
+                            lot.Bulldoze(false, false, false, false);
+                            LotRotationAngle angle = LotRotationAngle.kLotRotateNone;
+                            LotPosition position = LotPosition.kLotPositionCenter;
+                            placed = DownloadContent.ImportLotContents(content, (IExportableContent)lot, lot.LotId, ref angle, ref position);
+                            int back = 0;
+                            if (moved != null && putBackDelegate != null)
+                            {
+                                Vector3 hint = Vector3.Invalid;
+                                foreach (Sim sim in moved)
+                                {
+                                    putBackDelegate(sim, lot, ref hint);
+                                    back++;
+                                }
+                            }
+
+                            kicked = (moved == null ? 0 : moved.Count).ToString(CultureInfo.InvariantCulture) + "/" + back.ToString(CultureInfo.InvariantCulture);
+                        }
+                        else
+                        {
+                            // The game moves every Sim off the lot to import: remember where each one stood and put it back.
+                            System.Collections.Generic.List<Sim> onLot = lot.GetAllActors();
+                            System.Collections.Generic.List<Sim> staying = new System.Collections.Generic.List<Sim>();
+                            System.Collections.Generic.List<Vector3> stayingAt = new System.Collections.Generic.List<Vector3>();
+                            for (int i = 0; onLot != null && i < onLot.Count; i++)
+                            {
+                                staying.Add(onLot[i]);
+                                stayingAt.Add(onLot[i].Position);
+                            }
+
+                            MpPlaceLotContentsDelegate placer = (MpPlaceLotContentsDelegate)Delegate.CreateDelegate(typeof(MpPlaceLotContentsDelegate), place);
+                            LotRotationAngle gameAngle = LotRotationAngle.kLotRotateNone;
+                            LotPosition gamePosition = LotPosition.kLotPositionCenter;
+                            placed = placer(lot, content, ref gameAngle, ref gamePosition, false, false);
+                            int restored = 0;
+                            for (int i = 0; i < staying.Count; i++)
+                            {
+                                try
+                                {
+                                    if (staying[i].InteractionQueue != null)
+                                    {
+                                        staying[i].InteractionQueue.CancelAllInteractions();
+                                    }
+
+                                    staying[i].SetPosition(stayingAt[i]);
+                                    staying[i].AttemptToPutInSafeLocation(false);
+                                    restored++;
+                                }
+                                catch (Exception)
+                                {
+                                    SwallowedErrors.Note();
+                                }
+                            }
+
+                            kicked = staying.Count.ToString(CultureInfo.InvariantCulture) + "/" + restored.ToString(CultureInfo.InvariantCulture);
+                        }
+                        SendLine(BridgeCodec.SimStatusProbe(mCorr, "ok", "placed=" + (placed ? "1" : "0") + ";simsMovedBack=" + kicked + ";content=" + content.ToString(CultureInfo.InvariantCulture)
+                            + ";ms=" + (System.Environment.TickCount - start).ToString(CultureInfo.InvariantCulture) + ";" + MpLotReport(lot)));
+                    }
+                }
+                catch (Exception e)
+                {
+                    // A reflection call hides the real error one level down.
+                    Exception inner = e;
+                    while (inner.InnerException != null)
+                    {
+                        inner = inner.InnerException;
+                    }
+
+                    string where = inner.StackTrace == null ? string.Empty : inner.StackTrace.Replace((char)13, ' ').Replace((char)10, ' ');
+                    if (where.Length > 420)
+                    {
+                        where = where.Substring(0, 420);
+                    }
+
+                    SendLine(BridgeCodec.Error(mCorr, mKind + ": " + inner.GetType().Name + ": " + inner.Message + " @ " + where));
+                }
+            }
+        }
+
+        // MP_LOT_EXPORT|corr|lotId
+        private static void HandleMpLotExport(BridgeCommand command)
+        {
+            Simulator.AddObject(new OneShotFunctionTask(new Function(new MpLotJob(command.CorrelationId, "MP_LOT_EXPORT", command.Parts.Length > 2 ? command.Parts[2] : "0", null, false).Run)));
+        }
+
+        // MP_LOT_IMPORT|corr|lotId|packageName
+        private static void HandleMpLotImport(BridgeCommand command)
+        {
+            if (command.Parts.Length < 4)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_LOT_IMPORT: lot id and package name are required."));
+                return;
+            }
+
+            Simulator.AddObject(new OneShotFunctionTask(new Function(new MpLotJob(command.CorrelationId, "MP_LOT_IMPORT", command.Parts[2], OutfitUnhex(command.Parts[3]), command.Parts.Length > 4 && command.Parts[4] == "direct").Run)));
         }
 
         // --- CAS online: "Plan Outfit" (dresser) and "Change Appearance" (mirror) -------------------------------------
