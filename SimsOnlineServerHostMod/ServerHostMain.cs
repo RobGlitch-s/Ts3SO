@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -203,10 +203,13 @@ namespace SimsOnlineServerHost
             // acquire while the world loads (installed later, their transitions never reached clients).
             try
             {
-                SacsRecorder.Install();
-                SlotsRecorder.Install();
-                SacsRecorder.DescribeObject = new SacsRecorder.ObjectDescriber(DescribeStreamObject);
-                sPresentationModuleStart = PresentationModules.StartPackaged();
+                if (!kRecordersOff)
+                {
+                    SacsRecorder.Install();
+                    SlotsRecorder.Install();
+                    SacsRecorder.DescribeObject = new SacsRecorder.ObjectDescriber(DescribeStreamObject);
+                    sPresentationModuleStart = PresentationModules.StartPackaged();
+                }
             }
             catch (Exception)
             {
@@ -370,7 +373,12 @@ namespace SimsOnlineServerHost
                 PollClaimedSimInteractionEmit();  // emit claimed-Sim AUTONOMOUS interactions to the mirror
                 PollUnclaimedRoutingEmit();       // emit UNCLAIMED tier-1 townie AUTONOMOUS routing to the mirror
                 PollClientInputInterception();
+                PollMpNoAutoSpeed();   // before the watchdog: the game's own "everyone asleep" fast-forward is no speed pick
                 PollSpeedWatchdog();
+                PollMpTimeLock();
+                PollMpNpcBlock();
+                PollMpModeBlock();
+                PollMpFamilyGuard();
                 PollClientPendingPositionApplies();
                 // restore the discovery beacon when the controller has gone away so a
                 // restarted controller can re-find the buffer (self-guarded staleness checks).
@@ -579,6 +587,43 @@ namespace SimsOnlineServerHost
             d["PING"] = HandlePing;
             d["NOTIFY"] = HandleNotify;
             d["NOTICES"] = HandleNotices;                    // the notices this game showed (scenario asserts)
+
+            // --- Per-player-lot model (PLANO-ONLINE-TS3.md): every player's own game, a bridge-only server ---
+            d["MP_PLAYER"] = HandleMpPlayer;                 // this game is a human player's: keep its dialogs
+            d["MP_STATUS"] = HandleMpStatus;                 // position + running interaction of a few Sims, by description id
+            d["MP_SET_POSITION"] = HandleMpSetPosition;      // correct a puppet Sim's position (any role)
+            d["MP_MENU"] = HandleMpMenu;                     // the pie menu entries an actor has on a target (tests, tools)
+            d["MP_SOCIAL"] = HandleMpSocial;                 // start a social by its action key (another player's pick)
+            d["MP_CLOCK"] = HandleMpClock;                   // this game's minute of the week (clock sync)
+            d["MP_GREET"] = HandleMpGreet;                   // let another player's Sim into a lot (as if invited in)
+            d["MP_HOST_INVITE"] = HandleMpHostInvite;
+            d["MP_CENSUS"] = HandleMpCensus;
+            d["MP_CLEAR"] = HandleMpClear;
+            d["MP_SELECTED"] = HandleMpSelected;             // which Sim the player has selected (description id)
+            d["MP_CAS_ALLOW"] = HandleMpCasAllow;            // CAS online: let "Plan Outfit" / "Change Appearance" run (0 = block them again)
+            d["MP_OUTFIT_SIG"] = HandleMpOutfitSig;          // CAS online: the keys of every outfit of a Sim, per category
+            d["MP_OUTFIT_GET"] = HandleMpOutfitGet;          // CAS online: a category's outfits as recipes (parts, presets, colours, morphs)
+            d["MP_OUTFIT_SET"] = HandleMpOutfitSet;          // CAS online: rebuild recipes with SimBuilder and replace a category's outfits
+            d["MP_OUTFIT_WEAR"] = HandleMpOutfitWear;        // CAS online: put a Sim in the outfit its owner is wearing
+            d["MP_OUTFIT_STAGE"] = HandleMpOutfitStage;      // CAS online: a recipe's hex, in pieces (a bridge frame is 4080 bytes)
+            d["MP_OUTFIT_TEST"] = HandleMpOutfitTest;        // test: change a Sim's hair colour in a category the way CAS would
+            d["MP_MATCH"] = HandleMpMatch;                   // the object here that stands for one made in play in another game
+            d["MP_QUALITY"] = HandleMpQuality;               // give a dish the quality it got in its owner's game
+            d["MP_DEVICES"] = HandleMpDevices;               // TVs and stereos of the active home: on/off
+            d["MP_DEVICE"] = HandleMpDevice;                 // turn one on or off
+            d["MP_FINISHCOOK"] = HandleMpFinishCook;
+            d["MP_SEATEAT"] = HandleMpSeatEat;
+            d["MP_PLACEEAT"] = HandleMpPlaceEat;
+            d["MP_DROPDISH"] = HandleMpDropDish;
+            d["MP_NOFIRE"] = HandleMpNoFire;
+            d["MP_FIRES"] = HandleMpFires;
+            d["MP_REL"] = HandleMpRel;                       // a relationship as this game has it (liking, kind, mood of the talk)
+            d["MP_SETREL"] = HandleMpSetRel;                 // make it the same as in the game of the player who talked                   // fires burning on the active household's home lot
+            d["MP_FIREAT"] = HandleMpFireAt;                 // start the fire another player's game has
+            d["MP_FIREOUT"] = HandleMpFireOut;               // put out the fires near these spots                 // the copies of other players' Sims: their cooking never burns or catches fire             // a leftover plate that no longer exists in its owner's game             // serve the copy's plate at the owner's place at the table               // eat at the owner's table and chair (each game picks its own)         // the owner's food is done: the copy's food is done now too                   // a copy stops everything it is doing (its owner moved on)
+            d["MP_TEST_AUTOSPEED"] = HandleMpTestAutoSpeed;
+            d["MP_TEST_RULES"] = HandleMpTestRules;          // test: "buy" opens buy mode; "find text" lists home-lot objects by type name  // test: do what the game does when everyone is asleep                 // Sims that appeared in this game since the session started       // a resident of the visited home invites the visitor in, by itself
+            d["MP_TIMELOCK"] = HandleMpTimeLock;             // keep the session's time running: no pause from dialogs, menus, modes
 
             // --- Shell-permanent: engine-callback binders (CreateInstanceWithCallbacks → shell-
             // private OnInteraction* delegates) + shell-coupled diagnostics. NOT hot-swappable. ---
@@ -2426,7 +2471,9 @@ namespace SimsOnlineServerHost
         private static Vector3 SnapDestinationToTerrain(Vector3 destination)
         {
             float terrainY = World.GetTerrainHeight(destination.x, destination.z);
-            if (Math.Abs(destination.y - terrainY) > 0.5f)
+            // Only when it is BELOW the ground (the y=0 case): a floor inside a house stands on a foundation, above
+            // the terrain, and snapping it down put the destination under the floor (the copy never walked inside).
+            if (destination.y < terrainY - 0.5f)
             {
                 destination.y = terrainY;
             }
@@ -4050,7 +4097,7 @@ namespace SimsOnlineServerHost
 
         private static void HandleApplySimDetails(BridgeCommand command)
         {
-            if (sCurrentRole != "client")
+            if (sCurrentRole != "client" && !sPlayerMode) // a player game (MP_PLAYER) also takes another player's Sim state
             {
                 SendLine(BridgeCodec.Error(command.CorrelationId, "APPLY_SIM_DETAILS is client-role only."));
                 return;
@@ -4521,6 +4568,12 @@ namespace SimsOnlineServerHost
         {
             string action = command.Parts.Length > 2 ? command.Parts[2] : "status";
             string state;
+            if (kRecordersOff && (action == "on" || action == "ring-on"))
+            {
+                SendLine(BridgeCodec.Ok(command.CorrelationId)); // phase 0: recorders stay off
+                return;
+            }
+
             if (action == "on")
             {
                 state = SacsRecorder.Install();
@@ -11898,7 +11951,21 @@ namespace SimsOnlineServerHost
                 return FindSim(objectId);
             }
 
-            return new ObjectGuid(objectId).ObjectFromId<GameObject>();
+            GameObject found = new ObjectGuid(objectId).ObjectFromId<GameObject>();
+            if (found == null)
+            {
+                // Lots are named by their LotId between games (MP_STATUS): their ObjectId is made at each load.
+                try
+                {
+                    found = LotManager.GetLot(objectId);
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+            }
+
+            return found;
         }
 
         // W2 (docs/server-authoritative-plan.md): SET_AUTHORITY|corr|mode|owned -- the client authority
@@ -12106,7 +12173,7 @@ namespace SimsOnlineServerHost
 
         private static void HandleApplySimState(BridgeCommand command)
         {
-            if (sCurrentRole != "client")
+            if (sCurrentRole != "client" && !sPlayerMode) // a player game (MP_PLAYER) also takes another player's Sim state
             {
                 SendLine(BridgeCodec.Error(command.CorrelationId, "APPLY_SIM_STATE is client-role only."));
                 return;
@@ -18530,11 +18597,2643 @@ namespace SimsOnlineServerHost
         // becomes a client gets its dialogs back.
         private static bool sDialogsDisabledByUs;
 
+        // ---------------------------------------------------------------------------------------------------------
+        // Per-player-lot model (PLANO-ONLINE-TS3.md). Each player plays in their own game; a bridge-only server
+        // relays commands. These commands are deliberately small: they touch only the few Sims named in the request
+        // (never the whole world, whose periodic snapshot crashed the host's game).
+        // ---------------------------------------------------------------------------------------------------------
+
+        // A human plays in this game, so its dialogs stay on even with a controller connected.
+        private static bool sPlayerMode;
+
+        // MP_PLAYER|corr|0|1
+        private static void HandleMpPlayer(BridgeCommand command)
+        {
+            sPlayerMode = command.Parts.Length > 2 && command.Parts[2] == "1";
+            ApplyServerDialogPolicy();
+            if (sPlayerMode)
+            {
+                RecordCensusBaseline();
+                sMpNpcBlockNextTick = 0;
+            }
+            SendLine(BridgeCodec.Ok(command.CorrelationId));
+        }
+
+        // --- No NPC generation in a player's game (online mode) -------------------------------------------------
+        // Every player's game would make its OWN new Sims (story progression: move-ins, new families, babies of NPC
+        // families; the stray-pet pool), different in each game, so the games drift apart. In player mode both are
+        // kept off: story progression set to Disabled (re-asserted: the options dialog can turn it back on) and the
+        // pet pool's refill alarm removed. Service Sims (mail carrier, delivery) stay local to each game.
+        private static int sMpNpcBlockNextTick;
+        private static Dictionary<ulong, bool> sCensusBaseline;
+        private static Dictionary<ulong, string> sCensusBaselineNames;
+
+        private static void PollMpNpcBlock()
+        {
+            if (!sPlayerMode)
+            {
+                return;
+            }
+
+            int now = System.Environment.TickCount;
+            if (sMpNpcBlockNextTick != 0 && now - sMpNpcBlockNextTick < 0)
+            {
+                return;
+            }
+
+            sMpNpcBlockNextTick = now + 5000;
+            if (sMpNpcBlockNextTick == 0)
+            {
+                sMpNpcBlockNextTick = 1;
+            }
+
+            try
+            {
+                Sims3.Gameplay.StoryProgression.StoryProgressionService.SetMode(Sims3.Gameplay.StoryProgression.StoryProgressionService.Mode.Disabled);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            // Free will the same in every player's game (the option differs per install: "low" in one game left the
+            // family members with autonomy standing around). The selected Sim's autonomy is the app's business.
+            try
+            {
+                FieldInfo levelField = typeof(AutonomyRestrictions).GetField("sLevel", BindingFlags.NonPublic | BindingFlags.Static);
+                if (levelField != null && (AutonomyLevel)levelField.GetValue(null) != AutonomyLevel.Three)
+                {
+                    AutonomyRestrictions.SetLevel(AutonomyLevel.Three);
+                    AutonomyRestrictions.SetPetLevel(AutonomyLevel.Three);
+                }
+
+                AutonomyRestrictions.sDisableAutonomyForSelectedSim = false;
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            // Stray pets, alien visits and the alien household refresh: each one makes new Sims on its own alarm.
+            RemoveStaticAlarm(typeof(Sims3.Gameplay.PetSystems.PetPoolManager), "sPoolAlarm");
+            RemoveStaticAlarm(typeof(Sims3.Gameplay.ActorSystems.AlienUtils), "sAlienHouseholdRefreshAlarm");
+            RemoveStaticAlarm(typeof(Sims3.Gameplay.ActorSystems.AlienUtils), "sAlienVisitationAlarm");
+            // Pet adoption pool: a midnight refresh deletes adoptable pets at random, and neighbor litters come and go.
+            Type adoption = typeof(Sims3.Gameplay.Services.Service).Assembly.GetType("Sims3.Gameplay.PetSystems.PetAdoption");
+            if (adoption != null)
+            {
+                RemoveStaticAlarm(adoption, "sRefreshAlarm");
+                RemoveStaticAlarm(adoption, "sPetFromNeighborAddingAlarm");
+                RemoveStaticAlarm(adoption, "sPetFromNeighborRemovalAlarm");
+            }
+
+            // "Fake meta-autonomy": the game makes new townies to fill parks and venues and, when its pool is full,
+            // DELETES the least significant ones (scored by relationships with the ACTIVE household, so each game
+            // deletes different Sims). No Sim is sent out (no new ones) and the pool is never culled.
+            Type fakeMeta = typeof(Sims3.Gameplay.Services.Service).Assembly.GetType("Sims3.Gameplay.Services.FakeMetaAutonomy");
+            SetStaticInt(fakeMeta, "kMaxNumAssignedSims", 0);
+            SetStaticInt(fakeMeta, "kMaxPoolSize", int.MaxValue);
+        }
+
+        private static void RemoveStaticAlarm(Type owner, string fieldName)
+        {
+            try
+            {
+                FieldInfo alarmField = owner.GetField(fieldName, BindingFlags.NonPublic | BindingFlags.Static);
+                if (alarmField != null && AlarmManager.Global != null)
+                {
+                    AlarmHandle handle = (AlarmHandle)alarmField.GetValue(null);
+                    if (handle != AlarmHandle.kInvalidHandle)
+                    {
+                        AlarmManager.Global.RemoveAlarm(handle);
+                        alarmField.SetValue(null, AlarmHandle.kInvalidHandle);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        private static void SetStaticInt(Type owner, string fieldName, int value)
+        {
+            if (owner == null)
+            {
+                return;
+            }
+
+            try
+            {
+                FieldInfo field = owner.GetField(fieldName, BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
+                if (field != null && (int)field.GetValue(null) != value)
+                {
+                    field.SetValue(null, value);
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        // --- Online rules: no buy/build/edit town, no CAS from objects --------------------------------------------
+        // The world is shared: buying or building changes a lot in ONE game only (and those modes stop the time).
+        // In player mode the game is sent straight back to live mode. "Plan Outfit" (dresser/wardrobe) and "Change
+        // Appearance" (mirror) open CAS, which pauses the game and changes the Sim in one game only: they are
+        // cancelled while still in the queue, before the Sim reaches the object. (CAS online: later.)
+        private static int sMpModeBlockNextTick;
+        private static int sMpModeBlocked;
+        private static int sMpCasBlocked;
+        private static int sMpModeNoticeTick;
+
+        private static void PollMpModeBlock()
+        {
+            if (!sPlayerMode || !SafeIsInWorld())
+            {
+                return;
+            }
+
+            int now = System.Environment.TickCount;
+            if (sMpModeBlockNextTick != 0 && now - sMpModeBlockNextTick < 0)
+            {
+                return;
+            }
+
+            sMpModeBlockNextTick = now + 200;
+            if (sMpModeBlockNextTick == 0)
+            {
+                sMpModeBlockNextTick = 1;
+            }
+
+            try
+            {
+                if (GameStates.IsGameShuttingDown || GameStates.IsWorldShuttingDown || GameStates.IsTravelling)
+                {
+                    return;
+                }
+
+                // The game's own switches (they also grey out the HUD buttons): buy and build mode off.
+                InWorldState inWorld = GetInWorldState();
+                if (inWorld != null)
+                {
+                    if (sEnableBuyField == null)
+                    {
+                        sEnableBuyField = typeof(InWorldState).GetField("mEnableBuyMode", BindingFlags.NonPublic | BindingFlags.Instance);
+                        sEnableBuildField = typeof(InWorldState).GetField("mEnableBuildMode", BindingFlags.NonPublic | BindingFlags.Instance);
+                    }
+
+                    if ((sEnableBuyField != null && (bool)sEnableBuyField.GetValue(inWorld))
+                        || (sEnableBuildField != null && (bool)sEnableBuildField.GetValue(inWorld)))
+                    {
+                        inWorld.EnableBuyMode = false;
+                        inWorld.EnableBuildMode = false;
+                    }
+                }
+
+                InWorldState.SubState state = GameStates.GetCurrentSubState();
+                if (state == InWorldState.SubState.BuildMode || state == InWorldState.SubState.BuyMode
+                    || state == InWorldState.SubState.EditTown || state == InWorldState.SubState.BlueprintMode)
+                {
+                    GameStates.TransitionToLiveMode();
+                    sMpModeBlocked++;
+                    MpRuleNotice("Modo online: comprar, construir e editar a cidade estão desativados.");
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            try
+            {
+                Household home = Household.ActiveHousehold;
+                if (home == null)
+                {
+                    return;
+                }
+
+                foreach (Sim sim in home.AllActors)
+                {
+                    if (sim == null || sim.InteractionQueue == null)
+                    {
+                        continue;
+                    }
+
+                    // CAS online is on: the app carries each Sim's new outfits to the other games. CAS opens only when the
+                    // PLAYER asks for it, with the Sim they have selected: an autonomous "Create an Outfit" (a Sim of the
+                    // family left to itself) would otherwise pull the player's screen into CAS.
+                    bool casOk = sMpCasAllowed && sim == Sim.ActiveActor;
+                    InteractionInstance blocked = null;
+                    foreach (InteractionInstance instance in sim.InteractionQueue.InteractionList)
+                    {
+                        if (instance != null && instance.InteractionDefinition != null && IsCasOpeningInteraction(instance.InteractionDefinition.GetType().FullName)
+                            && !(casOk && !instance.Autonomous))
+                        {
+                            blocked = instance;
+                            break;
+                        }
+                    }
+
+                    if (blocked != null)
+                    {
+                        sim.InteractionQueue.CancelInteraction(blocked, false);
+                        sMpCasBlocked++;
+                        MpRuleNotice("Modo online: \"Planejar Roupa\" e \"Mudar Aparência\" estão desativados por enquanto.");
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        private static void HandleMpTestRules(BridgeCommand command)
+        {
+            string what = command.Parts.Length > 2 ? command.Parts[2] : string.Empty;
+            if (what == "buy")
+            {
+                GameStates.TransitionToBuyMode();
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "state=" + GameStates.GetCurrentSubState().ToString()));
+                return;
+            }
+
+            if (what == "state")
+            {
+                InWorldState iw = GetInWorldState();
+                string flags = iw != null && sEnableBuyField != null
+                    ? ";buyEnabled=" + sEnableBuyField.GetValue(iw).ToString() + ";buildEnabled=" + sEnableBuildField.GetValue(iw).ToString() : ";flags=?";
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "state=" + GameStates.GetCurrentSubState().ToString() + flags
+                    + ";agingStopped=" + sMpGuardAgingStopped.ToString(CultureInfo.InvariantCulture)
+                    + ";pregnancyCleared=" + sMpGuardPregnancyCleared.ToString(CultureInfo.InvariantCulture)
+                    + ";fed=" + sMpGuardFed.ToString(CultureInfo.InvariantCulture)
+                    + ";babyCancelled=" + sMpGuardBabyCancelled.ToString(CultureInfo.InvariantCulture)
+                    + ";modeBlocked=" + sMpModeBlocked.ToString(CultureInfo.InvariantCulture) + ";casBlocked=" + sMpCasBlocked.ToString(CultureInfo.InvariantCulture)));
+                return;
+            }
+
+            string text = command.Parts.Length > 3 ? command.Parts[3] : string.Empty;
+            StringBuilder found = new StringBuilder();
+            Household home = Household.ActiveHousehold;
+            if (home != null && home.LotHome != null)
+            {
+                foreach (GameObject obj in home.LotHome.GetObjects<GameObject>())
+                {
+                    if (obj != null && obj.GetType().FullName.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        found.Append(obj.ObjectId.Value.ToString(CultureInfo.InvariantCulture)).Append(',').Append(obj.GetType().Name).Append(';');
+                        if (found.Length > 600)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", found.ToString()));
+        }
+
+        private static FieldInfo sEnableBuyField;
+        private static FieldInfo sEnableBuildField;
+
+        private static InWorldState GetInWorldState()
+        {
+            try
+            {
+                FieldInfo single = typeof(GameStates).GetField("sSingleton", BindingFlags.NonPublic | BindingFlags.Static);
+                object states = single != null ? single.GetValue(null) : null;
+                FieldInfo inWorld = typeof(GameStates).GetField("mInWorldState", BindingFlags.NonPublic | BindingFlags.Instance);
+                return states != null && inWorld != null ? inWorld.GetValue(states) as InWorldState : null;
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return null;
+            }
+        }
+
+        private static bool IsCasOpeningInteraction(string typeName)
+        {
+            return typeName != null && (typeName.IndexOf("+PlanOutfit", StringComparison.Ordinal) >= 0
+                || typeName.IndexOf("+CreateAnOutfit", StringComparison.Ordinal) >= 0      // dresser/wardrobe "Plan Outfit"
+                || typeName.IndexOf("+ChangeAppearance", StringComparison.Ordinal) >= 0);
+        }
+
+        private static void MpRuleNotice(string text)
+        {
+            int now = System.Environment.TickCount;
+            if (sMpModeNoticeTick != 0 && now - sMpModeNoticeTick < 5000)
+            {
+                return;
+            }
+
+            sMpModeNoticeTick = now == 0 ? 1 : now;
+            ShowToast(text);
+        }
+
+        // --- Families without a player here: they live (autonomy stays on, work, go out) but never die or have
+        // children. In each game that is every household but the one its player controls: nobody ages (no old-age
+        // death, and the town does not end up all elders), starvation refilled, pregnancy cleared and "Try for Baby" cancelled in the queue.
+        private static int sMpFamilyGuardNextTick;
+        private static int sMpGuardAgingStopped;
+        private static int sMpGuardPregnancyCleared;
+        private static int sMpGuardFed;
+        private static int sMpGuardBabyCancelled;
+
+        private static void PollMpFamilyGuard()
+        {
+            if (!sPlayerMode || !SafeIsInWorld())
+            {
+                return;
+            }
+
+            int now = System.Environment.TickCount;
+            if (sMpFamilyGuardNextTick != 0 && now - sMpFamilyGuardNextTick < 0)
+            {
+                return;
+            }
+
+            sMpFamilyGuardNextTick = now + 2000;
+            if (sMpFamilyGuardNextTick == 0)
+            {
+                sMpFamilyGuardNextTick = 1;
+            }
+
+            PollMpNoFire();
+
+            Household mine = Household.ActiveHousehold;
+            // The session save keeps the "no aging" mark: a family that was frozen in someone else's game ages again
+            // as soon as a player controls it.
+            if (mine != null)
+            {
+                foreach (SimDescription sd in mine.AllSimDescriptions)
+                {
+                    try
+                    {
+                        if (sd != null && !sd.AgingEnabled)
+                        {
+                            sd.AgingEnabled = true;
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        SwallowedErrors.Note();
+                    }
+                }
+            }
+
+            foreach (Household h in Household.sHouseholdList)
+            {
+                if (h == null || h == mine)
+                {
+                    continue;
+                }
+
+                foreach (SimDescription sd in h.AllSimDescriptions)
+                {
+                    if (sd == null)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        if (sd.AgingEnabled)
+                        {
+                            sd.AgingEnabled = false;
+                            sMpGuardAgingStopped++;
+                        }
+
+                        if (sd.IsPregnant)
+                        {
+                            sd.ClearPregnancyData();
+                            sMpGuardPregnancyCleared++;
+                        }
+
+                        Sim sim = sd.CreatedSim;
+                        if (sim == null || sim.HasBeenDestroyed)
+                        {
+                            continue;
+                        }
+
+                        if (sim.Motives != null && sim.Motives.HasMotive(CommodityKind.Hunger) && sim.Motives.GetValue(CommodityKind.Hunger) < -70f)
+                        {
+                            sim.Motives.SetValue(CommodityKind.Hunger, 20f);
+                            sMpGuardFed++;
+                        }
+
+                        if (sim.InteractionQueue != null)
+                        {
+                            InteractionInstance baby = null;
+                            foreach (InteractionInstance instance in sim.InteractionQueue.InteractionList)
+                            {
+                                if (IsTryForBaby(instance))
+                                {
+                                    baby = instance;
+                                    break;
+                                }
+                            }
+
+                            if (baby != null)
+                            {
+                                sim.InteractionQueue.CancelInteraction(baby, false);
+                                sMpGuardBabyCancelled++;
+                            }
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        SwallowedErrors.Note();
+                    }
+                }
+            }
+        }
+
+        private static bool IsTryForBaby(InteractionInstance instance)
+        {
+            if (instance == null || instance.InteractionDefinition == null)
+            {
+                return false;
+            }
+
+            if (instance.InteractionDefinition.GetType().FullName.IndexOf("TryForBaby", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+
+            SocialInteractionA.Definition social = instance.InteractionDefinition as SocialInteractionA.Definition;
+            return social != null && social.ActionKey != null
+                && social.ActionKey.Replace(" ", string.Empty).IndexOf("TryForBaby", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static void RecordCensusBaseline()
+        {
+            sCensusBaseline = new Dictionary<ulong, bool>();
+            sCensusBaselineNames = new Dictionary<ulong, string>();
+            foreach (Household h in Household.sHouseholdList)
+            {
+                if (h == null)
+                {
+                    continue;
+                }
+
+                foreach (SimDescription sd in h.AllSimDescriptions)
+                {
+                    if (sd != null)
+                    {
+                        sCensusBaseline[sd.SimDescriptionId] = true;
+                        sCensusBaselineNames[sd.SimDescriptionId] = BridgeCodec.EncodeText(sd.FullName ?? string.Empty) + "," + BridgeCodec.EncodeText(h.Name ?? string.Empty);
+                    }
+                }
+            }
+        }
+
+        // MP_CENSUS|corr -> "total=N;baseline=N;new=N;storyProgression=Mode;list=id,hexName,hexHousehold|..." (up to 20 new)
+        private static void HandleMpCensus(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            int total = 0;
+            int fresh = 0;
+            Dictionary<ulong, bool> seen = new Dictionary<ulong, bool>();
+            StringBuilder list = new StringBuilder();
+            foreach (Household h in Household.sHouseholdList)
+            {
+                if (h == null)
+                {
+                    continue;
+                }
+
+                foreach (SimDescription sd in h.AllSimDescriptions)
+                {
+                    if (sd == null)
+                    {
+                        continue;
+                    }
+
+                    total++;
+                    seen[sd.SimDescriptionId] = true;
+                    if (sCensusBaseline != null && !sCensusBaseline.ContainsKey(sd.SimDescriptionId))
+                    {
+                        fresh++;
+                        if (fresh <= 20)
+                        {
+                            if (list.Length > 0)
+                            {
+                                list.Append('|');
+                            }
+
+                            string origin = h == Household.NpcHousehold ? "npc" : h == Household.TouristHousehold ? "tourist" : "family";
+                            try
+                            {
+                                if (sd.CreatedByService != null)
+                                {
+                                    origin = "service:" + sd.CreatedByService.ServiceType.ToString();
+                                }
+                            }
+                            catch (Exception)
+                            {
+                                SwallowedErrors.Note();
+                            }
+
+                            list.Append(sd.SimDescriptionId.ToString(c)).Append(',')
+                                .Append(BridgeCodec.EncodeText(sd.FullName ?? string.Empty)).Append(',')
+                                .Append(BridgeCodec.EncodeText((h.Name ?? string.Empty) + " / " + origin));
+                        }
+                    }
+                }
+            }
+
+            int gone = 0;
+            StringBuilder goneList = new StringBuilder();
+            if (sCensusBaselineNames != null)
+            {
+                foreach (KeyValuePair<ulong, string> entry in sCensusBaselineNames)
+                {
+                    if (!seen.ContainsKey(entry.Key))
+                    {
+                        gone++;
+                        if (gone <= 20)
+                        {
+                            if (goneList.Length > 0)
+                            {
+                                goneList.Append('|');
+                            }
+
+                            goneList.Append(entry.Key.ToString(c)).Append(',').Append(entry.Value);
+                        }
+                    }
+                }
+            }
+
+            string mode = "?";
+            try
+            {
+                FieldInfo serviceField = typeof(Sims3.Gameplay.StoryProgression.StoryProgressionService).GetField("sService", BindingFlags.NonPublic | BindingFlags.Static);
+                object service = serviceField != null ? serviceField.GetValue(null) : null;
+                FieldInfo modeField = service != null ? service.GetType().GetField("mMode", BindingFlags.NonPublic | BindingFlags.Instance) : null;
+                if (modeField != null)
+                {
+                    mode = modeField.GetValue(service).ToString();
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "total=" + total.ToString(c)
+                + ";baseline=" + (sCensusBaseline != null ? sCensusBaseline.Count.ToString(c) : "-")
+                + ";new=" + fresh.ToString(c) + ";gone=" + gone.ToString(c) + ";storyProgression=" + mode
+                + ";goneList=" + goneList.ToString() + ";list=" + list.ToString()));
+        }
+
+        // MP_STATUS|corr|descId,descId,...  ->  SIM_STATUS_PROBE ok
+        //   "descId:objectId:x:y:z:runningInteractionType:lotId:interactionId:tx:ty:tz:targetId:user:hexType:hexName:hexPath;..."
+        //   ("descId:-" when the Sim is not in the world; tx/ty/tz empty when the running interaction has no
+        //   finite destination). The destination lets the other games replay where this Sim was sent; targetId, user
+        //   (1 = the player picked it), and the menu entry's type, name and path let them replay the same pick
+        //   (QUEUE_INTERACTION's long form), a conversation with another Sim for one.
+        private static void HandleMpStatus(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            StringBuilder report = new StringBuilder();
+            string list = command.Parts.Length > 2 ? command.Parts[2] : string.Empty;
+            string[] ids = list.Split(',');
+            int count = 0;
+            for (int i = 0; i < ids.Length && count < 16; i++)
+            {
+                ulong descId;
+                if (ids[i].Length == 0 || !ulong.TryParse(ids[i], NumberStyles.None, c, out descId))
+                {
+                    continue;
+                }
+
+                count++;
+                if (report.Length > 0)
+                {
+                    report.Append(';');
+                }
+
+                report.Append(descId.ToString(c));
+                Sim sim = null;
+                try
+                {
+                    sim = FindSimByDescription(descId);
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+
+                if (sim == null)
+                {
+                    report.Append(":-");
+                    continue;
+                }
+
+                string running = string.Empty;
+                ulong lotId = 0;
+                ulong interactionId = 0;
+                string target = "::";
+                string pick = "0:0::::"; // targetId:user:hexType:hexName:hexPath:hexSocialActionKey
+                string targetInfo = ":-1:::"; // hexTargetType:foodQuality:targetX:targetY:targetZ (for objects made in play)
+                int socialEffect = -1;        // a running social: which effect (accept/reject, animation) the game picked
+                Vector3 p = Vector3.Zero;
+                try
+                {
+                    p = sim.Position;
+                    InteractionInstance current = sim.InteractionQueue != null ? sim.InteractionQueue.RunningInteraction : null;
+                    if (current == null && sim.InteractionQueue != null && sim.InteractionQueue.InteractionList != null)
+                    {
+                        foreach (InteractionInstance queued in sim.InteractionQueue.InteractionList)
+                        {
+                            current = queued; // just queued, not started yet
+                            break;
+                        }
+                    }
+
+                    if (current != null && current.InteractionDefinition != null)
+                    {
+                        running = current.InteractionDefinition.GetType().FullName;
+                        interactionId = current.Id;
+                        Vector3 destination = current.GetTargetPosition();
+                        if (IsFiniteInWorldPosition(destination))
+                        {
+                            target = destination.x.ToString("R", c) + ":" + destination.y.ToString("R", c) + ":" + destination.z.ToString("R", c);
+                        }
+
+                        ulong targetId = 0;
+                        IGameObject targetObject = current.Target;
+                        if (targetObject is Lot)
+                        {
+                            targetId = ((Lot)targetObject).LotId; // a lot's ObjectId differs per game; its LotId does not
+                        }
+                        else if (targetObject != null && !(targetObject is Terrain))
+                        {
+                            targetId = targetObject.ObjectId.Value;
+                        }
+
+                        bool user = !current.Autonomous && current.GetPriority().Level >= InteractionPriorityLevel.UserDirected;
+                        Sims3.Gameplay.Socializing.SocialInteractionA.Definition social =
+                            current.InteractionDefinition as Sims3.Gameplay.Socializing.SocialInteractionA.Definition;
+                        pick = targetId.ToString(c) + ":" + (user ? "1" : "0") + ":"
+                            + BridgeCodec.EncodeText(running) + ":"
+                            + BridgeCodec.EncodeText(UserPickName(current.InteractionDefinition, sim, targetObject, current.InteractionObjectPair)) + ":"
+                            + BridgeCodec.EncodeText(UserPickPath(current.InteractionDefinition, sim)) + ":"
+                            + BridgeCodec.EncodeText(social != null ? social.ActionKey : string.Empty);
+                        targetInfo = DescribeTarget(targetObject);
+                        socialEffect = SocialEffectIndex(current);
+                    }
+
+                    if (sim.LotCurrent != null)
+                    {
+                        lotId = sim.LotCurrent.LotId;
+                    }
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+
+                report.Append(':').Append(sim.ObjectId.Value.ToString(c))
+                    .Append(':').Append(p.x.ToString("R", c))
+                    .Append(':').Append(p.y.ToString("R", c))
+                    .Append(':').Append(p.z.ToString("R", c))
+                    .Append(':').Append(running.Replace(":", ".").Replace(";", "."))
+                    .Append(':').Append(lotId.ToString(c))
+                    .Append(':').Append(interactionId.ToString(c))
+                    .Append(':').Append(target)
+                    .Append(':').Append(pick)
+                    .Append(':').Append(targetInfo)
+                    .Append(':').Append(socialEffect.ToString(c));
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", report.ToString()));
+        }
+
+        // MP_MENU|corr|actorId|targetId  ->  SIM_STATUS_PROBE ok "hexType,hexName,hexPath;..." (at most 80 entries):
+        // exactly what QUEUE_INTERACTION's long form matches a pick against.
+        private static void HandleMpMenu(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            Sim actor = command.Parts.Length > 3 ? FindSim(ulong.Parse(command.Parts[2], c)) : null;
+            GameObject target = null;
+            if (command.Parts.Length > 3)
+            {
+                ulong targetId = ulong.Parse(command.Parts[3], c);
+                target = targetId == 0uL ? Terrain.Singleton : FindTargetObject(targetId);
+            }
+
+            if (actor == null || target == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_MENU needs an actor and a target that exist."));
+                return;
+            }
+
+            StringBuilder report = new StringBuilder();
+            List<InteractionObjectPair> entries = PieMenuInteractions(target, actor);
+            for (int i = 0; entries != null && i < entries.Count && i < 80; i++)
+            {
+                InteractionObjectPair iop = entries[i];
+                if (iop == null || iop.InteractionDefinition == null)
+                {
+                    continue;
+                }
+
+                if (report.Length > 0)
+                {
+                    report.Append(';');
+                }
+
+                report.Append(BridgeCodec.EncodeText(iop.InteractionDefinition.GetType().FullName)).Append(',')
+                    .Append(BridgeCodec.EncodeText(UserPickName(iop.InteractionDefinition, actor, iop.Target, iop))).Append(',')
+                    .Append(BridgeCodec.EncodeText(UserPickPath(iop.InteractionDefinition, actor)));
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", report.ToString()));
+        }
+
+        // Index of the effect the game picked for a running social, in SocialRuleRHS.Get(its action key) (-1: none yet).
+        private static int SocialEffectIndex(InteractionInstance current)
+        {
+            Sims3.Gameplay.Socializing.SocialInteractionA social = current as Sims3.Gameplay.Socializing.SocialInteractionA;
+            if (social == null || social.TargetEffect == null || social.TargetEffect.RHS == null)
+            {
+                return -1;
+            }
+
+            List<Sims3.Gameplay.Socializing.SocialRuleRHS> effects = Sims3.Gameplay.Socializing.SocialRuleRHS.Get(social.TargetEffect.RHS.Key);
+            return effects != null ? effects.IndexOf(social.TargetEffect.RHS) : -1;
+        }
+
+        // MP_SOCIAL|corr|actorId|targetSimId|hexActionKey: another player's Sim starts, in this game, the social its
+        // player picked in theirs. Built straight from the action key: this game's menu for a Sim that is not of the
+        // active household lists only a few socials, so matching the pie menu entry (QUEUE_INTERACTION) fails.
+        private static void HandleMpSocial(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            if (command.Parts.Length < 5)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_SOCIAL requires actor, target and action key."));
+                return;
+            }
+
+            Sim actor = FindSim(ulong.Parse(command.Parts[2], c));
+            Sim target = FindSim(ulong.Parse(command.Parts[3], c));
+            string actionKey = BridgeCodec.DecodeText(command.Parts[4]);
+            if (actor == null || target == null || actionKey.Length == 0)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_SOCIAL: actor or target not in the world, or no action key."));
+                return;
+            }
+
+            Sims3.Gameplay.Socializing.SocialInteractionA.Definition definition =
+                new Sims3.Gameplay.Socializing.SocialInteractionA.Definition(actionKey, new string[0], null, false);
+            InteractionObjectPair pair = new InteractionObjectPair(definition, target);
+            InteractionInstanceParameters parameters = new InteractionInstanceParameters(
+                pair, actor, new InteractionPriority(InteractionPriorityLevel.UserDirected), AutonomySearchType.None,
+                InteractionFlags.UserDirected, GameObjectHit.NoHit, null, false);
+            InteractionInstance instance = pair.InteractionDefinition.CreateInstanceFromParameters(ref parameters);
+            if (instance == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_SOCIAL: the game did not create '" + actionKey + "'."));
+                return;
+            }
+
+            // The effect the game picked for this social in its owner's game (accept or reject, which animation): the
+            // same here, instead of a roll of its own (SocialInteractionA.SetTargetEffect, the game's own override).
+            string forced = string.Empty;
+            int effectIndex;
+            if (command.Parts.Length > 5 && int.TryParse(command.Parts[5], NumberStyles.Integer, c, out effectIndex) && effectIndex >= 0)
+            {
+                List<Sims3.Gameplay.Socializing.SocialRuleRHS> effects = Sims3.Gameplay.Socializing.SocialRuleRHS.Get(actionKey);
+                Sims3.Gameplay.Socializing.SocialInteractionA social = instance as Sims3.Gameplay.Socializing.SocialInteractionA;
+                if (effects != null && effectIndex < effects.Count && social != null)
+                {
+                    try
+                    {
+                        social.SetTargetEffect(effects[effectIndex]);
+                        forced = ";effect=" + effectIndex.ToString(c) + ";accepted=" + (social.TargetEffect != null && social.TargetEffect.LHS.IsSocialAccepted() ? "1" : "0");
+                    }
+                    catch (Exception)
+                    {
+                        SwallowedErrors.Note();
+                    }
+                }
+            }
+
+            bool added = actor.InteractionQueue.Add(instance);
+            SendLine(added
+                ? BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "queued=" + actionKey + forced)
+                : BridgeCodec.Error(command.CorrelationId, "MP_SOCIAL: the queue refused '" + actionKey + "'."));
+        }
+
+        // MP_TIMELOCK|corr|<Normal|Double|Triple|off>: in a session the time never stops in a player's game. The game
+        // pauses itself for dialogs (ModalDialog PauseSimulator → Gameflow.LockGameSpeed(Pause)), the options menu,
+        // build/buy and more; each such pause in one game and not the other pulls the clocks apart. With the lock on,
+        // every pump tick puts a paused game back to the session speed (CAS, saving and shutdown excepted).
+        private static string sMpTimeLockSpeed = string.Empty;
+        private static int sMpTimeLockRestores;
+
+        private static void HandleMpTimeLock(BridgeCommand command)
+        {
+            string value = command.Parts.Length > 2 ? command.Parts[2] : "off";
+            if (value == "off")
+            {
+                sMpTimeLockSpeed = string.Empty;
+            }
+            else
+            {
+                ParseSpeed(value); // throws on an unknown speed
+                sMpTimeLockSpeed = value;
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok",
+                "timelock=" + (sMpTimeLockSpeed.Length == 0 ? "off" : sMpTimeLockSpeed) + ";restores=" + sMpTimeLockRestores.ToString(CultureInfo.InvariantCulture)
+                + ";autoSpeedUndone=" + sMpAutoSpeedUndone.ToString(CultureInfo.InvariantCulture)
+                + ";modeBlocked=" + sMpModeBlocked.ToString(CultureInfo.InvariantCulture)
+                + ";casBlocked=" + sMpCasBlocked.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        // The game fast-forwards by itself when every Sim of the active household is asleep (or at work):
+        // LotManager.SetAutoGameSpeed sets speed 3 and its flag sAutoGameSpeedEnabled. Online the time belongs to the
+        // session (other players are awake), so in player mode that is undone at once, before the speed watchdog can
+        // take it for this player's request, and the flag is cleared (the game would otherwise set speed 1 when a
+        // Sim wakes up).
+        private static FieldInfo sAutoGameSpeedField;
+        private static int sMpAutoSpeedUndone;
+
+        private static void PollMpNoAutoSpeed()
+        {
+            if (sMpTimeLockSpeed.Length == 0 || !sPlayerMode)
+            {
+                return;
+            }
+
+            try
+            {
+                if (sAutoGameSpeedField == null)
+                {
+                    sAutoGameSpeedField = typeof(LotManager).GetField("sAutoGameSpeedEnabled", BindingFlags.NonPublic | BindingFlags.Static);
+                    if (sAutoGameSpeedField == null)
+                    {
+                        return;
+                    }
+                }
+
+                if (!(bool)sAutoGameSpeedField.GetValue(null))
+                {
+                    return;
+                }
+
+                sAutoGameSpeedField.SetValue(null, false);
+                sSuppressSpeedCapture = true;
+                try
+                {
+                    Sims3.Gameplay.Gameflow.SetGameSpeed(ParseSpeed(sMpTimeLockSpeed), Sims3.Gameplay.Gameflow.SetGameSpeedContext.GameStates);
+                    sCurrentSpeed = sMpTimeLockSpeed;
+                    sSpeedCaptureCandidateWire = string.Empty;
+                    sSpeedCaptureStablePolls = 0;
+                    sMpAutoSpeedUndone++;
+                }
+                finally
+                {
+                    sSuppressSpeedCapture = false;
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        // MP_SELECTED|corr -> "desc=<SimDescriptionId>" (0 = none): the Sim the player controls right now.
+        private static void HandleMpSelected(BridgeCommand command)
+        {
+            Sim active = Sim.ActiveActor;
+            ulong desc = active != null && active.SimDescription != null ? active.SimDescription.SimDescriptionId : 0;
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "desc=" + desc.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        // --- CAS online: "Plan Outfit" (dresser) and "Change Appearance" (mirror) -------------------------------------
+        // CAS runs in ONE game, the owner's, and leaves new outfits in that Sim's description when it closes (it works
+        // on a temporary copy of the description and then CommitBuilder: CacheOutfit -> new SimOutfit -> AddOutfit).
+        // The other games get each changed category as RECIPES: for every outfit the parts, their colour/pattern
+        // preset strings, skin tone, hair colours, morph weights and face blends, all of which SimOutfit exposes.
+        // They rebuild it with SimBuilder and the same CommitBuilder steps. No game file is copied.
+        private static bool sMpCasAllowed;
+
+        private static void HandleMpCasAllow(BridgeCommand command)
+        {
+            sMpCasAllowed = command.Parts.Length > 2 && command.Parts[2] == "1";
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "casAllowed=" + (sMpCasAllowed ? "1" : "0")));
+        }
+
+        private static string OutfitKeyText(ResourceKey key)
+        {
+            return key.TypeId.ToString("X8", CultureInfo.InvariantCulture) + ":" + key.GroupId.ToString("X8", CultureInfo.InvariantCulture)
+                + ":" + key.InstanceId.ToString("X16", CultureInfo.InvariantCulture);
+        }
+
+        private static bool OutfitKeyParse(string text, out ResourceKey key)
+        {
+            key = ResourceKey.kInvalidResourceKey;
+            string[] p = text.Split(':');
+            if (p.Length != 3)
+            {
+                return false;
+            }
+
+            try
+            {
+                key = new ResourceKey(ulong.Parse(p[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+                    uint.Parse(p[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+                    uint.Parse(p[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture));
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static string OutfitFloat(float value)
+        {
+            return value.ToString("R", CultureInfo.InvariantCulture);
+        }
+
+        private static float OutfitFloatParse(string text)
+        {
+            return float.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
+        }
+
+        private static string OutfitHex(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return "-";
+            }
+
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            StringBuilder sb = new StringBuilder(bytes.Length * 2);
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                sb.Append(bytes[i].ToString("X2", CultureInfo.InvariantCulture));
+            }
+
+            return sb.ToString();
+        }
+
+        private static string OutfitUnhex(string hex)
+        {
+            if (string.IsNullOrEmpty(hex) || hex == "-")
+            {
+                return string.Empty;
+            }
+
+            byte[] bytes = new byte[hex.Length / 2];
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                bytes[i] = byte.Parse(hex.Substring(i * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            }
+
+            return Encoding.UTF8.GetString(bytes);
+        }
+
+        // The signature of one category: "bit=key,key". "Everyday" is bit 2, "Formalwear" 4, ... (OutfitCategories).
+        private static string OutfitCategorySignature(SimDescription desc, uint bit)
+        {
+            System.Collections.ArrayList list = desc.GetOutfits((Sims3.SimIFace.CAS.OutfitCategories)bit);
+            if (list == null || list.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append(bit.ToString(CultureInfo.InvariantCulture)).Append('=');
+            for (int i = 0; i < list.Count; i++)
+            {
+                Sims3.SimIFace.CAS.SimOutfit outfit = list[i] as Sims3.SimIFace.CAS.SimOutfit;
+                if (i > 0)
+                {
+                    sb.Append(',');
+                }
+
+                sb.Append(outfit == null ? "-" : OutfitKeyText(outfit.Key));
+            }
+
+            return sb.ToString();
+        }
+
+        // MP_OUTFIT_SIG|corr|simObjectId: every outfit key of the Sim, categories joined by ';'.
+        private static void HandleMpOutfitSig(BridgeCommand command)
+        {
+            Sim sim = command.Parts.Length > 2 ? FindSim(ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture)) : null;
+            if (sim == null || sim.SimDescription == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_SIG: Sim not found."));
+                return;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            for (uint bit = 1; bit <= 524288u; bit <<= 1)
+            {
+                string part = OutfitCategorySignature(sim.SimDescription, bit);
+                if (part.Length > 0)
+                {
+                    sb.Append(part).Append(';');
+                }
+            }
+
+            // What the Sim wears right now: "cur=categoryBit:index".
+            sb.Append("cur=").Append(((uint)sim.CurrentOutfitCategory).ToString(CultureInfo.InvariantCulture)).Append(':')
+                .Append(sim.CurrentOutfitIndex.ToString(CultureInfo.InvariantCulture)).Append(';');
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", sb.Length == 0 ? "-" : sb.ToString()));
+        }
+
+        // MP_OUTFIT_WEAR|corr|simObjectId|categoryBit|index: this Sim puts on that outfit (the owner's game changed clothes).
+        private static void HandleMpOutfitWear(BridgeCommand command)
+        {
+            Sim sim = command.Parts.Length > 4 ? FindSim(ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture)) : null;
+            if (sim == null || sim.SimDescription == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_WEAR: Sim not found."));
+                return;
+            }
+
+            try
+            {
+                Sims3.SimIFace.CAS.OutfitCategories category = (Sims3.SimIFace.CAS.OutfitCategories)uint.Parse(command.Parts[3], CultureInfo.InvariantCulture);
+                int index = int.Parse(command.Parts[4], CultureInfo.InvariantCulture);
+                Sims3.SimIFace.CAS.SimOutfit outfit = sim.SimDescription.GetOutfit(category, index);
+                if (outfit == null)
+                {
+                    SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_WEAR: no such outfit."));
+                    return;
+                }
+
+                if (sim.CurrentOutfitCategory != category || sim.CurrentOutfitIndex != index)
+                {
+                    sim.SwitchToOutfitWithoutSpin(category, outfit, index);
+                }
+
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "wearing=" + ((uint)category).ToString(CultureInfo.InvariantCulture) + ":" + index.ToString(CultureInfo.InvariantCulture)));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_WEAR: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
+
+        // One outfit as a text recipe, lines "KEY=value".
+        private static string BuildOutfitRecipe(Sims3.SimIFace.CAS.SimOutfit outfit)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("AG=").Append(((uint)outfit.AgeGenderSpecies).ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("SK=").Append(OutfitKeyText(outfit.SkinToneKey)).Append('\n');
+            sb.Append("SI=").Append(OutfitFloat(outfit.SkinToneIndex)).Append('\n');
+            float[] weights = outfit.SecondaryNormalMapWeights;
+            sb.Append("SW=");
+            for (int i = 0; weights != null && i < weights.Length; i++)
+            {
+                sb.Append(i > 0 ? "," : string.Empty).Append(OutfitFloat(weights[i]));
+            }
+
+            sb.Append('\n');
+            Vector3 h0 = outfit.HairBaseColor;
+            Vector3 h1 = outfit.HairHaloLowColor;
+            Vector3 h2 = outfit.HairHaloHighColor;
+            sb.Append("HC=").Append(OutfitFloat(h0.x)).Append(',').Append(OutfitFloat(h0.y)).Append(',').Append(OutfitFloat(h0.z)).Append(',')
+                .Append(OutfitFloat(h1.x)).Append(',').Append(OutfitFloat(h1.y)).Append(',').Append(OutfitFloat(h1.z)).Append(',')
+                .Append(OutfitFloat(h2.x)).Append(',').Append(OutfitFloat(h2.y)).Append(',').Append(OutfitFloat(h2.z)).Append('\n');
+            sb.Append("MW=").Append(OutfitFloat(outfit.MorphWeightA)).Append(',').Append(OutfitFloat(outfit.MorphWeightB)).Append(',')
+                .Append(OutfitFloat(outfit.MorphWeightC)).Append(',').Append(OutfitFloat(outfit.MorphWeightD)).Append(',')
+                .Append(OutfitFloat(outfit.NumCurls)).Append(',').Append(OutfitFloat(outfit.CurlPixelRadius)).Append('\n');
+            sb.Append("FM=").Append(OutfitKeyText(outfit.FurMap)).Append('\n');
+            Sims3.SimIFace.CAS.SimOutfit.BlendInfo[] blends = outfit.Blends;
+            for (int i = 0; blends != null && i < blends.Length; i++)
+            {
+                sb.Append("B=").Append(OutfitKeyText(blends[i].key)).Append('=').Append(OutfitFloat(blends[i].amount)).Append('\n');
+            }
+
+            Sims3.SimIFace.CAS.CASPart[] parts = outfit.Parts;
+            for (int i = 0; parts != null && i < parts.Length; i++)
+            {
+                string preset = outfit.GetPartPreset(parts[i].Key);
+                sb.Append("P=").Append(OutfitKeyText(parts[i].Key)).Append('=').Append(OutfitHex(preset)).Append('\n');
+            }
+
+            return sb.ToString();
+        }
+
+        // MP_OUTFIT_GET|corr|simObjectId|categoryBit: "count;hexRecipe;hexRecipe..."
+        private static void HandleMpOutfitGet(BridgeCommand command)
+        {
+            Sim sim = command.Parts.Length > 3 ? FindSim(ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture)) : null;
+            if (sim == null || sim.SimDescription == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_GET: Sim not found."));
+                return;
+            }
+
+            try
+            {
+                uint bit = uint.Parse(command.Parts[3], CultureInfo.InvariantCulture);
+                System.Collections.ArrayList list = sim.SimDescription.GetOutfits((Sims3.SimIFace.CAS.OutfitCategories)bit);
+                StringBuilder sb = new StringBuilder();
+                sb.Append(list == null ? 0 : list.Count);
+                for (int i = 0; list != null && i < list.Count; i++)
+                {
+                    Sims3.SimIFace.CAS.SimOutfit outfit = list[i] as Sims3.SimIFace.CAS.SimOutfit;
+                    sb.Append(';').Append(outfit == null ? "-" : OutfitHex(BuildOutfitRecipe(outfit)));
+                }
+
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", sb.ToString()));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_GET: " + e.Message));
+            }
+        }
+
+        // Rebuilds one recipe with SimBuilder and caches it as an outfit resource. It follows what the game does when
+        // it loads an outfit into a builder (OutfitUtils.SetOutfit: each part with its preset APPLIED, then skin tone,
+        // hair colours, morphs, face blends, curls and fur map) and what CAS does before committing (BuildModel, bone
+        // deltas, then CacheOutfit): a builder that skips these gives a Sim with no valid model.
+        private static Sims3.SimIFace.CAS.SimOutfit BuildOutfitFromRecipe(Sims3.SimIFace.CAS.SimBuilder builder, string recipe, string name)
+        {
+            builder.Clear();
+            string[] lines = recipe.Split('\n');
+            uint ageGender = 0;
+            ResourceKey skinKey = ResourceKey.kInvalidResourceKey;
+            float skinIndex = 0f;
+            float[] normalWeights = null;
+            float[] hair = null;
+            float[] morph = null;
+            ResourceKey furMap = ResourceKey.kInvalidResourceKey;
+            List<string> partLines = new List<string>();
+            List<string> blendLines = new List<string>();
+            for (int i = 0; i < lines.Length; i++)
+            {
+                int eq = lines[i].IndexOf('=');
+                if (eq <= 0)
+                {
+                    continue;
+                }
+
+                string k = lines[i].Substring(0, eq);
+                string v = lines[i].Substring(eq + 1);
+                if (k == "AG")
+                {
+                    ageGender = uint.Parse(v, CultureInfo.InvariantCulture);
+                }
+                else if (k == "SK")
+                {
+                    OutfitKeyParse(v, out skinKey);
+                }
+                else if (k == "SI")
+                {
+                    skinIndex = OutfitFloatParse(v);
+                }
+                else if (k == "SW")
+                {
+                    string[] w = v.Split(',');
+                    normalWeights = new float[w.Length];
+                    for (int j = 0; j < w.Length; j++)
+                    {
+                        normalWeights[j] = OutfitFloatParse(w[j]);
+                    }
+                }
+                else if (k == "HC")
+                {
+                    string[] c = v.Split(',');
+                    if (c.Length == 9)
+                    {
+                        hair = new float[9];
+                        for (int j = 0; j < 9; j++)
+                        {
+                            hair[j] = OutfitFloatParse(c[j]);
+                        }
+                    }
+                }
+                else if (k == "MW")
+                {
+                    string[] m = v.Split(',');
+                    if (m.Length == 6)
+                    {
+                        morph = new float[6];
+                        for (int j = 0; j < 6; j++)
+                        {
+                            morph[j] = OutfitFloatParse(m[j]);
+                        }
+                    }
+                }
+                else if (k == "FM")
+                {
+                    OutfitKeyParse(v, out furMap);
+                }
+                else if (k == "P")
+                {
+                    partLines.Add(v);
+                }
+                else if (k == "B")
+                {
+                    blendLines.Add(v);
+                }
+            }
+
+            // Age, gender and species first (CAS sets them before it adds a part).
+            builder.Age = (Sims3.SimIFace.CAS.CASAgeGenderFlags)ageGender & Sims3.SimIFace.CAS.CASAgeGenderFlags.AgeMask;
+            builder.Gender = (Sims3.SimIFace.CAS.CASAgeGenderFlags)ageGender & Sims3.SimIFace.CAS.CASAgeGenderFlags.GenderMask;
+            builder.Species = (Sims3.SimIFace.CAS.CASAgeGenderFlags)ageGender & Sims3.SimIFace.CAS.CASAgeGenderFlags.SpeciesMask;
+
+            // Parts: the full CASPart, and the preset APPLIED to the part before it is kept (OutfitUtils.SetOutfit).
+            for (int i = 0; i < partLines.Count; i++)
+            {
+                int eq = partLines[i].IndexOf('=');
+                ResourceKey key;
+                if (eq <= 0 || !OutfitKeyParse(partLines[i].Substring(0, eq), out key))
+                {
+                    continue;
+                }
+
+                Sims3.SimIFace.CAS.CASPart part = new Sims3.SimIFace.CAS.CASPart(key);
+                builder.AddPart(part);
+                string preset = OutfitUnhex(partLines[i].Substring(eq + 1));
+                if (preset.Length > 0)
+                {
+                    if (Sims3.SimIFace.CAS.CASUtils.ApplyPresetToPart(builder, part, preset))
+                    {
+                        builder.SetPartPreset(key, null, preset);
+                    }
+                }
+                else
+                {
+                    builder.SetPartPreset(key, null, string.Empty);
+                }
+            }
+
+            builder.SkinTone = skinKey;
+            builder.SkinToneIndex = skinIndex;
+            if (hair != null)
+            {
+                builder.HairBaseColor = new Vector3(hair[0], hair[1], hair[2]);
+                builder.HairHaloLowColor = new Vector3(hair[3], hair[4], hair[5]);
+                builder.HairHaloHighColor = new Vector3(hair[6], hair[7], hair[8]);
+            }
+
+            if (morph != null)
+            {
+                builder.MorphFat = morph[0];
+                builder.MorphFit = morph[1];
+                builder.MorphThin = morph[2];
+            }
+
+            if (normalWeights != null && normalWeights.Length > 0)
+            {
+                builder.SetSecondaryNormalMapWeights(normalWeights);
+            }
+
+            builder.ClearBlends();
+            for (int i = 0; i < blendLines.Count; i++)
+            {
+                int eq = blendLines[i].IndexOf('=');
+                ResourceKey key;
+                if (eq > 0 && OutfitKeyParse(blendLines[i].Substring(0, eq), out key))
+                {
+                    builder.SetFacialBlend(key, OutfitFloatParse(blendLines[i].Substring(eq + 1)));
+                }
+            }
+
+            if (morph != null)
+            {
+                builder.NumCurls = morph[4];
+                builder.CurlPixelRadius = morph[5];
+            }
+
+            builder.FurMap = furMap;
+
+            // CAS builds the model before it caches the outfit.
+            if (builder.IsRigDirty())
+            {
+                Sims3.Gameplay.CAS.OutfitUtils.SetAutomaticModifiers(builder);
+            }
+
+            builder.BuildModel(0);
+            builder.ApplyBoneDeltas();
+            ResourceKey cached = builder.CacheOutfit(name, true);
+            if (cached == ResourceKey.kInvalidResourceKey)
+            {
+                return null;
+            }
+
+            return new Sims3.SimIFace.CAS.SimOutfit(cached);
+        }
+
+        // The game derives an outfit's resource key from the NAME given to CacheOutfit. The same name twice (another Sim,
+        // another category, a rebuild) means the same key: one outfit overwrites, or reuses, the other. Every rebuild gets
+        // a name of its own.
+        private static int sOutfitSerial;
+
+        private static string OutfitUniqueName(ulong simDescriptionId, uint categoryBit, int index)
+        {
+            sOutfitSerial++;
+            return "MpSync_" + simDescriptionId.ToString(CultureInfo.InvariantCulture) + "_" + categoryBit.ToString(CultureInfo.InvariantCulture)
+                + "_" + index.ToString(CultureInfo.InvariantCulture) + "_" + System.Environment.TickCount.ToString("X", CultureInfo.InvariantCulture)
+                + "_" + sOutfitSerial.ToString(CultureInfo.InvariantCulture);
+        }
+
+        // MP_OUTFIT_STAGE|corr|slot|hexPiece (or slot "clear"): collects one recipe's hex in pieces that fit a bridge frame.
+        private static readonly Dictionary<int, StringBuilder> sOutfitStage = new Dictionary<int, StringBuilder>();
+
+        private static void HandleMpOutfitStage(BridgeCommand command)
+        {
+            if (command.Parts.Length > 2 && command.Parts[2] == "clear")
+            {
+                sOutfitStage.Clear();
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "cleared"));
+                return;
+            }
+
+            if (command.Parts.Length < 4)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_STAGE: slot and piece are required."));
+                return;
+            }
+
+            int slot = int.Parse(command.Parts[2], CultureInfo.InvariantCulture);
+            StringBuilder sb;
+            if (!sOutfitStage.TryGetValue(slot, out sb))
+            {
+                sb = new StringBuilder();
+                sOutfitStage[slot] = sb;
+            }
+
+            sb.Append(command.Parts[3]);
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "len=" + sb.Length.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        // MP_OUTFIT_SET|corr|simObjectId|categoryBit|hexRecipe;hexRecipe;... or @N (staged) ("-" = no outfits): replaces the category.
+        private static void HandleMpOutfitSet(BridgeCommand command)
+        {
+            Sim sim = command.Parts.Length > 4 ? FindSim(ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture)) : null;
+            if (sim == null || sim.SimDescription == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_SET: Sim not found."));
+                return;
+            }
+
+            try
+            {
+                SimDescription desc = sim.SimDescription;
+                uint bit = uint.Parse(command.Parts[3], CultureInfo.InvariantCulture);
+                Sims3.SimIFace.CAS.OutfitCategories category = (Sims3.SimIFace.CAS.OutfitCategories)bit;
+                List<Sims3.SimIFace.CAS.SimOutfit> made = new List<Sims3.SimIFace.CAS.SimOutfit>();
+                if (command.Parts[4] != "-")
+                {
+                    // A recipe is far bigger than one bridge frame (4080 bytes): "@N" = take N recipes staged piece by
+                    // piece with MP_OUTFIT_STAGE (slot 0..N-1).
+                    string[] recipes;
+                    if (command.Parts[4].StartsWith("@"))
+                    {
+                        int staged = int.Parse(command.Parts[4].Substring(1), CultureInfo.InvariantCulture);
+                        recipes = new string[staged];
+                        for (int i = 0; i < staged; i++)
+                        {
+                            StringBuilder piece;
+                            if (!sOutfitStage.TryGetValue(i, out piece))
+                            {
+                                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_SET: recipe " + i.ToString(CultureInfo.InvariantCulture) + " was not staged."));
+                                return;
+                            }
+
+                            recipes[i] = piece.ToString();
+                        }
+
+                        sOutfitStage.Clear();
+                    }
+                    else
+                    {
+                        recipes = command.Parts[4].Split(';');
+                    }
+
+                    Sims3.SimIFace.CAS.SimBuilder builder = new Sims3.SimIFace.CAS.SimBuilder();
+                    try
+                    {
+                        for (int i = 0; i < recipes.Length; i++)
+                        {
+                            Sims3.SimIFace.CAS.SimOutfit built = BuildOutfitFromRecipe(builder, OutfitUnhex(recipes[i]), OutfitUniqueName(desc.SimDescriptionId, bit, i));
+                            if (built == null)
+                            {
+                                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_SET: outfit " + i.ToString(CultureInfo.InvariantCulture) + " could not be built."));
+                                return;
+                            }
+
+                            made.Add(built);
+                        }
+                    }
+                    finally
+                    {
+                        builder.Dispose();
+                    }
+                }
+
+                // Swap: remove the old ones (kept to be uncached after the Sim wears the new ones), append the new.
+                List<Sims3.SimIFace.CAS.SimOutfit> old = new List<Sims3.SimIFace.CAS.SimOutfit>();
+                System.Collections.ArrayList current = desc.GetOutfits(category);
+                for (int i = 0; current != null && i < current.Count; i++)
+                {
+                    Sims3.SimIFace.CAS.SimOutfit o = current[i] as Sims3.SimIFace.CAS.SimOutfit;
+                    if (o != null)
+                    {
+                        old.Add(o);
+                    }
+                }
+
+                desc.RemoveOutfits(category, false);
+                for (int i = 0; i < made.Count; i++)
+                {
+                    if (category == Sims3.SimIFace.CAS.OutfitCategories.Career)
+                    {
+                        made[i].CareerUserFlag = true;
+                    }
+
+                    desc.AddOutfit(made[i], category);
+                }
+
+                if (made.Count > 0)
+                {
+                    try
+                    {
+                        desc.UpdateFromOutfit(category);
+                    }
+                    catch (Exception)
+                    {
+                        SwallowedErrors.Note();
+                    }
+                }
+
+                // The Sim wears the new look right away if it was dressed in this category.
+                if (sim.CurrentOutfitCategory == category && made.Count > 0)
+                {
+                    int index = sim.CurrentOutfitIndex;
+                    if (index < 0 || index >= made.Count)
+                    {
+                        index = 0;
+                    }
+
+                    sim.SwitchToOutfitWithoutSpin(category, made[index], index);
+                }
+
+                for (int i = 0; i < old.Count; i++)
+                {
+                    try
+                    {
+                        old[i].Uncache();
+                    }
+                    catch (Exception)
+                    {
+                        SwallowedErrors.Note();
+                    }
+                }
+
+                string signature = OutfitCategorySignature(desc, bit);
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "set=" + made.Count.ToString(CultureInfo.InvariantCulture) + ";sig=" + (signature.Length == 0 ? "-" : signature)));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_SET: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
+
+        // MP_OUTFIT_TEST|corr|simObjectId|categoryBit|r|g|b: a CAS-like change without the CAS screen: rebuilds the
+        // category's outfits with a new hair colour and commits them (the same CacheOutfit/AddOutfit steps CAS ends with).
+        private static void HandleMpOutfitTest(BridgeCommand command)
+        {
+            try
+            {
+                string get = null;
+                Sim sim = command.Parts.Length > 6 ? FindSim(ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture)) : null;
+                if (sim == null || sim.SimDescription == null)
+                {
+                    SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_TEST: Sim not found."));
+                    return;
+                }
+
+                uint bit = uint.Parse(command.Parts[3], CultureInfo.InvariantCulture);
+                System.Collections.ArrayList list = sim.SimDescription.GetOutfits((Sims3.SimIFace.CAS.OutfitCategories)bit);
+                StringBuilder joined = new StringBuilder();
+                for (int i = 0; list != null && i < list.Count; i++)
+                {
+                    Sims3.SimIFace.CAS.SimOutfit outfit = list[i] as Sims3.SimIFace.CAS.SimOutfit;
+                    if (outfit == null)
+                    {
+                        continue;
+                    }
+
+                    string recipe = BuildOutfitRecipe(outfit);
+                    string r = command.Parts[4], g = command.Parts[5], b = command.Parts[6];
+                    string[] lines = recipe.Split('\n');
+                    for (int j = 0; j < lines.Length; j++)
+                    {
+                        if (lines[j].StartsWith("HC="))
+                        {
+                            lines[j] = "HC=" + r + "," + g + "," + b + "," + r + "," + g + "," + b + "," + r + "," + g + "," + b;
+                        }
+                    }
+
+                    joined.Append(joined.Length > 0 ? ";" : string.Empty).Append(OutfitHex(string.Join("\n", lines)));
+                }
+
+                get = joined.Length == 0 ? "-" : joined.ToString();
+                string[] parts = new string[] { "MP_OUTFIT_SET", command.CorrelationId, command.Parts[2], command.Parts[3], get };
+                BridgeCommand set = new BridgeCommand();
+                set.Name = "MP_OUTFIT_SET";
+                set.CorrelationId = command.CorrelationId;
+                set.Parts = parts;
+                HandleMpOutfitSet(set);
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_TEST: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
+
+        // MP_CLEAR|corr|simObjectId: cancel the whole queue of this game's copy of another player's Sim, so the next
+        // order runs now instead of waiting behind an action that never ends by itself (watching TV, relaxing...).
+        private static void HandleMpClear(BridgeCommand command)
+        {
+            Sim sim = command.Parts.Length > 2 ? FindSim(ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture)) : null;
+            if (sim == null || sim.InteractionQueue == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_CLEAR: Sim not found."));
+                return;
+            }
+
+            // With a target: only when that object exists here. Objects made during play (the food tray, the cutting
+            // board of a meal) have other ids in each game; the copy's own game already goes on with that chain.
+            if (command.Parts.Length > 3 && command.Parts[3] != "-" && command.Parts[3] != "0"
+                && FindTargetObject(ulong.Parse(command.Parts[3], CultureInfo.InvariantCulture)) == null)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "cleared=0;skip=target-missing"));
+                return;
+            }
+
+            int count = sim.InteractionQueue.Count;
+            sim.InteractionQueue.CancelAllInteractions();
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "cleared=" + count.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        // Objects made during play (a dish, the cutting board of a meal) get another id in each game. The owner's game
+        // says what the object is, where it is and, for a dish, how good it came out; the other games find their own
+        // object of that type there (MP_MATCH) and give it the same quality (MP_QUALITY).
+        private static string DescribeTarget(IGameObject target)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            GameObject obj = target as GameObject;
+            if (obj == null || target is Sim || target is Lot || target is Terrain)
+            {
+                return ":-1:::";
+            }
+
+            int quality = -1;
+            try
+            {
+                Sims3.Gameplay.Objects.CookingObjects.ServingContainer dish = obj as Sims3.Gameplay.Objects.CookingObjects.ServingContainer;
+                if (dish != null && dish.CookingProcess != null)
+                {
+                    // quality + 100 x cooked state (0 raw, 1 cooked, 2 burnt): a burnt dish also looks different.
+                    quality = (int)dish.CookingProcess.Quality + 100 * (int)dish.CookingProcess.FoodState;
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            Vector3 at = obj.Position;
+            return BridgeCodec.EncodeText(obj.GetType().FullName) + ":" + quality.ToString(c) + ":"
+                + at.x.ToString("R", c) + ":" + at.y.ToString("R", c) + ":" + at.z.ToString("R", c);
+        }
+
+        // MP_MATCH|corr|actorId|hexType|x|y|z -> "id=<objectId>" (0 = none): what the actor holds of that type, else the
+        // nearest object of that type within 12 m of the spot.
+        private static void HandleMpMatch(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            Sim actor = command.Parts.Length > 6 ? FindSim(ulong.Parse(command.Parts[2], c)) : null;
+            string type = command.Parts.Length > 6 ? BridgeCodec.DecodeText(command.Parts[3]) : string.Empty;
+            if (actor == null || type.Length == 0)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_MATCH needs actor, type and position."));
+                return;
+            }
+
+            Vector3 at = new Vector3(float.Parse(command.Parts[4], c), float.Parse(command.Parts[5], c), float.Parse(command.Parts[6], c));
+            GameObject best = null;
+            float bestDistance = 12f * 12f;
+            try
+            {
+                foreach (GameObject obj in Sims3.Gameplay.Queries.GetObjects<GameObject>(at, 12f))
+                {
+                    if (obj == null || obj.HasBeenDestroyed || obj.GetType().FullName != type)
+                    {
+                        continue;
+                    }
+
+                    // Held by the actor itself: that is the one.
+                    if (obj.Parent == actor)
+                    {
+                        best = obj;
+                        break;
+                    }
+
+                    Vector3 delta = obj.Position - at;
+                    float distance = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
+                    if (distance < bestDistance)
+                    {
+                        bestDistance = distance;
+                        best = obj;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "id=" + (best != null ? best.ObjectId.Value.ToString(c) : "0")));
+        }
+
+        // MP_QUALITY|corr|objectId|quality
+        private static void HandleMpQuality(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            GameObject obj = command.Parts.Length > 3 ? FindTargetObject(ulong.Parse(command.Parts[2], c)) as GameObject : null;
+            Sims3.Gameplay.Objects.CookingObjects.ServingContainer dish = obj as Sims3.Gameplay.Objects.CookingObjects.ServingContainer;
+            if (dish == null || dish.CookingProcess == null)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "set=0;why=not-a-dish"));
+                return;
+            }
+
+            int wire = int.Parse(command.Parts[3], c);
+            Quality quality = (Quality)(wire % 100);
+            string before = dish.CookingProcess.Quality.ToString() + "/" + dish.CookingProcess.FoodState.ToString();
+            dish.CookingProcess.Quality = quality;
+            if (wire >= 100)
+            {
+                Sims3.Gameplay.Objects.CookingObjects.FoodCookState state = (Sims3.Gameplay.Objects.CookingObjects.FoodCookState)(wire / 100);
+                if (dish.CookingProcess.FoodState != state)
+                {
+                    dish.CookingProcess.FoodState = state;
+                    try
+                    {
+                        dish.CreateFoodOrSetMaterial(); // redraw: burnt and cooked food look different
+                    }
+                    catch (Exception)
+                    {
+                        SwallowedErrors.Note();
+                    }
+                }
+            }
+            int strength;
+            if (Sims3.Gameplay.Skills.Cooking.MealQualityToBuffStrengthMap.TryGetValue(quality, out strength))
+            {
+                dish.CookingProcess.BuffStrength = strength;
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "set=1;from=" + before + ";to=" + quality.ToString()
+                + "/" + dish.CookingProcess.FoodState.ToString()));
+        }
+
+        // MP_DEVICES|corr -> "id,on;..." for the TVs and stereos of the active household's home lot.
+        private static void HandleMpDevices(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            StringBuilder list = new StringBuilder();
+            Household home = Household.ActiveHousehold;
+            if (home != null && home.LotHome != null)
+            {
+                foreach (GameObject obj in home.LotHome.GetObjects<GameObject>())
+                {
+                    Sims3.Gameplay.Objects.Electronics.TV tv = obj as Sims3.Gameplay.Objects.Electronics.TV;
+                    Sims3.Gameplay.Objects.Electronics.Stereo stereo = obj as Sims3.Gameplay.Objects.Electronics.Stereo;
+                    if (tv == null && stereo == null)
+                    {
+                        continue;
+                    }
+
+                    bool on = tv != null ? tv.TurnedOn : stereo.TurnedOn;
+                    string channel = tv != null && on ? TvChannel(tv) : string.Empty;
+                    list.Append(obj.ObjectId.Value.ToString(c)).Append(',').Append(on ? "1" : "0")
+                        .Append(',').Append(BridgeCodec.EncodeText(channel)).Append(';');
+                }
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", list.ToString()));
+        }
+
+        // MP_DEVICE|corr|objectId|1|0
+        private static void HandleMpDevice(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            GameObject obj = command.Parts.Length > 3 ? FindTargetObject(ulong.Parse(command.Parts[2], c)) as GameObject : null;
+            bool on = command.Parts.Length > 3 && command.Parts[3] == "1";
+            string result = "done=0";
+            Sims3.Gameplay.Objects.Electronics.TV tv = obj as Sims3.Gameplay.Objects.Electronics.TV;
+            Sims3.Gameplay.Objects.Electronics.Stereo stereo = obj as Sims3.Gameplay.Objects.Electronics.Stereo;
+            string wantedChannel = command.Parts.Length > 4 && command.Parts[4] != "-" ? BridgeCodec.DecodeText(command.Parts[4]) : string.Empty;
+            if (tv != null && tv.TurnedOn != on)
+            {
+                if (on)
+                {
+                    // The channel the TV shows in the other game (each game would otherwise pick one at random).
+                    FieldInfo channel = typeof(Sims3.Gameplay.Objects.Electronics.TV).GetField("mLastPlayedChannel", BindingFlags.NonPublic | BindingFlags.Instance);
+                    tv.TurnTvOn(wantedChannel.Length > 0 ? wantedChannel : (channel != null ? channel.GetValue(tv) as string : null), null);
+                }
+                else
+                {
+                    tv.TurnTvOff(null);
+                }
+
+                result = "done=1";
+            }
+            else if (tv != null && on && wantedChannel.Length > 0 && TvChannel(tv) != wantedChannel)
+            {
+                tv.ChangePlayingChannel(wantedChannel, null);
+                result = "done=1;channel=1";
+            }
+            else if (stereo != null && stereo.TurnedOn != on)
+            {
+                if (on)
+                {
+                    stereo.TurnOn();
+                }
+                else
+                {
+                    stereo.TurnOff();
+                }
+
+                result = "done=1";
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", result));
+        }
+
+        private static string TvChannel(Sims3.Gameplay.Objects.Electronics.TV tv)
+        {
+            try
+            {
+                FieldInfo playing = typeof(Sims3.Gameplay.Objects.Electronics.TV).GetField("mPlayingChannel", BindingFlags.NonPublic | BindingFlags.Instance);
+                return playing != null ? (playing.GetValue(tv) as string ?? string.Empty) : string.Empty;
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return string.Empty;
+            }
+        }
+
+        // MP_NOFIRE|corr|descId,descId,… : the Sims here that are copies of other players' Sims. Each game cooks at its
+        // own pace, so a copy's pot can stay on the stove after its owner's food is done (a fire in one game only).
+        // Their cooking never overcooks: burnt or not comes from the owner's game (MP_QUALITY).
+        private static readonly Dictionary<ulong, bool> sMpNoFire = new Dictionary<ulong, bool>();
+        private static int sMpNoFireSaved;
+
+        private static void HandleMpNoFire(BridgeCommand command)
+        {
+            sMpNoFire.Clear();
+            string list = command.Parts.Length > 2 ? command.Parts[2] : string.Empty;
+            foreach (string part in list.Split(','))
+            {
+                ulong id;
+                if (part.Length > 0 && ulong.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out id))
+                {
+                    sMpNoFire[id] = true;
+                }
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "copies=" + sMpNoFire.Count.ToString(CultureInfo.InvariantCulture)
+                + ";saved=" + sMpNoFireSaved.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        private static void PollMpNoFire()
+        {
+            if (sMpNoFire.Count == 0)
+            {
+                return;
+            }
+
+            foreach (ulong desc in sMpNoFire.Keys)
+            {
+                SimDescription sd = SimDescription.Find(desc);
+                Sim sim = sd != null ? sd.CreatedSim : null;
+                if (sim == null || sim.HasBeenDestroyed)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    List<GameObject> candidates = new List<GameObject>();
+                    InteractionInstance running = sim.InteractionQueue != null ? sim.InteractionQueue.RunningInteraction : null;
+                    if (running != null && running.Target is GameObject)
+                    {
+                        candidates.Add((GameObject)running.Target);
+                    }
+
+                    if (sim.LotCurrent != null)
+                    {
+                        foreach (GameObject onLot in sim.LotCurrent.GetObjects<GameObject>())
+                        {
+                            candidates.Add(onLot);
+                        }
+                    }
+
+                    foreach (GameObject obj in candidates)
+                    {
+                        Sims3.Gameplay.Interfaces.IPartOfCookingProcess part = obj as Sims3.Gameplay.Interfaces.IPartOfCookingProcess;
+                        if (part == null || part.CookingProcess == null || part.CookingProcess.PreparerId != desc)
+                        {
+                            continue;
+                        }
+
+                        if (part.CookingProcess.FoodState != Sims3.Gameplay.Objects.CookingObjects.FoodCookState.Uncooked
+                            && part.CookingProcess.OvercookMinutes > 0f)
+                        {
+                            part.CookingProcess.OvercookMinutes = 0f;
+                            sMpNoFireSaved++;
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+            }
+        }
+
+        // Relationships: after a social the game of the player whose Sim started it has the result (accepted or not,
+        // how much the liking moved, the new mood of the talk). The other games copy those values (MP_SETREL), so the
+        // two Sims like each other the same in every game. Fields, by reflection: LongTermRelationship mLiking,
+        // mCurrentLtr, mInteraction; ShortTermContext mCurrentStc, mCurrentCommodityType, mCurrentCommodityValue.
+        private static SimDescription FindDescForRel(string id)
+        {
+            ulong value = ulong.Parse(id, CultureInfo.InvariantCulture);
+            SimDescription sd = SimDescription.Find(value);
+            if (sd == null)
+            {
+                Sim sim = FindSim(value);
+                sd = sim != null ? sim.SimDescription : null;
+            }
+
+            return sd;
+        }
+
+        private static object RelField(object owner, string name)
+        {
+            FieldInfo f = owner.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance);
+            return f != null ? f.GetValue(owner) : null;
+        }
+
+        private static void SetRelField(object owner, string name, object value)
+        {
+            FieldInfo f = owner.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance);
+            if (f != null)
+            {
+                f.SetValue(owner, value);
+            }
+        }
+
+        // MP_REL|corr|simA|simB (description or object ids) -> "a=desc;b=desc;liking;ltr;bits;stc;commodity;value" | "none"
+        private static void HandleMpRel(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            SimDescription a = command.Parts.Length > 3 ? FindDescForRel(command.Parts[2]) : null;
+            SimDescription b = command.Parts.Length > 3 ? FindDescForRel(command.Parts[3]) : null;
+            Relationship rel = a != null && b != null ? Relationship.Get(a, b, false) : null;
+            if (rel == null)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "none"));
+                return;
+            }
+
+            LongTermRelationship ltr = rel.LTR;
+            ShortTermContext stc = rel.STC;
+            string report = a.SimDescriptionId.ToString(c) + ";" + b.SimDescriptionId.ToString(c) + ";"
+                + ltr.Liking.ToString("R", c) + ";"
+                + ((int)ltr.CurrentLTR).ToString(c) + ";"
+                + Convert.ToInt64(RelField(ltr, "mInteraction")).ToString(c) + ";"
+                + Convert.ToInt64(RelField(stc, "mCurrentStc")).ToString(c) + ";"
+                + Convert.ToInt64(RelField(stc, "mCurrentCommodityType")).ToString(c) + ";"
+                + ((float)RelField(stc, "mCurrentCommodityValue")).ToString("R", c);
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", report));
+        }
+
+        // MP_SETREL|corr|descA|descB|liking|ltr|bits|stc|commodity|value
+        private static void HandleMpSetRel(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            SimDescription a = command.Parts.Length > 9 ? FindDescForRel(command.Parts[2]) : null;
+            SimDescription b = command.Parts.Length > 9 ? FindDescForRel(command.Parts[3]) : null;
+            if (a == null || b == null)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "set=0;why=sim-missing"));
+                return;
+            }
+
+            Relationship rel = Relationship.Get(a, b, true);
+            if (rel == null)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "set=0;why=no-relationship"));
+                return;
+            }
+
+            LongTermRelationship ltr = rel.LTR;
+            ShortTermContext stc = rel.STC;
+            float liking = float.Parse(command.Parts[4], c);
+            Sims3.UI.Controller.LongTermRelationshipTypes kind = (Sims3.UI.Controller.LongTermRelationshipTypes)short.Parse(command.Parts[5], c);
+            string before = ltr.Liking.ToString("F1", c) + "/" + ltr.CurrentLTR.ToString();
+            try
+            {
+                FieldInfo bitsField = typeof(LongTermRelationship).GetField("mInteraction", BindingFlags.NonPublic | BindingFlags.Instance);
+                if (ltr.CurrentLTR != kind)
+                {
+                    MethodInfo change = typeof(LongTermRelationship).GetMethod("ChangeState", BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (change != null)
+                    {
+                        change.Invoke(ltr, new object[] { (object)kind });
+                    }
+                }
+
+                if (bitsField != null)
+                {
+                    bitsField.SetValue(ltr, Enum.ToObject(bitsField.FieldType, long.Parse(command.Parts[6], c)));
+                }
+
+                SetRelField(ltr, "mLiking", liking);
+                FieldInfo stcField = typeof(ShortTermContext).GetField("mCurrentStc", BindingFlags.NonPublic | BindingFlags.Instance);
+                FieldInfo commodityField = typeof(ShortTermContext).GetField("mCurrentCommodityType", BindingFlags.NonPublic | BindingFlags.Instance);
+                if (stcField != null)
+                {
+                    stcField.SetValue(stc, Enum.ToObject(stcField.FieldType, long.Parse(command.Parts[7], c)));
+                }
+
+                if (commodityField != null)
+                {
+                    commodityField.SetValue(stc, Enum.ToObject(commodityField.FieldType, long.Parse(command.Parts[8], c)));
+                }
+
+                SetRelField(stc, "mCurrentCommodityValue", float.Parse(command.Parts[9], c));
+                MethodInfo ui = typeof(LongTermRelationship).GetMethod("UpdateUI", BindingFlags.NonPublic | BindingFlags.Instance);
+                if (ui != null)
+                {
+                    ui.Invoke(ltr, new object[0]);
+                }
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "set=0;why=" + e.GetType().Name));
+                return;
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "set=1;from=" + before + ";to="
+                + ltr.Liking.ToString("F1", c) + "/" + ltr.CurrentLTR.ToString() + ";stc=" + stc.CurrentSTC.ToString()));
+        }
+
+        // MP_FIRES|corr -> "x,y,z;…" of every fire on the active household's home lot.
+        private static void HandleMpFires(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            StringBuilder list = new StringBuilder();
+            Household home = Household.ActiveHousehold;
+            if (home != null && home.LotHome != null)
+            {
+                foreach (Sims3.Gameplay.Objects.Fire fire in home.LotHome.GetObjects<Sims3.Gameplay.Objects.Fire>())
+                {
+                    Vector3 at = fire.Position;
+                    list.Append(at.x.ToString("F2", c)).Append(',').Append(at.y.ToString("F2", c)).Append(',').Append(at.z.ToString("F2", c)).Append(';');
+                }
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", list.ToString()));
+        }
+
+        // MP_FIREAT|corr|x|y|z: the same fire as in the game of the player whose Sim started it.
+        private static void HandleMpFireAt(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            Vector3 at = new Vector3(float.Parse(command.Parts[2], c), float.Parse(command.Parts[3], c), float.Parse(command.Parts[4], c));
+            Sims3.Gameplay.Objects.Fire fire = null;
+            try
+            {
+                fire = Sims3.Gameplay.Controllers.FireManager.AddFire(at, true);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "started=" + (fire != null ? "1" : "0")));
+        }
+
+        // MP_FIREOUT|corr|x,z;x,z;… : the fires within 3 m of these spots go out (they were put out in the other game).
+        private static void HandleMpFireOut(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            List<Vector3> spots = new List<Vector3>();
+            string list = command.Parts.Length > 2 ? command.Parts[2] : string.Empty;
+            foreach (string spot in list.Split(';'))
+            {
+                string[] f = spot.Split(',');
+                if (f.Length >= 2)
+                {
+                    spots.Add(new Vector3(float.Parse(f[0], c), 0f, float.Parse(f[1], c)));
+                }
+            }
+
+            int done = 0;
+            foreach (Sims3.Gameplay.Objects.Fire fire in Sims3.Gameplay.Queries.GetObjects<Sims3.Gameplay.Objects.Fire>())
+            {
+                Vector3 at = fire.Position;
+                foreach (Vector3 spot in spots)
+                {
+                    if ((at.x - spot.x) * (at.x - spot.x) + (at.z - spot.z) * (at.z - spot.z) <= 9f)
+                    {
+                        try
+                        {
+                            fire.ExtinguishFireNow(true);
+                            done++;
+                        }
+                        catch (Exception)
+                        {
+                            SwallowedErrors.Note();
+                        }
+
+                        break;
+                    }
+                }
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "out=" + done.ToString(c)));
+        }
+
+        // MP_DROPDISH|corr|objectId -> "exists=0" | "deleted=1" | "deleted=0;why=…": the plate of a copy that its owner
+        // already washed up in its own game; this game's copy did not, so the plate would stay here only. Only food
+        // and plates are ever deleted, and never while a Sim holds or uses it.
+        private static void HandleMpDropDish(BridgeCommand command)
+        {
+            GameObject obj = command.Parts.Length > 2 ? FindTargetObject(ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture)) as GameObject : null;
+            if (obj == null || obj.HasBeenDestroyed)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "exists=0"));
+                return;
+            }
+
+            if (!(obj is Sims3.Gameplay.Objects.CookingObjects.ServingContainer) && !(obj is Sims3.Gameplay.Objects.CookingObjects.IEdible))
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "deleted=0;why=not-a-plate"));
+                return;
+            }
+
+            if (obj.Parent is Sim || obj.ActorsUsingMe.Count > 0)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "deleted=0;why=in-use"));
+                return;
+            }
+
+            obj.Destroy();
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "deleted=1"));
+        }
+
+        // MP_PLACEEAT|corr|dishId|tableId|chairId(or 0)|x|z: put the copy's plate (still on the counter) at the owner's
+        // place at the table: in front of the owner's chair (or spot x,z). Its "Eat" then walks straight to that chair
+        // and eats (the game's own way for food already served at a table) - no carrying it around first.
+        private static void HandleMpPlaceEat(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            GameObject dish = command.Parts.Length > 6 ? FindTargetObject(ulong.Parse(command.Parts[2], c)) as GameObject : null;
+            Sims3.Gameplay.Objects.CookingObjects.IEatingSurface table = command.Parts.Length > 6
+                ? FindTargetObject(ulong.Parse(command.Parts[3], c)) as Sims3.Gameplay.Objects.CookingObjects.IEatingSurface : null;
+            if (dish == null || table == null || !(dish is Sims3.Gameplay.Objects.CookingObjects.IEdible))
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "placed=0;why=dish-or-table-missing"));
+                return;
+            }
+
+            if (dish.Parent is Sim)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "placed=0;why=held"));
+                return;
+            }
+
+            Vector3 spot = new Vector3(float.Parse(command.Parts[5], c), 0f, float.Parse(command.Parts[6], c));
+            ulong chairId = ulong.Parse(command.Parts[4], c);
+            GameObject chairObject = chairId != 0 ? FindTargetObject(chairId) as GameObject : null;
+            if (chairObject != null)
+            {
+                spot = chairObject.Position;
+            }
+
+            GameObject tableObject = table as GameObject;
+            Sims3.Gameplay.Objects.CookingObjects.SlotPair best = null;
+            float bestDistance = float.MaxValue;
+            foreach (Sims3.Gameplay.Objects.CookingObjects.SlotPair pair in table.FoodSlotPairs)
+            {
+                if (pair == null || tableObject.GetContainedObject(pair.FoodSlot) != null)
+                {
+                    continue; // a place where food already is
+                }
+
+                Vector3 at = tableObject.GetSlotPosition(pair.ChairSlot);
+                float distance = (at.x - spot.x) * (at.x - spot.x) + (at.z - spot.z) * (at.z - spot.z);
+                if (distance < bestDistance)
+                {
+                    bestDistance = distance;
+                    best = pair;
+                }
+            }
+
+            bool placed = best != null && dish.ParentToSlot(tableObject, best.FoodSlot);
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "placed=" + (placed ? "1" : "0")
+                + (best == null ? ";why=no-free-place" : string.Empty)));
+        }
+
+        // MP_SEATEAT|corr|simObjectId|tableId|chairId(or 0)|x|z: the copy holds its plate; instead of the table its own
+        // game would pick (each game picks another one: inside / outside), it sits at the owner's table, at the place
+        // nearest the owner's chair (or spot x,z), and eats there. Done the way the game itself does it
+        // (IEatingSurface.GetSitHereForEatingTransition, then EatHeldFood).
+        private static void HandleMpSeatEat(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            Sim sim = command.Parts.Length > 6 ? FindSim(ulong.Parse(command.Parts[2], c)) : null;
+            Sims3.Gameplay.Objects.CookingObjects.IEatingSurface table = command.Parts.Length > 6
+                ? FindTargetObject(ulong.Parse(command.Parts[3], c)) as Sims3.Gameplay.Objects.CookingObjects.IEatingSurface : null;
+            if (sim == null || table == null)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "seated=0;why=sim-or-table-missing"));
+                return;
+            }
+
+            Sims3.Gameplay.Objects.CookingObjects.IEdible food = sim.GetObjectInRightHand() as Sims3.Gameplay.Objects.CookingObjects.IEdible;
+            if (food == null)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "seated=0;why=no-food-in-hand"));
+                return;
+            }
+
+            Vector3 spot = new Vector3(float.Parse(command.Parts[5], c), 0f, float.Parse(command.Parts[6], c));
+            Sims3.Gameplay.Interfaces.ISittable chair = null;
+            ulong chairId = ulong.Parse(command.Parts[4], c);
+            if (chairId != 0)
+            {
+                GameObject chairObject = FindTargetObject(chairId) as GameObject;
+                chair = chairObject as Sims3.Gameplay.Interfaces.ISittable;
+                if (chairObject != null)
+                {
+                    spot = chairObject.Position;
+                }
+            }
+
+            GameObject tableObject = table as GameObject;
+            Sims3.Gameplay.Objects.CookingObjects.SlotPair best = null;
+            float bestDistance = float.MaxValue;
+            foreach (Sims3.Gameplay.Objects.CookingObjects.SlotPair pair in table.FoodSlotPairs)
+            {
+                if (pair == null)
+                {
+                    continue;
+                }
+
+                Vector3 at = tableObject.GetSlotPosition(pair.ChairSlot);
+                float distance = (at.x - spot.x) * (at.x - spot.x) + (at.z - spot.z) * (at.z - spot.z);
+                if (distance < bestDistance)
+                {
+                    bestDistance = distance;
+                    best = pair;
+                }
+            }
+
+            if (best == null)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "seated=0;why=no-place"));
+                return;
+            }
+
+            if (chair == null)
+            {
+                // The chair at that place of the table.
+                Vector3 place = tableObject.GetSlotPosition(best.ChairSlot);
+                float near = 1.5f * 1.5f;
+                foreach (GameObject obj in Sims3.Gameplay.Queries.GetObjects<GameObject>(place, 1.5f))
+                {
+                    Sims3.Gameplay.Interfaces.ISittable seat = obj as Sims3.Gameplay.Interfaces.ISittable;
+                    if (seat == null)
+                    {
+                        continue;
+                    }
+
+                    Vector3 delta = obj.Position - place;
+                    float d2 = delta.x * delta.x + delta.z * delta.z;
+                    if (d2 < near)
+                    {
+                        near = d2;
+                        chair = seat;
+                    }
+                }
+            }
+
+            if (chair == null)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "seated=0;why=no-chair"));
+                return;
+            }
+
+            InteractionPriority priority = new InteractionPriority(InteractionPriorityLevel.UserDirected);
+            InteractionInstance sit = table.GetSitHereForEatingTransition(sim, chair, best, priority, false, true);
+            InteractionInstance eat = Sims3.Gameplay.Objects.CookingObjects.EatHeldFood.Singleton.CreateInstance(food, sim, priority, false, true);
+            if (sit == null || eat == null)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "seated=0;why=no-interaction"));
+                return;
+            }
+
+            // Its own choice (walking to another table) stops; the plate stays in its hand.
+            sim.InteractionQueue.CancelAllInteractions();
+            bool added = sim.InteractionQueue.Add(sit) && sim.InteractionQueue.Add(eat);
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "seated=" + (added ? "1" : "0")
+                + ";stillHolding=" + (sim.GetObjectInRightHand() == food as GameObject ? "1" : "0")));
+        }
+
+        // MP_FINISHCOOK|corr|simObjectId: the food this Sim is cooking (pot, pan, dish in the oven within 10 m) is done
+        // now. Each game cooks at its own pace; when the owner's food is ready the copy's must not stay on the stove
+        // (it would burn, or catch fire). Its own cooking interaction then serves it as usual.
+        private static void HandleMpFinishCook(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            Sim sim = command.Parts.Length > 2 ? FindSim(ulong.Parse(command.Parts[2], c)) : null;
+            if (sim == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_FINISHCOOK: Sim not found."));
+                return;
+            }
+
+            int done = 0;
+            try
+            {
+                // The pot/pan the Sim is cooking with right now (it sits in the stove's slot, which a search by
+                // position does not always return), then anything cooking around it.
+                List<GameObject> candidates = new List<GameObject>();
+                InteractionInstance running = sim.InteractionQueue != null ? sim.InteractionQueue.RunningInteraction : null;
+                if (running != null && running.Target is GameObject)
+                {
+                    candidates.Add((GameObject)running.Target);
+                }
+
+                foreach (GameObject near in Sims3.Gameplay.Queries.GetObjects<GameObject>(sim.Position, 10f))
+                {
+                    candidates.Add(near);
+                }
+
+                foreach (GameObject obj in candidates)
+                {
+                    Sims3.Gameplay.Interfaces.IPartOfCookingProcess part = obj as Sims3.Gameplay.Interfaces.IPartOfCookingProcess;
+                    if (part == null || part.CookingProcess == null)
+                    {
+                        continue;
+                    }
+
+                    Sims3.Gameplay.Objects.CookingObjects.CookingProcess process = part.CookingProcess;
+                    if (process.FoodState == Sims3.Gameplay.Objects.CookingObjects.FoodCookState.Uncooked
+                        && (process.PreparerId == 0 || process.PreparerId == sim.SimDescription.SimDescriptionId))
+                    {
+                        process.CookTimeLeftMinutes = 0.01f; // the next cooking tick marks it Cooked
+                        done++;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "finished=" + done.ToString(c)));
+        }
+
+        // MP_TEST_AUTOSPEED|corr: the same two steps as LotManager.SetAutoGameSpeed when the whole family sleeps.
+        private static void HandleMpTestAutoSpeed(BridgeCommand command)
+        {
+            if (sAutoGameSpeedField == null)
+            {
+                sAutoGameSpeedField = typeof(LotManager).GetField("sAutoGameSpeedEnabled", BindingFlags.NonPublic | BindingFlags.Static);
+            }
+
+            Sims3.Gameplay.Gameflow.SetGameSpeed(Sims3.SimIFace.Gameflow.GameSpeed.Skip, Sims3.Gameplay.Gameflow.SetGameSpeedContext.Gameplay);
+            if (sAutoGameSpeedField != null)
+            {
+                sAutoGameSpeedField.SetValue(null, true);
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "speed=" + Sims3.Gameplay.Gameflow.CurrentGameSpeed.ToString()));
+        }
+
+        private static void PollMpTimeLock()
+        {
+            if (sMpTimeLockSpeed.Length == 0 || !sPlayerMode || !SafeIsInWorld())
+            {
+                return;
+            }
+
+            try
+            {
+                if (GameStates.IsGameShuttingDown || GameStates.IsWorldShuttingDown || GameStates.IsTravelling || GameStates.IsCasState)
+                {
+                    return;
+                }
+
+                OptionsModel options = Responder.Instance != null ? Responder.Instance.OptionsModel as OptionsModel : null;
+                if (options != null && options.SaveGameInProgress)
+                {
+                    return;
+                }
+
+                bool paused = Sims3.Gameplay.Gameflow.CurrentGameSpeed == Sims3.SimIFace.Gameflow.GameSpeed.Pause;
+                bool sessionPaused = sMpTimeLockSpeed == "Pause";
+                // Running session: only a pause is undone (a player's own speed pick reaches the bridge through the
+                // speed watchdog and comes back as the session speed). Paused session (the host paused): stay paused.
+                if (sessionPaused ? paused : !paused)
+                {
+                    return;
+                }
+
+                sSuppressSpeedCapture = true;
+                try
+                {
+                    if (Sims3.Gameplay.Gameflow.GameSpeedLocked)
+                    {
+                        Sims3.Gameplay.Gameflow.JustUnlockGameSpeed(); // the dialog / menu that locked it stays open
+                    }
+
+                    Sims3.Gameplay.Gameflow.SetGameSpeed(ParseSpeed(sMpTimeLockSpeed), Sims3.Gameplay.Gameflow.SetGameSpeedContext.GameStates);
+                    sCurrentSpeed = sMpTimeLockSpeed;
+                    sMpTimeLockRestores++;
+                }
+                finally
+                {
+                    sSuppressSpeedCapture = false;
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        // MP_CLOCK|corr -> SIM_STATUS_PROBE ok "minuteOfWeek" (0 = Sunday 00:00), as SET_WORLD_TIME counts it.
+        private static void HandleMpClock(BridgeCommand command)
+        {
+            long minute = (SimClock.CurrentTicks * 2) / WorldClockSet.TicksPerTwoMinutes;
+            int ofWeek = (int)(minute % WorldClockSet.MinutesPerWeek);
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", ofWeek.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        // MP_GREET|corr|simId|lotId: another player's Sim came to this lot in its own game, where it was let in; here it
+        // is an NPC visitor nobody greeted, so the house keeps it out. Greet it the way "Invite in" does.
+        // MP_HOST_INVITE|corr|guestSimId|lotId: another player's Sim came to visit a home of THIS game's player. The
+        // game does not let a player-controlled resident invite a visitor by itself (VisitSituation waits for the
+        // player's "Invite In" click; only NPC hosts invite on their own), so the visitor's copy waited at the door
+        // forever. Here a resident who is home walks over and does "Invite In" on its own (no click), then the
+        // visitor is greeted as MP_GREET does. Nothing happens on a lot that is not the active household's home.
+        private static void HandleMpHostInvite(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            Sim guest = command.Parts.Length > 3 ? FindSim(ulong.Parse(command.Parts[2], c)) : null;
+            Lot lot = command.Parts.Length > 3 ? LotManager.GetLot(ulong.Parse(command.Parts[3], c)) : null;
+            if (guest == null || lot == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_HOST_INVITE: Sim or lot not found."));
+                return;
+            }
+
+            Household home = lot.Household;
+            if (home == null || home != Household.ActiveHousehold || guest.Household == home)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "invited=0;why=not-this-players-home"));
+                return;
+            }
+
+            Sim host = null;
+            if (Sim.ActiveActor != null && Sim.ActiveActor.Household == home && Sim.ActiveActor.LotCurrent == lot)
+            {
+                host = Sim.ActiveActor;
+            }
+            else
+            {
+                foreach (Sim member in home.Sims)
+                {
+                    if (member != null && member.LotCurrent == lot && member.SimDescription != null && member.SimDescription.TeenOrAbove)
+                    {
+                        host = member;
+                        break;
+                    }
+                }
+            }
+
+            string invited = "0";
+            string why = "nobody-home";
+            if (host != null)
+            {
+                try
+                {
+                    // "Invite In" (the visit's own social); when the game refuses it, a visible "Greet Friendly".
+                    string[] socials = new string[] { "Invite In", "Greet Friendly" };
+                    why = "queue-refused";
+                    for (int i = 0; i < socials.Length && invited == "0"; i++)
+                    {
+                        SocialInteractionA.Definition definition = i == 0
+                            ? (SocialInteractionA.Definition)new Sims3.Gameplay.Situations.NotAutonomousForSelectableSims(socials[i], new string[0], null, false)
+                            : new SocialInteractionA.Definition(socials[i], new string[0], null, false);
+                        InteractionObjectPair pair = new InteractionObjectPair(definition, guest);
+                        InteractionInstanceParameters parameters = new InteractionInstanceParameters(
+                            pair, host, new InteractionPriority(InteractionPriorityLevel.High), false, true);
+                        InteractionInstance instance = pair.InteractionDefinition.CreateInstanceFromParameters(ref parameters);
+                        if (instance != null && host.InteractionQueue.Add(instance))
+                        {
+                            invited = "1";
+                            why = "host=" + host.ObjectId.Value.ToString(c) + ";social=" + socials[i];
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    why = "error:" + e.GetType().Name;
+                    SwallowedErrors.Note();
+                }
+            }
+
+            // "Invite In" is only allowed while the visitor is NOT greeted yet (SocialTest.TestInviteIn), and its own
+            // callback greets it and walks it inside. So when the invitation was queued, leave the greeting to it
+            // (the controller forces MP_GREET later as a backup). Only when nobody could invite, let it in now.
+            if (invited == "1")
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "invited=1;" + why));
+                return;
+            }
+
+            if (!guest.IsGreetedOnLot(lot))
+            {
+                guest.GreetSimOnLot(lot);
+            }
+
+            try
+            {
+                Sims3.Gameplay.Situations.VisitSituation.SetVisitToGreeted(guest);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "invited=" + invited + ";" + why));
+        }
+
+        private static readonly Dictionary<string, bool> sMpRoomCacheCleared = new Dictionary<string, bool>();
+
+        private static void HandleMpGreet(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            Sim sim = command.Parts.Length > 3 ? FindSim(ulong.Parse(command.Parts[2], c)) : null;
+            Lot lot = command.Parts.Length > 3 ? LotManager.GetLot(ulong.Parse(command.Parts[3], c)) : null;
+            if (sim == null || lot == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_GREET: Sim or lot not found."));
+                return;
+            }
+
+            // A resident is home, not a visitor: greeting it, ending a "visit" or dropping its room cache every 10 s
+            // only broke its walks inside its own house (routes cut, copy stuck, then teleported).
+            if (sim.LotHome == lot || (sim.Household != null && lot.Household == sim.Household))
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "greeted=1;skip=resident"));
+                return;
+            }
+
+            // At THIS player's home a resident invites the visitor in (MP_HOST_INVITE): greeting it here first
+            // would make the game refuse that invitation. The app forces the greeting once the invite was tried.
+            bool force = command.Parts.Length > 4 && command.Parts[4] == "1";
+            if (!force && lot.Household != null && lot.Household == Household.ActiveHousehold && !sim.IsGreetedOnLot(lot))
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "greeted=0;skip=home-host-invites"));
+                return;
+            }
+
+            bool newlyGreeted = false;
+            if (!sim.IsGreetedOnLot(lot))
+            {
+                sim.GreetSimOnLot(lot);
+                newlyGreeted = true;
+            }
+
+            // Every time, not only on the first greeting: the copy's own visit (VisitSituation: wait at the door until a
+            // resident lets it in) may only start after it was first greeted, and would then keep it outside.
+            try
+            {
+                Sims3.Gameplay.Situations.VisitSituation.SetVisitToGreeted(sim);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            // The game caches the rooms a Sim may enter per lot (Sim.mAllowedRooms) and only rebuilds that cache when
+            // the lot's doors change, not when the Sim is greeted (GreetSimOnLot rebuilds only the Sim's CURRENT lot).
+            // A copy greeted while still in the street kept "house closed" for this lot: drop the entry so the next
+            // room check is computed with the greeting.
+            bool cacheCleared = false;
+            try
+            {
+                FieldInfo allowedRooms = typeof(Sim).GetField("mAllowedRooms", BindingFlags.NonPublic | BindingFlags.Instance);
+                System.Collections.IDictionary cache = allowedRooms != null ? allowedRooms.GetValue(sim) as System.Collections.IDictionary : null;
+                // Only when that can matter (a new greeting, or the first check after the copy reached the lot):
+                // dropping it on every call cut the copy's walks inside the house.
+                string cacheKey = sim.SimDescription.SimDescriptionId.ToString(CultureInfo.InvariantCulture) + ":" + lot.LotId.ToString(CultureInfo.InvariantCulture);
+                bool firstOnLot = sim.LotCurrent == lot && !sMpRoomCacheCleared.ContainsKey(cacheKey);
+                if (firstOnLot)
+                {
+                    sMpRoomCacheCleared[cacheKey] = true;
+                }
+                else if (sim.LotCurrent != lot)
+                {
+                    sMpRoomCacheCleared.Remove(cacheKey);
+                }
+
+                if ((newlyGreeted || firstOnLot) && cache != null && cache.Contains(lot.LotId))
+                {
+                    cache.Remove(lot.LotId);
+                    cacheCleared = true;
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            // A copy only repeats what the real Sim did with its owner's permission in the owner's game, so locked
+            // doors ("household only", set by the residents) must not keep it out here: the game's own flag for that.
+            int lockedDoors = 0;
+            try
+            {
+                sim.FlagSet(Sim.SimFlags.IgnoreDoorLocks, true);
+                foreach (Sims3.Gameplay.Abstracts.CommonDoor door in lot.GetObjects<Sims3.Gameplay.Abstracts.CommonDoor>())
+                {
+                    if (door.IsLocked)
+                    {
+                        lockedDoors++;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "greeted=" + (sim.IsGreetedOnLot(lot) ? "1" : "0")
+                + ";roomsRecomputed=" + (cacheCleared ? "1" : "0")
+                + ";onLot=" + (sim.LotCurrent == lot ? "1" : "0")
+                + ";lockedDoors=" + lockedDoors.ToString(CultureInfo.InvariantCulture)
+                + ";room=" + sim.RoomId.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        // MP_SET_POSITION|corr|objectId|x|y|z   (any role; the client-only APPLY_POSITION stays as it is)
+        private static void HandleMpSetPosition(BridgeCommand command)
+        {
+            if (command.Parts.Length < 6)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_SET_POSITION requires objectId x y z."));
+                return;
+            }
+
+            CultureInfo c = CultureInfo.InvariantCulture;
+            Sim sim = FindSim(ulong.Parse(command.Parts[2], c));
+            if (sim == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "Sim not found."));
+                return;
+            }
+
+            sim.SetPosition(new Vector3(float.Parse(command.Parts[3], c), float.Parse(command.Parts[4], c), float.Parse(command.Parts[5], c)));
+            SendLine(BridgeCodec.Ok(command.CorrelationId));
+        }
+
         private static void ApplyServerDialogPolicy()
         {
             try
             {
-                if (sCurrentRole == "server")
+                // Only once a controller has connected: the mod starts in the "server" role by default, and a game
+                // played normally with the mod installed (no controller) must keep its dialogs (Save and Quit, CAS).
+                if (sCurrentRole == "server" && sControllerSessions > 0 && !sPlayerMode)
                 {
                     if (Sims3.UI.ModalDialog.EnableModalDialogs)
                     {
@@ -19050,8 +21749,18 @@ namespace SimsOnlineServerHost
             get { return sCurrentRole == "client" && !SacsRecorder.Replaying; }
         }
 
+        // Phase 0 of the per-player-lot plan (PLANO-ONLINE-TS3.md): every game runs its own simulation, so nothing
+        // records the engine for replay. The recorders wrap core game interfaces (SACS, simulator, world, objects…)
+        // and are the main suspect of the host's interpreter crashes; with this on, none is installed.
+        internal const bool kRecordersOff = true;
+
         private static void EnsureServerSacsRecorder()
         {
+            if (kRecordersOff)
+            {
+                return;
+            }
+
             try
             {
                 if (SafeIsInWorld() && (sCurrentRole == "server" || sCurrentRole == "client"))
