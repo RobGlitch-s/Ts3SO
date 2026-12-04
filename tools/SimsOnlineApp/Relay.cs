@@ -232,6 +232,10 @@ public sealed class RelayServer : IDisposable
                     foreach (Peer o in others)
                         if (o.Claim != null) Send(peer, (JsonObject)o.Claim.DeepClone());
                     lock (_outfits) foreach (JsonObject o in _outfits.Values) Send(peer, (JsonObject)o.DeepClone());
+                    lock (_lotPackages)
+                        foreach (List<JsonObject> pkg in _lotPackages.Values)
+                            if (pkg.Count > 0 && pkg[^1]["t"]?.GetValue<string>() == "lotend")
+                                foreach (JsonObject m in pkg) Send(peer, (JsonObject)m.DeepClone());
                     Log?.Invoke($"{peer.Name} entrou (jogador {peer.Id}).");
                     BroadcastPlayers();
                     continue;
@@ -295,6 +299,66 @@ public sealed class RelayServer : IDisposable
                         // then runs on its own (the reports only show how far each game drifts).
                         int reported = msg["m"]?.GetValue<int>() ?? -1;
                         if (reported >= 0) SeedClock(reported, peer.Name);
+                        break;
+                    case "lotstart":
+                    {
+                        string lot = msg["lot"]!.GetValue<string>();
+                        int baseVersion = msg["base"]?.GetValue<int>() ?? 0;
+                        bool accepted; int version;
+                        lock (_lotPackages)
+                        {
+                            int current = _lotVersions.GetValueOrDefault(lot);
+                            accepted = baseVersion == current;
+                            version = accepted ? current + 1 : current;
+                            if (accepted)
+                            {
+                                _lotVersions[lot] = version;
+                                msg["from"] = peer.Id;
+                                msg["ver"] = version;
+                                _lotPackages[lot] = new List<JsonObject> { (JsonObject)msg.DeepClone() };
+                                _lotUploading[peer.Id] = lot;
+                            }
+                        }
+                        if (accepted)
+                        {
+                            Send(peer, new JsonObject { ["t"] = "lotok", ["lot"] = lot, ["ver"] = version });
+                            Log?.Invoke($"{peer.Name} enviou o lote (versão {version}, {msg["size"]} bytes).");
+                            Broadcast(msg, peer);
+                        }
+                        else
+                        {
+                            Log?.Invoke($"{peer.Name} mudou o lote ao mesmo tempo que outro jogador: a mudança dele foi descartada (versão atual {version}).");
+                            Send(peer, new JsonObject { ["t"] = "lotreject", ["lot"] = lot, ["ver"] = version });
+                            SendPackageOrWait(peer, lot);
+                        }
+                        break;
+                    }
+                    case "lotchunk":
+                    case "lotend":
+                    {
+                        string lot = msg["lot"]!.GetValue<string>();
+                        bool mine;
+                        lock (_lotPackages) mine = _lotUploading.TryGetValue(peer.Id, out string? up) && up == lot;
+                        if (!mine) break; // a rejected upload: nothing to forward
+                        msg["from"] = peer.Id;
+                        List<Peer>? waiting = null;
+                        lock (_lotPackages)
+                        {
+                            if (_lotPackages.TryGetValue(lot, out List<JsonObject>? pkg)) pkg.Add((JsonObject)msg.DeepClone());
+                            if (type == "lotend")
+                            {
+                                _lotUploading.Remove(peer.Id);
+                                if (_lotWaiting.Remove(lot, out List<Peer>? w)) waiting = w;
+                            }
+                        }
+                        Broadcast(msg, peer);
+                        if (waiting != null) foreach (Peer w in waiting) SendPackageOrWait(w, lot);
+                        break;
+                    }
+                    case "funds":
+                        // A family's funds changed in a player's game: the others apply the same difference.
+                        msg["from"] = peer.Id;
+                        Broadcast(msg, peer);
                         break;
                     case "wear":
                         // The outfit a Sim is wearing now (kept for late joiners like the outfits).
@@ -420,6 +484,15 @@ public sealed class RelayServer : IDisposable
     }
 
     // Players who asked to leave: they get "leaveok" when the session save they started (or joined) ends.
+    // Build/buy online: the last lot package of each lot (kept for players who join later,
+    // until the next session save, which already holds it).
+    readonly Dictionary<string, List<JsonObject>> _lotPackages = new();
+    // Conflicts: every lot has a version. A player's package is accepted only if it was made on top of the current version;
+    // otherwise another player got there first (both edited at the same time): theirs is discarded and the winner's package
+    // is sent to them instead. A package is only forwarded while its upload was accepted.
+    readonly Dictionary<string, int> _lotVersions = new();
+    readonly Dictionary<int, string> _lotUploading = new();       // peer id -> lot whose upload was accepted
+    readonly Dictionary<string, List<Peer>> _lotWaiting = new();  // rejected peers waiting for the winner's package
     readonly Dictionary<string, JsonObject> _outfits = new();   // CAS online: last "outfit" message per Sim and category
     readonly List<Peer> _leavers = new();
     bool _saving;
@@ -431,6 +504,7 @@ public sealed class RelayServer : IDisposable
         lock (_leavers) { _saving = false; leavers = _leavers.ToList(); _leavers.Clear(); }
         if (ok) _lastSave = DateTime.UtcNow; // the next automatic save counts from this one
         if (ok) lock (_outfits) _outfits.Clear();    // the saved session already holds every outfit change
+        if (ok) lock (_lotPackages) _lotPackages.Clear(); // ... and every lot built so far
         foreach (Peer p in leavers) Send(p, new JsonObject { ["t"] = "leaveok", ["ok"] = ok, ["why"] = why });
         SaveFinished?.Invoke(ok, why);
     }
@@ -489,6 +563,23 @@ public sealed class RelayServer : IDisposable
             Log?.Invoke("ERRO ao receber o save: " + e.Message);
             FinishSave(false, e.Message);
         }
+    }
+
+    // The winner's package to a player whose own was rejected: now if it is complete, else when its upload ends.
+    void SendPackageOrWait(Peer peer, string lot)
+    {
+        List<JsonObject>? copy = null;
+        lock (_lotPackages)
+        {
+            if (_lotPackages.TryGetValue(lot, out List<JsonObject>? pkg) && pkg.Count > 0 && pkg[^1]["t"]?.GetValue<string>() == "lotend")
+                copy = pkg.Select(m => (JsonObject)m.DeepClone()).ToList();
+            else
+            {
+                if (!_lotWaiting.TryGetValue(lot, out List<Peer>? w)) _lotWaiting[lot] = w = new List<Peer>();
+                if (!w.Contains(peer)) w.Add(peer);
+            }
+        }
+        if (copy != null) foreach (JsonObject m in copy) Send(peer, m);
     }
 
     void BroadcastPlayers()

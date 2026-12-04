@@ -216,6 +216,7 @@ public sealed class PlayerLink : IDisposable
 
         await _admin.SendAsync("MP_PLAYER 1");
         await _admin.SendAsync("MP_CAS_ALLOW 1"); // CAS online: the outfits of my Sims travel to the other games
+        await _admin.SendAsync("MP_BUILD_ALLOW 1"); // build/buy online: every player has their own live/buy/build mode; the changes travel
         await _admin.SendAsync("SET_GAME_SPEED " + _speed);
         await _admin.SendAsync("NOTIFY " + AdminClient.Hex("Sims3Online: conectado como jogador " + PlayerId));
 
@@ -569,6 +570,7 @@ public sealed class PlayerLink : IDisposable
         while (!_cts.IsCancellationRequested)
         {
             // Each step on its own: one failing step must not stop the others (it used to skip the speed).
+            if (_lotBusy) { try { await Task.Delay(1000, _cts.Token); } catch { return; } continue; } // a lot is being imported/exported
             try { await RefreshLocalAsync(); } catch (Exception e) { Trace("erro ao ler os Sims: " + e); }
             try { SendOwnStatus(); } catch (Exception e) { Trace("erro ao enviar a família: " + e); }
             try { await CorrectPuppetsAsync(); } catch (Exception e) { Trace("erro ao corrigir os outros Sims: " + e); }
@@ -577,6 +579,8 @@ public sealed class PlayerLink : IDisposable
             try { await SyncFiresAsync(); } catch (Exception e) { Trace("erro ao ler o fogo: " + e); }
             try { await SyncRelationshipsAsync(); } catch (Exception e) { Trace("erro ao ler relacionamentos: " + e); }
             try { await SyncOutfitsAsync(); } catch (Exception e) { Trace("erro ao sincronizar as roupas: " + e); }
+            try { await SyncBuildAsync(); } catch (Exception e) { Trace("erro ao acompanhar compra/construção: " + e); }
+            try { await SyncFundsAsync(); } catch (Exception e) { Trace("erro ao sincronizar o dinheiro: " + e); }
             try { await Task.Delay(1000, _cts.Token); } catch { return; }
         }
     }
@@ -672,7 +676,7 @@ public sealed class PlayerLink : IDisposable
                                     _relDue.Add((d, p.TargetId, DateTime.UtcNow.AddSeconds(sec)));
                         SendRelay(new JsonObject
                         {
-                            ["t"] = "act", ["d"] = d.ToString(C), ["target"] = p.TargetId.ToString(C),
+                            ["t"] = "act", ["d"] = d.ToString(C), ["target"] = ToCanon(p.TargetId.ToString(C)),
                             ["type"] = p.PickType, ["name"] = p.PickName, ["path"] = p.PickPath, ["run"] = p.Running,
                             ["social"] = p.Social, ["effect"] = p.SocialEffect,
                             ["ttype"] = p.TargetType, ["tq"] = p.TargetQ, ["tgx"] = p.TgX, ["tgy"] = p.TgY, ["tgz"] = p.TgZ,
@@ -1066,7 +1070,7 @@ public sealed class PlayerLink : IDisposable
         foreach (var c in changed)
         {
             Trace($"aparelho {c.Id} {(c.On ? "ligado" : "desligado")} aqui → avisar os outros jogos");
-            SendRelay(new JsonObject { ["t"] = "device", ["id"] = c.Id, ["on"] = c.On, ["ch"] = c.Channel });
+            SendRelay(new JsonObject { ["t"] = "device", ["id"] = ToCanon(c.Id), ["on"] = c.On, ["ch"] = c.Channel });
         }
     }
 
@@ -1240,6 +1244,29 @@ public sealed class PlayerLink : IDisposable
             case "statereq":
                 await SendFamilyStateAsync();
                 break;
+            case "lotstart":
+                _lotIn = (msg["lot"]!.GetValue<string>(), msg["name"]!.GetValue<string>(), new MemoryStream(), msg["objects"]?.GetValue<string>() ?? "", msg["ver"]?.GetValue<int>() ?? 0);
+                break;
+            case "funds":
+                if (msg["hh"] != null && msg["delta"] != null) await ApplyFundsAsync(msg["hh"]!.GetValue<string>(), msg["delta"]!.GetValue<int>());
+                break;
+            case "lotok":
+                _lotAck?.TrySetResult((true, msg["ver"]?.GetValue<int>() ?? 0));
+                break;
+            case "lotreject":
+                _lotAck?.TrySetResult((false, msg["ver"]?.GetValue<int>() ?? 0));
+                break;
+            case "lotchunk":
+                if (_lotIn.Data != null) { byte[] part = Convert.FromBase64String(msg["d"]!.GetValue<string>()); _lotIn.Data.Write(part, 0, part.Length); }
+                break;
+            case "lotend":
+                if (_lotIn.Data != null)
+                {
+                    // Importing replaces the whole lot: never while this player is in build/buy mode. It waits for live mode.
+                    if (_inBuildMode) { lock (_lotPending) _lotPending[_lotIn.Lot] = _lotIn; _lotIn = default; Log?.Invoke("Outro jogador mudou a casa: o lote novo entra quando você sair do modo de construção."); }
+                    else { var incoming = _lotIn; _lotIn = default; _ = ImportLotAsync(incoming); }
+                }
+                break;
             case "wear":
             {
                 if (ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong wd) && msg["cat"] != null && msg["idx"] != null)
@@ -1356,7 +1383,7 @@ public sealed class PlayerLink : IDisposable
             }
             case "device":
             {
-                string id = msg["id"]!.GetValue<string>();
+                string id = FromCanon(msg["id"]!.GetValue<string>());
                 bool on = msg["on"]!.GetValue<bool>();
                 string ch = msg["ch"]?.GetValue<string>() ?? "";
                 lock (_devices)
@@ -1372,6 +1399,7 @@ public sealed class PlayerLink : IDisposable
             {
                 ulong d = ulong.Parse(msg["d"]!.GetValue<string>(), C);
                 string run = msg["run"]?.GetValue<string>() ?? "";
+                string tgt = FromCanon(msg["target"]?.GetValue<string>() ?? "0"); // the builder's object ids -> this game's
                 Puppet? pup;
                 lock (_puppets) _puppets.TryGetValue(d, out pup);
                 SimPos? local;
@@ -1418,7 +1446,7 @@ public sealed class PlayerLink : IDisposable
                 // made to eat there too (MP_SEATEAT, see CorrectPuppetsAsync), not where its own game would pick.
                 if (social.Length == 0 && run.Contains("SitHereForEating"))
                 {
-                    pup.OwnerTable = msg["target"]!.GetValue<string>();
+                    pup.OwnerTable = tgt;
                     pup.OwnerChair = "0";
                     pup.OwnerTableAt = DateTime.UtcNow;
                     pup.SeatDone = false;
@@ -1429,7 +1457,7 @@ public sealed class PlayerLink : IDisposable
                 if (social.Length == 0 && pup.OwnerTable != null && (DateTime.UtcNow - pup.OwnerTableAt).TotalSeconds < 60 &&
                     (run.Contains(".Sit+") || run.Contains("SitTransition")))
                 {
-                    pup.OwnerChair = msg["target"]!.GetValue<string>();
+                    pup.OwnerChair = tgt;
                     Trace($"act {d}: o dono sentou na cadeira {pup.OwnerChair}");
                     await ServeCopyPlateAsync(pup, local, d);
                     break;
@@ -1448,16 +1476,16 @@ public sealed class PlayerLink : IDisposable
                     !local.Running.Contains("EatHeldFood") && !local.Running.Contains("ForEating") &&
                     !IsStep(local.Running) && !(IsMeal(local.Running) && IsMeal(run)))
                 {
-                    (bool cleared, string whyC) = await _admin!.SendAsync($"MP_CLEAR {local.LocalId} {msg["target"]!.GetValue<string>()}");
+                    (bool cleared, string whyC) = await _admin!.SendAsync($"MP_CLEAR {local.LocalId} {tgt}");
                     Trace($"act {d}: largar {ShortName(local.Running)} antes → {(cleared ? whyC : "FALHOU " + whyC)}");
                 }
                 string line = social.Length > 0
-                    ? string.Format(C, "MP_SOCIAL {0} {1} {2} {3}", local.LocalId, msg["target"]!.GetValue<string>(), social, msg["effect"]?.GetValue<int>() ?? -1)
+                    ? string.Format(C, "MP_SOCIAL {0} {1} {2} {3}", local.LocalId, tgt, social, msg["effect"]?.GetValue<int>() ?? -1)
                     : string.Format(C, "QUEUE_INTERACTION {0} {1} {2} 0 0 0 0 {3} {4} - -",
-                        local.LocalId, Dash(msg["type"]?.GetValue<string>()), msg["target"]!.GetValue<string>(),
+                        local.LocalId, Dash(msg["type"]?.GetValue<string>()), tgt,
                         Dash(msg["name"]?.GetValue<string>()), Dash(msg["path"]?.GetValue<string>()));
                 (bool ok, string why) = await _admin!.SendAsync(line);
-                Trace($"act {d}: {run} em {msg["target"]} → {(ok ? "ok" : "FALHOU " + why)}");
+                Trace($"act {d}: {run} em {tgt} → {(ok ? "ok" : "FALHOU " + why)}");
                 // An object made during play in the owner's game (the dish, the cutting board…) has another id here:
                 // use this game's object of the same type at that spot (the copy's own dish), with the same quality.
                 string ttype = msg["ttype"]?.GetValue<string>() ?? "";
@@ -1517,7 +1545,7 @@ public sealed class PlayerLink : IDisposable
                 // Fallback when the same pick cannot be made here: walk to where it happens. Not when the copy is
                 // already doing it (the queue refuses a duplicate) nor when it is already on the lot it is visiting:
                 // a lot's "where" is a spot out front, and walking there pulled visitors out of the house.
-                bool alreadyThere = local.Lot.ToString(C) == msg["target"]!.GetValue<string>();
+                bool alreadyThere = local.Lot.ToString(C) == tgt;
                 // Nor for an object this game does not have (made during play in the owner's game: its copy's own
                 // game makes its own and carries on).
                 // "Sit here to eat" refused while the copy still picks up its plate: try again for a few seconds,
@@ -1620,6 +1648,221 @@ public sealed class PlayerLink : IDisposable
             lock (_local) _local.TryGetValue(p.Desc, out local);
             if (local != null && local.Present) await _admin.SendAsync($"ENABLE_AUTONOMY {local.LocalId} reset");
         }
+    }
+
+    // ---------------------------------------------------------------- Family funds
+    //
+    // The money of a family is kept equal by sending DIFFERENCES: what this game spent or earned is sent; what the other
+    // games spent or earned is applied here. Two players of one family adding up their own differences end up equal.
+
+    readonly Dictionary<string, int> _fundsSeen = new();      // household -> funds as this game last knew them
+    readonly SemaphoreSlim _fundsGate = new(1, 1);
+    DateTime _lastFundsCheck = DateTime.MinValue;
+
+    async Task SyncFundsAsync()
+    {
+        if (MyHousehold == 0 || (DateTime.UtcNow - _lastFundsCheck).TotalSeconds < 2) return;
+        _lastFundsCheck = DateTime.UtcNow;
+        string hh = MyHousehold.ToString(C);
+        await _fundsGate.WaitAsync();
+        try
+        {
+            (bool ok, string rep) = await _admin!.SendAsync("MP_FUNDS " + hh);
+            if (!ok || !int.TryParse(ParseFields(rep).GetValueOrDefault("funds"), out int now)) return;
+            if (!_fundsSeen.TryGetValue(hh, out int before)) { _fundsSeen[hh] = now; return; }
+            if (now == before) return;
+            _fundsSeen[hh] = now;
+            SendRelay(new JsonObject { ["t"] = "funds", ["hh"] = hh, ["delta"] = now - before });
+            Log?.Invoke($"Dinheiro da família mudou ({now - before:+#;-#}): enviado aos outros jogos.");
+        }
+        finally { _fundsGate.Release(); }
+    }
+
+    async Task ApplyFundsAsync(string hh, int delta)
+    {
+        await _fundsGate.WaitAsync();
+        try
+        {
+            (bool ok, string rep) = await _admin!.SendAsync($"MP_FUNDS_ADD {hh} {delta}");
+            if (!ok) { Trace($"dinheiro: não achei a família {hh} neste jogo ({rep})"); return; }
+            if (_fundsSeen.TryGetValue(hh, out int seen)) _fundsSeen[hh] = seen + delta; // not my own change: do not send it back
+            Log?.Invoke($"Dinheiro de uma família mudou em outro jogo ({delta:+#;-#}): aplicado aqui.");
+        }
+        finally { _fundsGate.Release(); }
+    }
+
+    // ---------------------------------------------------------------- Build/buy online
+    //
+    // Every player has their own live, buy and build mode. When a player leaves build or buy mode with changes the
+    // game exports the lot (walls, floors, objects, styles) and the other games import it: the game moves the Sims off the
+    // lot and rebuilds it, which also gives every object a new id in each game, so the two lists of objects are paired by
+    // type and position and the ids in "act" and "device" messages are translated.
+
+    int _lotOps;                                   // lot exports/imports in progress
+    bool _lotBusy => Volatile.Read(ref _lotOps) > 0;
+    readonly SemaphoreSlim _lotGate = new(1, 1);   // one export or import at a time
+    readonly Dictionary<string, int> _lotVersion = new();   // the version of each lot this game shows
+    TaskCompletionSource<(bool Ok, int Ver)>? _lotAck;
+    volatile bool _inBuildMode;
+    int _lastBuildSessions = -1;
+    (string Lot, string Name, MemoryStream? Data, string Objects, int Ver) _lotIn;
+    readonly Dictionary<string, (string Lot, string Name, MemoryStream? Data, string Objects, int Ver)> _lotPending = new();
+    readonly Dictionary<string, string> _toCanon = new(), _fromCanon = new();
+    readonly Dictionary<string, List<(string Local, string Canon)>> _lotMaps = new();
+
+    string LibraryDir => Path.Combine(Path.GetDirectoryName(_savesDir)!, "Library");
+
+    string ToCanon(string id) { lock (_toCanon) return _toCanon.TryGetValue(id, out string? c) ? c : id; }
+    string FromCanon(string id) { lock (_toCanon) return _fromCanon.TryGetValue(id, out string? l) ? l : id; }
+
+    static Dictionary<string, string> ParseFields(string report)
+    {
+        var d = new Dictionary<string, string>();
+        foreach (string kv in report.Split(';'))
+        {
+            int eq = kv.IndexOf('=');
+            if (eq > 0) d[kv.Substring(0, eq)] = kv.Substring(eq + 1);
+        }
+        return d;
+    }
+
+    async Task SyncBuildAsync()
+    {
+        (bool ok, string rep) = await _admin!.SendAsync("MP_BUILD_STATE");
+        if (!ok) return;
+        Dictionary<string, string> f = ParseFields(rep);
+        if (!f.TryGetValue("sessions", out string? sess) || !int.TryParse(sess, out int sessions)) return;
+        _inBuildMode = f.GetValueOrDefault("building") == "1";
+        if (_lastBuildSessions < 0) _lastBuildSessions = sessions;
+        if (sessions != _lastBuildSessions)
+        {
+            _lastBuildSessions = sessions;
+            bool changed = f.GetValueOrDefault("changed") == "1";
+            ulong lot = ulong.TryParse(f.GetValueOrDefault("lot"), out ulong l) ? l : 0;
+            if (changed && lot != 0)
+            {
+                lock (_lotPending) _lotPending.Remove(lot.ToString(C)); // my version is the newest: it replaces any older one
+                await ExportAndSendLotAsync(lot);
+            }
+        }
+        if (_inBuildMode) return;
+        List<(string Lot, string Name, MemoryStream? Data, string Objects, int Ver)> waiting;
+        lock (_lotPending) { waiting = _lotPending.Values.ToList(); _lotPending.Clear(); }
+        foreach (var pkg in waiting) await ImportLotAsync(pkg);
+    }
+
+    async Task ExportAndSendLotAsync(ulong lot)
+    {
+        Interlocked.Increment(ref _lotOps);
+        await _lotGate.WaitAsync();
+        string path = "";
+        try
+        {
+            Log?.Invoke("Você terminou de construir/comprar: exportando o lote para os outros jogos ...");
+            (bool ok, string rep) = await _admin!.SendAsync($"MP_LOT_EXPORT {lot}", 90);
+            string name = ok ? ParseFields(rep).GetValueOrDefault("name", "") : "";
+            if (name.Length == 0 || name == "-") { Log?.Invoke("AVISO: o jogo não exportou o lote: " + rep); return; }
+            path = Path.Combine(LibraryDir, name);
+            for (int i = 0; i < 40 && !File.Exists(path); i++) await Task.Delay(250);
+            await Task.Delay(500);
+            byte[] bytes;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) { bytes = new byte[fs.Length]; fs.ReadExactly(bytes); }
+            (bool okObjects, string objects) = await _admin.SendAsync($"MP_LOT_OBJECTS {lot}", 30);
+            string lotKey = lot.ToString(C);
+            int baseVersion; lock (_lotVersion) baseVersion = _lotVersion.GetValueOrDefault(lotKey);
+            _lotAck = new TaskCompletionSource<(bool, int)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            SendRelay(new JsonObject { ["t"] = "lotstart", ["lot"] = lotKey, ["name"] = name, ["size"] = bytes.Length, ["base"] = baseVersion, ["objects"] = okObjects ? objects : "" });
+            Task done = await Task.WhenAny(_lotAck.Task, Task.Delay(TimeSpan.FromSeconds(15)));
+            if (done != _lotAck.Task) { Log?.Invoke("AVISO: a ponte não respondeu ao envio do lote."); return; }
+            (bool accepted, int version) = _lotAck.Task.Result;
+            if (!accepted)
+            {
+                Log?.Invoke("Outro jogador mudou a casa ao mesmo tempo e chegou primeiro: a sua mudança foi descartada e a casa dele será aplicada.");
+                await _admin.SendAsync("NOTIFY " + AdminClient.Hex("Outro jogador mudou a casa ao mesmo tempo: a sua mudança foi descartada."));
+                return;
+            }
+            lock (_lotVersion) _lotVersion[lotKey] = version;
+            ClearLotMap(lotKey); // my ids are the canonical ones for this lot from now on
+            for (int o = 0; o < bytes.Length; o += 192 * 1024)
+                SendRelay(new JsonObject { ["t"] = "lotchunk", ["lot"] = lotKey, ["o"] = o, ["d"] = Convert.ToBase64String(bytes, o, Math.Min(192 * 1024, bytes.Length - o)) });
+            SendRelay(new JsonObject { ["t"] = "lotend", ["lot"] = lotKey });
+            Log?.Invoke($"Lote enviado (versão {version}, {bytes.Length / 1024} KB).");
+        }
+        catch (Exception e) { Log?.Invoke("AVISO: erro ao exportar o lote: " + e.Message); }
+        finally
+        {
+            if (path.Length > 0) try { File.Delete(path); } catch { }
+            _lotGate.Release();
+            Interlocked.Decrement(ref _lotOps);
+        }
+    }
+
+    async Task ImportLotAsync((string Lot, string Name, MemoryStream? Data, string Objects, int Ver) pkg)
+    {
+        Interlocked.Increment(ref _lotOps);
+        await _lotGate.WaitAsync();
+        string path = "";
+        try
+        {
+            int have; lock (_lotVersion) have = _lotVersion.GetValueOrDefault(pkg.Lot);
+            if (pkg.Ver != 0 && pkg.Ver <= have) { Log?.Invoke($"Lote já está na versão {have}: pacote {pkg.Ver} ignorado."); return; }
+            Log?.Invoke("Outro jogador mudou a casa: importando o lote (o jogo congela uns segundos) ...");
+            Directory.CreateDirectory(LibraryDir);
+            path = Path.Combine(LibraryDir, pkg.Name);
+            await File.WriteAllBytesAsync(path, pkg.Data!.ToArray());
+            (bool ok, string rep) = await _admin!.SendAsync($"MP_LOT_IMPORT {pkg.Lot} {AdminClient.Hex(pkg.Name)}", 150);
+            if (!ok) { Log?.Invoke("AVISO: o jogo não importou o lote: " + rep); return; }
+            lock (_lotVersion) _lotVersion[pkg.Lot] = pkg.Ver;
+            (bool okMine, string mine) = await _admin.SendAsync($"MP_LOT_OBJECTS {pkg.Lot}", 30);
+            if (okMine) BuildLotMap(pkg.Lot, pkg.Objects, mine);
+            Log?.Invoke("✔ Lote importado: " + rep);
+        }
+        catch (Exception e) { Log?.Invoke("AVISO: erro ao importar o lote: " + e.Message); }
+        finally
+        {
+            if (path.Length > 0) try { File.Delete(path); } catch { }
+            _lotGate.Release();
+            Interlocked.Decrement(ref _lotOps);
+        }
+    }
+
+    void ClearLotMap(string lot)
+    {
+        lock (_toCanon)
+        {
+            if (!_lotMaps.Remove(lot, out List<(string Local, string Canon)>? old)) return;
+            foreach (var (local, canon) in old) { _toCanon.Remove(local); _fromCanon.Remove(canon); }
+        }
+    }
+
+    // Pairs the builder's objects with this game's by type and position (to 0.01).
+    void BuildLotMap(string lot, string theirs, string mine)
+    {
+        static string Key(string[] f) => $"{f[1]}|{f[2]}|{f[3]}|{f[4]}";
+        var mineByKey = new Dictionary<string, Queue<string>>();
+        foreach (string e in mine.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string[] f = e.Split(',');
+            if (f.Length < 5) continue;
+            if (!mineByKey.TryGetValue(Key(f), out Queue<string>? q)) mineByKey[Key(f)] = q = new Queue<string>();
+            q.Enqueue(f[0]);
+        }
+        var pairs = new List<(string Local, string Canon)>();
+        int theirCount = 0;
+        foreach (string e in theirs.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string[] f = e.Split(',');
+            if (f.Length < 5) continue;
+            theirCount++;
+            if (mineByKey.TryGetValue(Key(f), out Queue<string>? q) && q.Count > 0) pairs.Add((q.Dequeue(), f[0]));
+        }
+        ClearLotMap(lot);
+        lock (_toCanon)
+        {
+            foreach (var (local, canon) in pairs) { _toCanon[local] = canon; _fromCanon[canon] = local; }
+            _lotMaps[lot] = pairs;
+        }
+        Log?.Invoke($"Mapa de objetos do lote: {pairs.Count} de {theirCount} objetos casados por tipo e posição.");
     }
 
     // ---------------------------------------------------------------- CAS online: outfits
