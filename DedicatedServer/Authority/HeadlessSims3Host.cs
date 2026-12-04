@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using SimsOnline.DedicatedServer.HostBridge;
@@ -1950,12 +1950,14 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         string? workingDirectory = Path.GetDirectoryName(resolvedPath);
         if (OperatingSystem.IsWindows())
         {
-            return new ProcessStartInfo
+            ProcessStartInfo windows = new()
             {
                 FileName = resolvedPath,
                 WorkingDirectory = workingDirectory ?? Environment.CurrentDirectory,
                 UseShellExecute = false
             };
+            AddExtraTs3Arguments(windows);
+            return windows;
         }
 
         ProcessStartInfo startInfo = new()
@@ -2064,7 +2066,26 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         };
         startInfo.ArgumentList.Add($"/box:{boxName}");
         startInfo.ArgumentList.Add(ts3ExecutablePath);
+        AddExtraTs3Arguments(startInfo);
         return startInfo;
+    }
+
+    /// <summary>
+    /// SIMSONLINE_TS3_ARGS: extra TS3W.exe arguments, space-separated (the per-player-lot app passes
+    /// -SimWhileMinimized:true so a game that is minimized or out of focus keeps simulating).
+    /// </summary>
+    private static void AddExtraTs3Arguments(ProcessStartInfo startInfo)
+    {
+        string? extra = Environment.GetEnvironmentVariable("SIMSONLINE_TS3_ARGS");
+        if (string.IsNullOrWhiteSpace(extra))
+        {
+            return;
+        }
+
+        foreach (string argument in extra.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
     }
 
     private static HashSet<int> SnapshotProcessIds(string processName)

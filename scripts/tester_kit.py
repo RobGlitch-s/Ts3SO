@@ -75,7 +75,7 @@ class Sources:
     """Where each piece of a kit comes from. fork, loader and nointro may be None (left out, said in the manifest)."""
     mod: Path
     client_dir: Path
-    simlink: Path
+    simlink: Path | None
     loader: Path | None
     fork: Path | None
     nointro: Path | None
@@ -85,7 +85,9 @@ class Sources:
 
 def layout(src: Sources) -> list[tuple[Path, str]]:
     """(source file, kit path) for every file of the kit but the manifest and Resource.cfg."""
-    rows = [(src.mod, f"mods/Packages/{MOD_PACKAGE}"), (src.simlink, "game-bin/SimLink.asi")]
+    rows = [(src.mod, f"mods/Packages/{MOD_PACKAGE}")]
+    if src.simlink:
+        rows.append((src.simlink, "game-bin/SimLink.asi"))
     if src.fork:
         rows.append((src.fork, f"mods/Packages/{FORK_PACKAGE}"))
     if src.nointro:
@@ -367,6 +369,9 @@ def build(args: argparse.Namespace) -> int:
 
     bin_dir = game_bin()
     simlink = Path(args.simlink) if args.simlink else bin_dir / "SimLink.asi"
+    if not simlink.is_file():
+        say(f"no {simlink}: the kit leaves SimLink out (optional sidecar)")
+        simlink = None
     loader = None if args.no_loader else (Path(args.loader) if args.loader else bin_dir / "wininet.dll")
     fork = None if args.no_fork or args.fork_builder else quick_loop.REAL / "Mods/Packages" / FORK_PACKAGE
     host_attempt = fork_attempt("tester-kit")  # once per build: --no-fork keeps host_fork too
@@ -392,7 +397,7 @@ def build(args: argparse.Namespace) -> int:
     meta = {"built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "feed_commit": git("rev-parse", "HEAD"), "feed_branch": git("rev-parse", "--abbrev-ref", "HEAD"),
             "feed_dirty": feed_dirty(run(["git", "status", "--porcelain", "--untracked-files=no"], timeout=60)[1]),
-            "mod_build": mod_build, "fork_attempt": attempt, "simlink": simlink_version(simlink),
+            "mod_build": mod_build, "fork_attempt": attempt, "simlink": simlink_version(simlink) if simlink else None,
             "simlink_source": "--simlink" if args.simlink else "host Game\\Bin",
             "loader": "Ultimate ASI Loader (wininet.dll), third-party" if loader else None,
             "client_publish": "dotnet publish -c Release -r win-x64 --self-contained true",

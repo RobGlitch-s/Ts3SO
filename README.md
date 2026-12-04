@@ -121,3 +121,16 @@ Code and original artwork are released under the [MIT License](LICENSE).
 Sims3Online is an independent, unofficial fan project and is not affiliated with, endorsed by, or
 sponsored by Electronic Arts or Maxis. It is unrelated to EA's 2002 game *The Sims Online*. *The
 Sims* and *The Sims 3* are trademarks of Electronic Arts Inc.
+
+## About Ts3SO (this fork)
+
+Ts3SO is a fork of [Obsidian Network's Sims3Online](https://github.com/ObsidianNetwork/Sims3Online), used under its MIT license (see `LICENSE`; the original history is kept).
+
+It adds a **per-player online mode**: every player runs their own *The Sims 3* with the mod and the **SimsOnline** app (`tools/SimsOnlineApp`), and a small relay (the "ponte") keeps the games in step. Included so far:
+
+- shared and separate families, visits, actions, objects, TV, cooking and eating, fire and relationships synced between games;
+- session saves: manual, before a player leaves, and automatic every N minutes (configurable);
+- **online CAS**: outfits changed at the dresser or mirror travel to the other games as recipes, and the outfit a Sim is wearing is synced;
+- online rules (no NPC generation, no auto fast-forward, families without a player stay frozen in age).
+
+Buy/build mode is still blocked online. A legitimate installation of *The Sims 3* (v1.67) is required; no game files are included in this repository.
