@@ -58,7 +58,7 @@ internal static partial class Program
         }
 
         string got = string.Join(", ", causes.OrderBy(c => c.Key, StringComparer.Ordinal).Select(c => c.Key + "=" + c.Value));
-        Assert(got == "HandleInjectClick=Player, HandleInjectReadIntent=Replay, HandleSetActiveSim=Player, TryApplyInteractionFields=Replay",
+        Assert(got == "HandleInjectClick=Player, HandleInjectReadIntent=Replay, HandleSetActiveSim=Player, PollMpSelectGuard=Player, TryApplyInteractionFields=Replay",
             "The select callers and their causes. Got: " + got);
     }
 
