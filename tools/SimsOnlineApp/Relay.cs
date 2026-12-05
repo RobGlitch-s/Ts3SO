@@ -378,6 +378,10 @@ public sealed class RelayServer : IDisposable
                     case "act":
                     case "device":
                     case "rel":
+                    case "preg":
+                    case "baby":
+                    case "babyname":
+                    case "life":
                     case "fire":
                     case "fireout":
                     case "chat":
