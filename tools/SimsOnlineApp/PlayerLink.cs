@@ -486,6 +486,7 @@ public sealed class PlayerLink : IDisposable
         {
             _syncStarted = true;
             _ = Task.Run(SyncLoopAsync);
+            _ = Task.Run(FastLoopAsync);
         }
     }
 
@@ -565,22 +566,116 @@ public sealed class PlayerLink : IDisposable
 
     // ---------------------------------------------------------------- loops
 
+    // ---- the life of my Sims' actions: the mod follows each one in the queue (MP_LIFE) and says whether it ended by
+    // itself or the player cancelled it; a cancelled one is cancelled at once on the copies (no more waiting to see
+    // that the owner "stopped").
+    int _lifeSeq;
+
+    async Task SyncLifeAsync()
+    {
+        (bool ok, string report) = await _admin!.SendAsync($"MP_LIFE {_lifeSeq}");
+        if (!ok) return;
+        string[] parts = report.Split(';');
+        if (!int.TryParse(parts[0], out int last)) return;
+        bool first = _lifeSeq == 0;
+        _lifeSeq = Math.Max(_lifeSeq, last);
+        if (first) return;   // what happened before this app looked is old news
+        var cancelled = new JsonArray();
+        foreach (string entry in parts.Skip(1))
+        {
+            string[] f = entry.Split(':');
+            if (f.Length < 6 || f[2] != "E" || f[5] != "1") continue;
+            if (!ulong.TryParse(f[1], out ulong d)) continue;
+            bool mine;
+            lock (_family) mine = _mine.Contains(d);
+            if (!mine) continue;
+            cancelled.Add(new JsonObject { ["d"] = f[1], ["type"] = f[4] });
+            Trace($"cancelei {ShortName(f[4])} de {d} → avisar os outros jogos");
+        }
+        if (cancelled.Count > 0) SendRelay(new JsonObject { ["t"] = "life", ["cancel"] = cancelled });
+    }
+
+    // What the game's save keeps of a Sim's clothes is only a list of KEYS of outfit resources that the game built while
+    // the Sim was made (a baby from Genetics.MakeBaby: SimBuilder → cached SimOutfit). In another game those keys point to
+    // nothing: the imported baby has no model (not drawn, empty portrait). The outfits travel as recipes like a CAS change.
+    readonly HashSet<ulong> _importedNeedsOutfit = new();
+
+    async Task SendOutfitsOfAsync(ulong d)
+    {
+        (bool sOk, string st) = await _admin!.SendAsync($"MP_STATUS {d}");
+        string[] sf = st.Split(':');
+        if (!sOk || sf.Length < 2 || !ulong.TryParse(sf[1], out ulong localId) || localId == 0) { Trace($"roupa do novo Sim {d}: não achei o Sim aqui ({st})"); return; }
+        (bool gOk, string sig) = await _admin.SendAsync("MP_OUTFIT_SIG " + localId);
+        if (!gOk) return;
+        Dictionary<uint, string> cats = ParseOutfitSig(sig);
+        _outfitSigs[d] = cats;
+        foreach (uint cat in cats.Keys.OrderBy(k => k == 2 ? 0 : 1))   // Everyday first: it draws the Sim
+        {
+            (bool ok, string got) = await _admin.SendAsync($"MP_OUTFIT_GET {localId} {cat}");
+            if (!ok) continue;
+            var arr = new JsonArray();
+            foreach (string r in got.Split(';').Skip(1)) if (r != "-") arr.Add(PackRecipe(r));
+            if (arr.Count == 0) continue;
+            SendRelay(new JsonObject { ["t"] = "outfit", ["d"] = d.ToString(C), ["cat"] = (int)cat, ["recipes"] = arr });
+            Trace($"roupa do novo Sim {d}: categoria {cat} ({arr.Count} peças) → mandar aos outros jogos");
+        }
+        string wearing = ParseWearing(sig);
+        string[] cw = wearing.Split(':');
+        if (cw.Length == 2 && uint.TryParse(cw[0], out uint wc) && int.TryParse(cw[1], out int wi))
+            SendRelay(new JsonObject { ["t"] = "wear", ["d"] = d.ToString(C), ["cat"] = (int)wc, ["idx"] = wi });
+        if (wearing.Length > 0) _wearSigs[d] = wearing;
+    }
+
+    async Task ApplyCancelAsync(JsonArray cancelled)
+    {
+        foreach (JsonNode? n in cancelled)
+        {
+            if (n == null || !ulong.TryParse(n["d"]?.GetValue<string>(), out ulong d)) continue;
+            string type = n["type"]?.GetValue<string>() ?? "";
+            Puppet? pup;
+            lock (_puppets) _puppets.TryGetValue(d, out pup);
+            SimPos? local;
+            lock (_local) _local.TryGetValue(d, out local);
+            if (pup == null || local == null || !local.Present || local.Running != type) continue;
+            (bool ok, string why) = await _admin!.SendAsync($"MP_CLEAR {local.LocalId}");
+            pup.LastCommand = DateTime.UtcNow;
+            Trace($"corrigir {d}: o dono cancelou {ShortName(type)} → a cópia cancela agora: {(ok ? why : "FALHOU " + why)}");
+        }
+    }
+
+    async Task FastLoopAsync()
+    {
+        int round = 0;
+        while (!_cts.IsCancellationRequested)
+        {
+            if (_lotBusy) { try { await Task.Delay(1000, _cts.Token); } catch { return; } continue; }
+            try { await RefreshLocalAsync(); } catch (Exception e) { Trace("erro ao ler os Sims: " + e); }
+            try { SendOwnStatus(); } catch (Exception e) { Trace("erro ao enviar a família: " + e); }
+            try { await SyncLifeAsync(); } catch (Exception e) { Trace("erro ao ler o fim das ações: " + e); }
+            try { await CorrectPuppetsAsync(); } catch (Exception e) { Trace("erro ao corrigir os outros Sims: " + e); }
+            if (++round % 4 == 0)
+                try { await FollowSelectionAsync(); } catch (Exception e) { Trace("erro ao ler o Sim selecionado: " + e); }
+            try { await Task.Delay(200, _cts.Token); } catch { return; }
+        }
+    }
+
     async Task SyncLoopAsync()
     {
         while (!_cts.IsCancellationRequested)
         {
             // Each step on its own: one failing step must not stop the others (it used to skip the speed).
             if (_lotBusy) { try { await Task.Delay(1000, _cts.Token); } catch { return; } continue; } // a lot is being imported/exported
-            try { await RefreshLocalAsync(); } catch (Exception e) { Trace("erro ao ler os Sims: " + e); }
-            try { SendOwnStatus(); } catch (Exception e) { Trace("erro ao enviar a família: " + e); }
-            try { await CorrectPuppetsAsync(); } catch (Exception e) { Trace("erro ao corrigir os outros Sims: " + e); }
+            // The part that makes the other games react (read my Sims, send what they do, move the copies) runs in its
+            // own fast loop (FastLoopAsync); this slower one holds the rest, so a round of ten admin calls no longer
+            // sits between my click and the other game seeing it.
             try { await SyncDevicesAsync(); } catch (Exception e) { Trace("erro ao ler os aparelhos: " + e); }
-            try { await FollowSelectionAsync(); } catch (Exception e) { Trace("erro ao ler o Sim selecionado: " + e); }
             try { await SyncFiresAsync(); } catch (Exception e) { Trace("erro ao ler o fogo: " + e); }
             try { await SyncRelationshipsAsync(); } catch (Exception e) { Trace("erro ao ler relacionamentos: " + e); }
             try { await SyncOutfitsAsync(); } catch (Exception e) { Trace("erro ao sincronizar as roupas: " + e); }
             try { await SyncBuildAsync(); } catch (Exception e) { Trace("erro ao acompanhar compra/construção: " + e); }
             try { await SyncFundsAsync(); } catch (Exception e) { Trace("erro ao sincronizar o dinheiro: " + e); }
+            try { await SyncPregnancyAsync(); } catch (Exception e) { Trace("erro ao sincronizar a gravidez: " + e); }
+            try { await SyncNewbornsAsync(); } catch (Exception e) { Trace("erro ao sincronizar o recém-nascido: " + e); }
             try { await Task.Delay(1000, _cts.Token); } catch { return; }
         }
     }
@@ -871,7 +966,7 @@ public sealed class PlayerLink : IDisposable
             // A meal is never cut short or moved: the copy finishes eating where it is.
             if (IsMeal(local.Running) || local.Running.Contains("EatHeldFood")) continue;
 
-            if (pup.Remote.Running.Length == 0 && (DateTime.UtcNow - pup.RemoteBusyAt).TotalSeconds >= 6 &&
+            if (pup.Remote.Running.Length == 0 && (DateTime.UtcNow - pup.RemoteBusyAt).TotalSeconds >= 5 &&
                 local.Running.Length > 0 && !IsRouting(local.Running) && !IsResponse(local.Running))
             {
                 (bool cleared, string whyC) = await _admin!.SendAsync($"MP_CLEAR {local.LocalId}");
@@ -946,6 +1041,165 @@ public sealed class PlayerLink : IDisposable
     DateTime _lastRelLockCheck = DateTime.MinValue;
 
     static string PairKey(string a, string b) => string.CompareOrdinal(a, b) < 0 ? a + ":" + b : b + ":" + a;
+
+    // ---- pregnancy: the game of the player whose Sim is pregnant is the only one where the baby is born. Every
+    // 8 s it tells the others the state of its pregnant (or just no longer pregnant) Sims; each other game mirrors
+    // it on its copy (belly, nausea) with MP_PREGAPPLY, and never lets the copy give birth.
+    DateTime _lastPregSend = DateTime.MinValue;
+    readonly Dictionary<ulong, string> _pregSeen = new();
+
+    async Task SyncPregnancyAsync()
+    {
+        if ((DateTime.UtcNow - _lastPregSend).TotalSeconds < 8) return;
+        _lastPregSend = DateTime.UtcNow;
+        List<ulong> mine;
+        lock (_family) mine = _mine.Where(d => _local.TryGetValue(d, out SimPos? p) && p.Present).ToList();
+        if (mine.Count == 0) return;
+        var entries = new JsonArray();
+        for (int i = 0; i < mine.Count; i += 16)
+        {
+            (bool ok, string report) = await _admin!.SendAsync("MP_PREGNANCY " + string.Join(",", mine.Skip(i).Take(16)));
+            if (!ok) continue;
+            foreach (string entry in report.Split(';', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] f = entry.Split(':');
+                if (f.Length < 5 || !ulong.TryParse(f[0], out ulong d)) continue;
+                bool pregnant = f[1] == "1";
+                // Only what is pregnant, plus one "not pregnant any more" for a Sim that was.
+                bool was = _pregSeen.TryGetValue(d, out string? prev) && prev != "-1";
+                if (!pregnant && !was) continue;
+                string hours = pregnant ? f[2] : "-1";
+                if (pregnant && !was) Trace($"gravidez de {d}: {f[2]} h até o parto → mandar aos outros jogos");
+                if (!pregnant && was) { _lastBirthMother = d; Trace($"gravidez de {d} acabou → avisar os outros jogos"); }
+                _pregSeen[d] = hours;
+                entries.Add(new JsonObject { ["d"] = d.ToString(C), ["h"] = hours, ["dad"] = f[3], ["v"] = f[4] });
+            }
+        }
+        if (entries.Count > 0) SendRelay(new JsonObject { ["t"] = "preg", ["sims"] = entries });
+    }
+
+    // ---- newborns: a Sim that joins my household here (the baby of a pregnancy that ended in my game) is sent to the
+    // other games 25 s later (time for the mother's player to name it); they import it into the mother's household.
+    // A rename after that goes as a "babyname".
+    DateTime _lastHouseholdCheck = DateTime.MinValue;
+    bool _householdBaselined;
+    ulong _lastBirthMother;
+    readonly Dictionary<ulong, (string First, string Last)> _householdKnown = new();
+    readonly Dictionary<ulong, DateTime> _newcomerSeen = new();
+    readonly HashSet<ulong> _newcomerSent = new();
+
+    async Task SyncNewbornsAsync()
+    {
+        if ((DateTime.UtcNow - _lastHouseholdCheck).TotalSeconds < 6) return;
+        _lastHouseholdCheck = DateTime.UtcNow;
+        (bool ok, string report) = await _admin!.SendAsync("MP_HOUSEHOLD");
+        if (!ok || report == "-") return;
+        foreach (string entry in report.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string[] f = entry.Split(':');
+            if (f.Length < 4 || !ulong.TryParse(f[0], out ulong d)) continue;
+            if (!_householdKnown.TryGetValue(d, out var known))
+            {
+                _householdKnown[d] = (f[1], f[2]);
+                if (_householdBaselined) _newcomerSeen[d] = DateTime.UtcNow;
+            }
+            else if ((known.First != f[1] || known.Last != f[2]) && _newcomerSent.Contains(d))
+            {
+                _householdKnown[d] = (f[1], f[2]);
+                Trace($"{d} ganhou nome → avisar os outros jogos");
+                SendRelay(new JsonObject { ["t"] = "babyname", ["d"] = d.ToString(C), ["first"] = f[1], ["last"] = f[2] });
+            }
+        }
+        _householdBaselined = true;
+        foreach (var kv in _newcomerSeen.Where(k => (DateTime.UtcNow - k.Value).TotalSeconds >= 25).ToList())
+        {
+            _newcomerSeen.Remove(kv.Key);
+            await SendNewcomerAsync(kv.Key);
+        }
+    }
+
+    async Task SendNewcomerAsync(ulong d)
+    {
+        (bool ok, string info) = await _admin!.SendAsync($"MP_SIMEXPORT {d}");
+        if (!ok || !info.StartsWith("total="))
+        {
+            Trace($"novo Sim {d}: exportar FALHOU → {info}");
+            return;
+        }
+        var kv = info.Split(';').Select(p => p.Split('=')).Where(p => p.Length == 2).ToDictionary(p => p[0], p => p[1]);
+        int total = int.Parse(kv["total"], C);
+        var all = new MemoryStream();
+        for (int off = 0; off < total; off += 900)
+        {
+            (bool pOk, string piece) = await _admin!.SendAsync($"MP_SIMPULL {d} {off} 900");
+            if (!pOk || piece == "none" || piece == "-") { Trace($"novo Sim {d}: ler o pedaço {off} FALHOU → {piece}"); return; }
+            byte[] raw = Convert.FromHexString(piece);
+            all.Write(raw, 0, raw.Length);
+        }
+        ulong mom = _lastBirthMother;
+        if (mom == 0) lock (_family) mom = _mine.FirstOrDefault();
+        _newcomerSent.Add(d);
+        lock (_family) _family.Add(d);   // one of mine now: its position is sent like the others'
+        Trace($"novo Sim {d} ({total} bytes, mãe {mom}) → mandar aos outros jogos");
+        SendRelay(new JsonObject
+        {
+            ["t"] = "baby", ["d"] = d.ToString(C), ["mom"] = mom.ToString(C), ["total"] = total,
+            ["props"] = int.Parse(kv["props"], C), ["keys"] = int.Parse(kv["keys"], C), ["objects"] = int.Parse(kv["objects"], C),
+            ["crc"] = kv["crc"], ["data"] = Convert.ToBase64String(all.ToArray()),
+        });
+        await SendOutfitsOfAsync(d);
+    }
+
+    async Task ApplyNewcomerAsync(JsonObject msg)
+    {
+        if (_admin == null || !ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong d)) return;
+        string mom = msg["mom"]?.GetValue<string>() ?? "0";
+        byte[] bytes = Convert.FromBase64String(msg["data"]!.GetValue<string>());
+        for (int off = 0; off < bytes.Length; off += 900)
+        {
+            int len = Math.Min(900, bytes.Length - off);
+            (bool ok, string why) = await _admin.SendAsync($"MP_SIMPUSH {d} {off} {Convert.ToHexString(bytes, off, len)}");
+            if (!ok) { Trace($"novo Sim {d}: receber o pedaço {off} FALHOU → {why}"); return; }
+        }
+        (bool iOk, string answer) = await _admin.SendAsync(string.Format(C, "MP_SIMIMPORT {0} {1} {2} {3} {4} {5} {6}",
+            d, mom, msg["total"]!.GetValue<int>(), msg["props"]!.GetValue<int>(), msg["keys"]!.GetValue<int>(), msg["objects"]!.GetValue<int>(), msg["crc"]!.GetValue<string>()));
+        Trace($"novo Sim {d} (de outro jogo, mãe {mom}): {(iOk ? answer : "FALHOU " + answer)}");
+        Log?.Invoke("Chegou um novo Sim de outro jogador: " + (iOk ? answer : "falhou"));
+        if (!iOk || !(answer.StartsWith("imported") || answer.StartsWith("existed"))) return;
+        _householdKnown[d] = ("-", "-");   // it joined my household list here: not a newcomer to send back
+        lock (_importedNeedsOutfit) _importedNeedsOutfit.Add(d);   // its clothes arrive as recipes (SendOutfitsOfAsync)
+        _newcomerSeen.Remove(d);
+        // It belongs to the player who sent it: here it is a copy like its mother (position, no free will).
+        int sender = msg["from"]?.GetValue<int>() ?? 0;
+        lock (_claimSims)
+            if (_claimSims.TryGetValue(sender, out var cs) && !cs.Sims.Contains(d)) cs.Sims.Add(d);
+        await RecomputeOwnershipAsync();
+        // In the world, where its mother is (the copy of her here).
+        SimPos? momPos = null;
+        if (ulong.TryParse(mom, out ulong momId)) lock (_local) _local.TryGetValue(momId, out momPos);
+        if (momPos is { Present: true })
+        {
+            (bool sOk, string sWhy) = await _admin.SendAsync(string.Format(C, "MP_SIMSPAWN {0} {1} {2} {3}", d, momPos.X, momPos.Y, momPos.Z));
+            Trace($"novo Sim {d}: pôr no mundo junto da mãe → {(sOk ? sWhy : "FALHOU " + sWhy)}");
+        }
+        else Trace($"novo Sim {d}: a mãe não está no mundo aqui, o bebê fica só na família");
+    }
+
+    async Task ApplyPregnancyAsync(JsonArray sims)
+    {
+        if (_admin == null) return;
+        foreach (JsonNode? n in sims)
+        {
+            if (n == null || !ulong.TryParse(n["d"]?.GetValue<string>(), out ulong d)) continue;
+            bool copy;
+            lock (_puppets) copy = _puppets.ContainsKey(d);
+            if (!copy) continue;
+            string h = n["h"]?.GetValue<string>() ?? "-1", dad = n["dad"]?.GetValue<string>() ?? "0", v = n["v"]?.GetValue<string>() ?? "0";
+            (bool ok, string answer) = await _admin.SendAsync($"MP_PREGAPPLY {d} {h} {dad} {v}");
+            if (!ok || !answer.StartsWith("same") && !answer.StartsWith("adjusted"))
+                Trace($"gravidez de {d} (cópia): {h} h → {(ok ? answer : "FALHOU " + answer)}");
+        }
+    }
 
     async Task SyncRelationshipsAsync()
     {
@@ -1077,6 +1331,9 @@ public sealed class PlayerLink : IDisposable
     /// <summary>The answering side of a social (the game pushes it on the other Sim by itself in every game).</summary>
     static bool IsResponse(string interaction) =>
         interaction.Contains("InteractionB") || interaction.Contains("+Reaction") || interaction.Contains("ReactionInteraction");
+
+    static bool IsVehicleRide(string interaction) =>
+        interaction.Contains("Vehicles.") || interaction.Contains("GoHereWith") || interaction.Contains("MeetUpAtPoint");
 
     static bool IsRouting(string interaction) =>
         interaction.Contains("GoHere") || interaction.Contains("GoHome") || interaction.Contains("GoToLot") ||
@@ -1247,6 +1504,19 @@ public sealed class PlayerLink : IDisposable
             case "lotstart":
                 _lotIn = (msg["lot"]!.GetValue<string>(), msg["name"]!.GetValue<string>(), new MemoryStream(), msg["objects"]?.GetValue<string>() ?? "", msg["ver"]?.GetValue<int>() ?? 0);
                 break;
+            case "life":
+                if (msg["cancel"] is JsonArray lifeCancel) await ApplyCancelAsync(lifeCancel);
+                break;
+            case "baby":
+                await ApplyNewcomerAsync(msg);
+                break;
+            case "babyname":
+                if (_admin != null && ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong bd))
+                    await _admin.SendAsync($"MP_SIMRENAME {bd} {msg["first"]?.GetValue<string>() ?? "-"} {msg["last"]?.GetValue<string>() ?? "-"}");
+                break;
+            case "preg":
+                if (msg["sims"] is JsonArray pregSims) await ApplyPregnancyAsync(pregSims);
+                break;
             case "funds":
                 if (msg["hh"] != null && msg["delta"] != null) await ApplyFundsAsync(msg["hh"]!.GetValue<string>(), msg["delta"]!.GetValue<int>());
                 break;
@@ -1344,6 +1614,16 @@ public sealed class PlayerLink : IDisposable
                 // The copy is already doing something there (lying in the bed the owner is relaxing in…) or is
                 // already at the spot: walking would only make it get up.
                 double gx = msg["x"]!.GetValue<double>(), gz = msg["z"]!.GetValue<double>();
+                // A car ride (LeaderGoHereWith…) has no point of the world as its destination: the target arrives as 0,0.
+                // Walking the copy there sent it across the map and the position correction then teleported it back.
+                // The copy stays where it is; it follows the owner's reported position like any other copy.
+                if ((Math.Abs(gx) < 0.01 && Math.Abs(gz) < 0.01) || IsVehicleRide(act))
+                {
+                    Trace(string.Format(C, "go {0} ({1}) ignorado: viagem de carro ou destino sem posição", d, ShortName(act)));
+                    pup.LastCommand = DateTime.UtcNow;
+                    break;
+                }
+
                 double toGo = Math.Sqrt(Math.Pow(local.X - gx, 2) + Math.Pow(local.Z - gz, 2));
                 if ((local.Running.Length > 0 && !IsRouting(local.Running)) || toGo <= WalkMeters)
                 {
@@ -1924,7 +2204,8 @@ public sealed class PlayerLink : IDisposable
     {
         // 1. outfits that arrived for the copies of other players' Sims
         List<((ulong Desc, uint Cat) Key, List<string> Recipes)> inbox;
-        lock (_outfitInbox) inbox = _outfitInbox.Select(kv => (kv.Key, kv.Value)).ToList();
+        // Everyday (2) first: it is what draws the Sim and its portrait; each category takes seconds to stage.
+        lock (_outfitInbox) inbox = _outfitInbox.Select(kv => (kv.Key, kv.Value)).OrderBy(x => x.Key.Cat == 2 ? 0 : 1).ToList();
         foreach (var item in inbox)
         {
             SimPos? local;
@@ -1946,6 +2227,13 @@ public sealed class PlayerLink : IDisposable
                 if (_outfitInbox.TryGetValue(item.Key, out List<string>? cur) && ReferenceEquals(cur, item.Recipes)) _outfitInbox.Remove(item.Key);
             Log?.Invoke(ok ? $"Roupa nova de um Sim de outro jogador aplicada ({item.Recipes.Count} peças de guarda-roupa)."
                            : $"AVISO: não consegui aplicar a roupa nova de um Sim: {report}");
+            bool imported;
+            lock (_importedNeedsOutfit) imported = _importedNeedsOutfit.Contains(item.Key.Desc);
+            if (ok && imported)
+            {
+                (bool fOk, string fWhy) = await _admin!.SendAsync($"MP_SIMFIX {item.Key.Desc}");
+                Trace($"novo Sim {item.Key.Desc}: roupa aplicada ({report}) → mostrar: {(fOk ? fWhy : "FALHOU " + fWhy)}");
+            }
         }
 
         // 1b. what the owner wears now
