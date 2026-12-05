@@ -379,6 +379,9 @@ namespace SimsOnlineServerHost
                 PollMpNpcBlock();
                 PollMpModeBlock();
                 PollMpFamilyGuard();
+                PollMpSelectGuard();
+                PollMpCopyAutonomy();
+                PollMpLifecycle();
                 PollClientPendingPositionApplies();
                 // restore the discovery beacon when the controller has gone away so a
                 // restarted controller can re-find the buffer (self-guarded staleness checks).
@@ -626,6 +629,18 @@ namespace SimsOnlineServerHost
             d["MP_PLACEEAT"] = HandleMpPlaceEat;
             d["MP_DROPDISH"] = HandleMpDropDish;
             d["MP_NOFIRE"] = HandleMpNoFire;
+            d["MP_PREGAPPLY"] = HandleMpPregApply;
+            d["MP_HOUSEHOLD"] = HandleMpHousehold;
+            d["MP_SIMEXPORT"] = HandleMpSimExport;
+            d["MP_SIMPULL"] = HandleMpSimPull;
+            d["MP_SIMPUSH"] = HandleMpSimPush;
+            d["MP_SIMIMPORT"] = HandleMpSimImport;
+            d["MP_SIMRENAME"] = HandleMpSimRename;
+            d["MP_SIMSPAWN"] = HandleMpSimSpawn;
+            d["MP_SIMLOOK"] = HandleMpSimLook;
+            d["MP_LIFE"] = HandleMpLife;
+            d["MP_SIMFIX"] = HandleMpSimFix;
+            d["MP_PREGNANCY"] = HandleMpPregnancy;          // read-only: pregnancy of Sims by description id (pregnant, hours to birth, father)
             d["MP_FIRES"] = HandleMpFires;
             d["MP_REL"] = HandleMpRel;                       // a relationship as this game has it (liking, kind, mood of the talk)
             d["MP_SETREL"] = HandleMpSetRel;                 // make it the same as in the game of the player who talked                   // fires burning on the active household's home lot
@@ -2594,8 +2609,33 @@ namespace SimsOnlineServerHost
                 return;
             }
 
+            // The father's panic when the mother goes into labor ("O Bebê Está Chegando!"): a reaction the game starts by
+            // itself, not an entry of any pie menu, so the menu lookup below never finds it. Built directly.
+            if (definitionType.EndsWith("Pregnancy+ReactToContraction+Definition"))
+            {
+                InteractionInstance react = null;
+                Type reactType = typeof(Pregnancy).GetNestedType("ReactToContraction", BindingFlags.Public | BindingFlags.NonPublic);
+                FieldInfo reactSingleton = reactType == null ? null : reactType.GetField("Singleton", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                InteractionDefinition reactDefinition = reactSingleton == null ? null : reactSingleton.GetValue(null) as InteractionDefinition;
+                if (reactDefinition != null)
+                {
+                    react = reactDefinition.CreateInstance(target, actor, new InteractionPriority(InteractionPriorityLevel.UserDirected), false, true);
+                }
+                if (react != null && actor.InteractionQueue != null && actor.InteractionQueue.AddNext(react))
+                {
+                    SendLine(BridgeCodec.Ok(command.CorrelationId));
+                }
+                else
+                {
+                    SendLine(BridgeCodec.Error(command.CorrelationId, "ReactToContraction could not be queued."));
+                }
+
+                return;
+            }
+
             InteractionObjectPair match = null;
             InteractionObjectPair onlyOfType = null;
+            InteractionObjectPair firstOfType = null;
             int ofType = 0;
             List<InteractionObjectPair> candidates = PieMenuInteractions(target, actor);
             for (int i = 0; candidates != null && i < candidates.Count; i++)
@@ -2608,6 +2648,11 @@ namespace SimsOnlineServerHost
 
                 ofType++;
                 onlyOfType = iop;
+                if (firstOfType == null)
+                {
+                    firstOfType = iop;
+                }
+
                 if (UserPickName(iop.InteractionDefinition, actor, iop.Target, iop) == name
                     && UserPickPath(iop.InteractionDefinition, actor) == path)
                 {
@@ -2619,6 +2664,13 @@ namespace SimsOnlineServerHost
             if (match == null && ofType == 1)
             {
                 match = onlyOfType;
+            }
+
+            // The owner could not name the pick (variant menus such as Fridge_Have report an empty
+            // name): replay the first variant of that type rather than dropping the whole action.
+            if (match == null && name.Length == 0 && firstOfType != null)
+            {
+                match = firstOfType;
             }
 
             if (match == null)
@@ -3285,7 +3337,59 @@ namespace SimsOnlineServerHost
                 return true;
             }
 
+            sMpSelfSelectTick = System.Environment.TickCount;
             return PlumbBob.ForceSelectActor(sim);
+        }
+
+        // A player cannot take control of another player's Sim: clicking its portrait (or the Sim) would select the
+        // copy and queue orders on it that fight the owner's. The copy keeps its portrait and still takes part in
+        // talks and animations; the moment it becomes the selected Sim by the player's click, the selection goes back
+        // to the Sim that was selected before. The mod's own selects (SelectSim) are not bounced.
+        private static int sMpSelfSelectTick;
+        private static Sim sMpLastOwnActive;
+        private static int sMpSelectBounced;
+
+        private static void PollMpSelectGuard()
+        {
+            if (!sPlayerMode || sMpNoFire.Count == 0 || !SafeIsInWorld())
+            {
+                return;
+            }
+
+            try
+            {
+                Sim active = Sim.ActiveActor;
+                if (active == null || active.HasBeenDestroyed || active.SimDescription == null)
+                {
+                    return;
+                }
+
+                if (!sMpNoFire.ContainsKey(active.SimDescription.SimDescriptionId))
+                {
+                    sMpLastOwnActive = active;
+                    return;
+                }
+
+                if (System.Environment.TickCount - sMpSelfSelectTick < 2000)
+                {
+                    return;
+                }
+
+                Sim back = sMpLastOwnActive;
+                if (back == null || back.HasBeenDestroyed || back.SimDescription == null
+                    || sMpNoFire.ContainsKey(back.SimDescription.SimDescriptionId))
+                {
+                    return;
+                }
+
+                sMpSelectBounced++;
+                sMpSelfSelectTick = System.Environment.TickCount;
+                PlumbBob.ForceSelectActor(back);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
         }
 
         private static void HandleCancelInteraction(BridgeCommand command)
@@ -19041,10 +19145,18 @@ namespace SimsOnlineServerHost
                             sMpGuardAgingStopped++;
                         }
 
+                        // A pregnancy of a copy that the owner's game reported a moment ago (MP_PREGAPPLY) stays; any other
+                        // pregnancy in a household that is not mine is this game's own roll and is cleared.
                         if (sd.IsPregnant)
                         {
-                            sd.ClearPregnancyData();
-                            sMpGuardPregnancyCleared++;
+                            int syncedAt;
+                            bool synced = sMpPregSync.TryGetValue(sd.SimDescriptionId, out syncedAt)
+                                && System.Environment.TickCount - syncedAt < 90000;
+                            if (!synced)
+                            {
+                                sd.ClearPregnancyData();
+                                sMpGuardPregnancyCleared++;
+                            }
                         }
 
                         Sim sim = sd.CreatedSim;
@@ -19059,7 +19171,11 @@ namespace SimsOnlineServerHost
                             sMpGuardFed++;
                         }
 
-                        if (sim.InteractionQueue != null)
+                        // A copy of another player's Sim (MP_NOFIRE list) takes part in that player's real "Try for Baby" /
+                        // woohoo: cancelling it here aborted the interaction in BOTH games, over and over. Its pregnancy
+                        // is still cleared above, so no baby is born in this game: the owner's game is the only one that has it.
+                        bool copyOfPlayerSim = sMpNoFire.ContainsKey(sd.SimDescriptionId);
+                        if (!copyOfPlayerSim && sim.InteractionQueue != null)
                         {
                             InteractionInstance baby = null;
                             foreach (InteractionInstance instance in sim.InteractionQueue.InteractionList)
@@ -20491,16 +20607,24 @@ namespace SimsOnlineServerHost
         // MP_OUTFIT_SET|corr|simObjectId|categoryBit|hexRecipe;hexRecipe;... or @N (staged) ("-" = no outfits): replaces the category.
         private static void HandleMpOutfitSet(BridgeCommand command)
         {
-            Sim sim = command.Parts.Length > 4 ? FindSim(ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture)) : null;
-            if (sim == null || sim.SimDescription == null)
+            ulong givenId = command.Parts.Length > 4 ? ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture) : 0;
+            Sim sim = givenId != 0 ? FindSim(givenId) : null;
+            // A Sim not instantiated yet (an imported baby) is found by its description id.
+            SimDescription foundDesc = sim != null ? sim.SimDescription : (givenId != 0 ? SimDescription.Find(givenId) : null);
+            if (foundDesc == null)
             {
                 SendLine(BridgeCodec.Error(command.CorrelationId, "MP_OUTFIT_SET: Sim not found."));
                 return;
             }
 
+            if (sim == null && foundDesc.CreatedSim != null && !foundDesc.CreatedSim.HasBeenDestroyed)
+            {
+                sim = foundDesc.CreatedSim;
+            }
+
             try
             {
-                SimDescription desc = sim.SimDescription;
+                SimDescription desc = foundDesc;
                 uint bit = uint.Parse(command.Parts[3], CultureInfo.InvariantCulture);
                 Sims3.SimIFace.CAS.OutfitCategories category = (Sims3.SimIFace.CAS.OutfitCategories)bit;
                 List<Sims3.SimIFace.CAS.SimOutfit> made = new List<Sims3.SimIFace.CAS.SimOutfit>();
@@ -20576,7 +20700,8 @@ namespace SimsOnlineServerHost
                     desc.AddOutfit(made[i], category);
                 }
 
-                if (made.Count > 0)
+                // Only Everyday defines the default outfit / age-gender flags / skin (the game never calls it for another category).
+                if (made.Count > 0 && category == Sims3.SimIFace.CAS.OutfitCategories.Everyday && made[0].IsValid)
                 {
                     try
                     {
@@ -20589,7 +20714,7 @@ namespace SimsOnlineServerHost
                 }
 
                 // The Sim wears the new look right away if it was dressed in this category.
-                if (sim.CurrentOutfitCategory == category && made.Count > 0)
+                if (sim != null && sim.CurrentOutfitCategory == category && made.Count > 0)
                 {
                     int index = sim.CurrentOutfitIndex;
                     if (index < 0 || index >= made.Count)
@@ -20598,6 +20723,10 @@ namespace SimsOnlineServerHost
                     }
 
                     sim.SwitchToOutfitWithoutSpin(category, made[index], index);
+                    if (category == Sims3.SimIFace.CAS.OutfitCategories.Everyday)
+                    {
+                        RefreshSimAppearance(sim);
+                    }
                 }
 
                 for (int i = 0; i < old.Count; i++)
@@ -20931,6 +21060,865 @@ namespace SimsOnlineServerHost
 
             SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "copies=" + sMpNoFire.Count.ToString(CultureInfo.InvariantCulture)
                 + ";saved=" + sMpNoFireSaved.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        // MP_PREGNANCY|corr|descId,descId,… (read-only): per Sim "descId:pregnant:hoursUntilBirth:dadDescId:visible", where
+        // pregnant/visible are 0/1, hoursUntilBirth is -1 when not pregnant, and a Sim that is not here reports "descId:absent".
+        private static void HandleMpPregnancy(BridgeCommand command)
+        {
+            string list = command.Parts.Length > 2 ? command.Parts[2] : string.Empty;
+            StringBuilder report = new StringBuilder();
+            foreach (string part in list.Split(','))
+            {
+                ulong id;
+                if (part.Length == 0 || !ulong.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out id))
+                {
+                    continue;
+                }
+
+                if (report.Length > 0)
+                {
+                    report.Append(';');
+                }
+
+                string idText = id.ToString(CultureInfo.InvariantCulture);
+                try
+                {
+                    SimDescription sd = SimDescription.Find(id);
+                    if (sd == null)
+                    {
+                        report.Append(idText + ":absent");
+                        continue;
+                    }
+
+                    bool pregnant = sd.IsPregnant;
+                    int hours = -1;
+                    ulong dad = 0;
+                    if (pregnant && sd.Pregnancy != null)
+                    {
+                        hours = sd.Pregnancy.HoursUntilBirth;
+                        dad = sd.Pregnancy.DadDescriptionId;
+                    }
+
+                    report.Append(idText + ":" + (pregnant ? "1" : "0") + ":" + hours.ToString(CultureInfo.InvariantCulture) + ":"
+                        + dad.ToString(CultureInfo.InvariantCulture) + ":" + (sd.IsVisuallyPregnant ? "1" : "0"));
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                    report.Append(idText + ":error");
+                }
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", report.Length > 0 ? report.ToString() : "-"));
+        }
+
+        // The copy of a pregnant Sim of another player (see MP_PREGNANCY, read in the owner's game): its pregnancy is
+        // mirrored here so the belly, the nausea and the moodlets show, but the baby is never born in this game
+        // (the owner's game has the baby); the copy is kept at least 3 hours short of the birth.
+        private static readonly Dictionary<ulong, int> sMpPregSync = new Dictionary<ulong, int>();
+        private static int sMpPregApplied;
+
+        // MP_PREGAPPLY|corr|descId|hoursUntilBirth|dadDescId|visible : hours -1 = not pregnant (clears it on the copy).
+        // Answers "applied", "cleared", "same", "nosim" or "failed:<why>".
+        private static void HandleMpPregApply(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            string answer;
+            try
+            {
+                ulong id = ulong.Parse(command.Parts[2], c);
+                int hours = int.Parse(command.Parts[3], c);
+                ulong dadId = command.Parts.Length > 4 && command.Parts[4].Length > 0 ? ulong.Parse(command.Parts[4], c) : 0uL;
+                bool visible = command.Parts.Length > 5 && command.Parts[5] == "1";
+                answer = ApplyPregnancyToCopy(id, hours, dadId, visible);
+            }
+            catch (Exception e)
+            {
+                SwallowedErrors.Note();
+                answer = "failed:" + e.GetType().Name + ":" + e.Message;
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", answer));
+        }
+
+        private static string ApplyPregnancyToCopy(ulong id, int hours, ulong dadId, bool visible)
+        {
+            SimDescription sd = SimDescription.Find(id);
+            if (sd == null)
+            {
+                return "nosim";
+            }
+
+            if (hours < 0)
+            {
+                sMpPregSync.Remove(id);
+                string result = "same";
+                if (sd.IsPregnant)
+                {
+                    sd.ClearPregnancyData();
+                    result = "cleared";
+                }
+
+                // The owner's baby is born: whatever of the labor still runs on the copy (the trip to the hospital
+                // keeps her inside it, the contractions) stops, and the "baby is coming" moodlets go.
+                Sim copy = sd.CreatedSim;
+                if (copy != null && !copy.HasBeenDestroyed)
+                {
+                    try
+                    {
+                        if (copy.InteractionQueue != null)
+                        {
+                            List<InteractionInstance> labor = new List<InteractionInstance>();
+                            foreach (InteractionInstance instance in copy.InteractionQueue.InteractionList)
+                            {
+                                if (instance != null && instance.InteractionDefinition != null
+                                    && instance.InteractionDefinition.GetType().FullName.Contains("Pregnancy+"))
+                                {
+                                    labor.Add(instance);
+                                }
+                            }
+
+                            for (int i = 0; i < labor.Count; i++)
+                            {
+                                copy.InteractionQueue.CancelInteraction(labor[i], false);
+                                result += ":laborStopped";
+                            }
+                        }
+
+                        if (copy.BuffManager != null)
+                        {
+                            copy.BuffManager.RemoveElement(BuffNames.BabyIsComing);
+                            copy.BuffManager.RemoveElement(BuffNames.Pregnant);
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        SwallowedErrors.Note();
+                    }
+                }
+
+                return result;
+            }
+
+            int target = hours < 3 ? 3 : hours;
+            string how = "same";
+            if (!sd.IsPregnant || sd.Pregnancy == null)
+            {
+                Sim mom = sd.CreatedSim;
+                if (mom == null || mom.HasBeenDestroyed)
+                {
+                    return "nosim";
+                }
+
+                SimDescription dad = dadId != 0uL ? SimDescription.Find(dadId) : null;
+                if (dad == null)
+                {
+                    return "failed:nodad";
+                }
+
+                bool started = Pregnancy.Start(mom, dad);
+                if (!started || !sd.IsPregnant || sd.Pregnancy == null)
+                {
+                    return "failed:start";
+                }
+
+                how = "applied";
+            }
+
+            sMpPregSync[id] = System.Environment.TickCount;
+            Pregnancy pregnancy = sd.Pregnancy;
+            int now = pregnancy.HoursUntilBirth;
+            if (now != target)
+            {
+                FieldInfo hour = typeof(Pregnancy).GetField("mHourOfPregnancy", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                if (hour != null)
+                {
+                    int current = (int)hour.GetValue(pregnancy);
+                    pregnancy.SetHourOfPregnancy(current + (now - target));
+                    if (how == "same")
+                    {
+                        how = "adjusted";
+                    }
+                }
+            }
+
+            if (visible && !sd.IsVisuallyPregnant)
+            {
+                try
+                {
+                    sd.ShowPregnancy();
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+            }
+
+            if (how == "applied")
+            {
+                sMpPregApplied++;
+            }
+
+            return how + ":" + pregnancy.HoursUntilBirth.ToString(CultureInfo.InvariantCulture);
+        }
+
+        // The copy of another player's Sim has no free will in this game: it only does what its owner's game does
+        // (replayed by the app). Whatever turns its autonomy back on (a load, a cutscene, another script) is undone
+        // here, and an action it chose by itself (bed, sink, TV...) is cancelled; conversations (a reply to a talk of
+        // another Sim) and anything at user priority (the replays) stay.
+        private static int sMpCopyAutoNext;
+        private static int sMpCopyAutoCancelled;
+        private static int sMpCopyAutoDisabled;
+
+        private static void PollMpCopyAutonomy()
+        {
+            if (!sPlayerMode || sMpNoFire.Count == 0 || !SafeIsInWorld())
+            {
+                return;
+            }
+
+            int now = System.Environment.TickCount;
+            if (sMpCopyAutoNext != 0 && now - sMpCopyAutoNext < 0)
+            {
+                return;
+            }
+
+            sMpCopyAutoNext = now + 1000;
+            if (sMpCopyAutoNext == 0)
+            {
+                sMpCopyAutoNext = 1;
+            }
+
+            List<ulong> ids = new List<ulong>(sMpNoFire.Keys);
+            for (int i = 0; i < ids.Count; i++)
+            {
+                try
+                {
+                    SimDescription sd = SimDescription.Find(ids[i]);
+                    Sim sim = sd == null ? null : sd.CreatedSim;
+                    if (sim == null || sim.HasBeenDestroyed || sim.Autonomy == null)
+                    {
+                        continue;
+                    }
+
+                    if (AutonomyRestrictions.IsAnyAutonomyEnabled(sim))
+                    {
+                        sim.Autonomy.IncrementAutonomyDisabled();
+                        sMpCopyAutoDisabled++;
+                    }
+
+                    if (sim.InteractionQueue == null)
+                    {
+                        continue;
+                    }
+
+                    List<InteractionInstance> own = null;
+                    foreach (InteractionInstance instance in sim.InteractionQueue.InteractionList)
+                    {
+                        if (instance == null || !instance.Autonomous || instance.InteractionDefinition == null)
+                        {
+                            continue;
+                        }
+
+                        if (instance.GetPriority().Level >= InteractionPriorityLevel.UserDirected)
+                        {
+                            continue;
+                        }
+
+                        string type = instance.InteractionDefinition.GetType().FullName;
+                        if (type.Contains("Social") || type.Contains("Conversation"))
+                        {
+                            continue;
+                        }
+
+                        if (own == null)
+                        {
+                            own = new List<InteractionInstance>();
+                        }
+
+                        own.Add(instance);
+                    }
+
+                    if (own != null)
+                    {
+                        for (int k = 0; k < own.Count; k++)
+                        {
+                            sim.InteractionQueue.CancelInteraction(own[k], false);
+                            sMpCopyAutoCancelled++;
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+            }
+        }
+
+        // --- A newborn goes to the other games ----------------------------------------------------------------------
+        // The baby is born in the game of whoever plays the mother (the copies never give birth). That game exports the
+        // baby's SimDescription (the same property stream the save uses), the app carries it across in pieces (a bridge
+        // message holds 4 KB), and each other game imports it into the mother's household there.
+        private static readonly Dictionary<ulong, byte[]> sSimBlobOut = new Dictionary<ulong, byte[]>();
+        private static readonly Dictionary<ulong, MemoryStream> sSimBlobIn = new Dictionary<ulong, MemoryStream>();
+
+        // MP_HOUSEHOLD|corr : "id:firstHex:lastHex:age" of every Sim of the active household, ';' apart.
+        private static void HandleMpHousehold(BridgeCommand command)
+        {
+            StringBuilder report = new StringBuilder();
+            Household home = Household.ActiveHousehold;
+            if (home != null)
+            {
+                foreach (SimDescription sd in home.AllSimDescriptions)
+                {
+                    if (sd == null)
+                    {
+                        continue;
+                    }
+
+                    if (report.Length > 0)
+                    {
+                        report.Append(';');
+                    }
+
+                    report.Append(sd.SimDescriptionId.ToString(CultureInfo.InvariantCulture) + ":" + OutfitHex(sd.FirstName) + ":"
+                        + OutfitHex(sd.LastName) + ":" + sd.Age.ToString());
+                }
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", report.Length > 0 ? report.ToString() : "-"));
+        }
+
+        // MP_SIMEXPORT|corr|descId : keeps the exported bytes here for MP_SIMPULL.
+        private static void HandleMpSimExport(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            try
+            {
+                ulong id = ulong.Parse(command.Parts[2], c);
+                SimDescription description = SimDescription.Find(id);
+                if (description == null)
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "missing"));
+                    return;
+                }
+
+                if (description.Household != null)
+                {
+                    PatchGenealogyBackReferences(description.Household);
+                }
+
+                MemoryStream stream = new MemoryStream();
+                BinaryWriter binaryWriter = new BinaryWriter(stream);
+                PropertyStreamWriter writer = new PropertyStreamWriter();
+                writer.Open(binaryWriter);
+                ResKeyTable resKeys = new ResKeyTable();
+                ObjectIdTable objectIds = new ObjectIdTable();
+                bool exported = description.ExportContent(resKeys, objectIds, writer);
+                writer.Close();
+                binaryWriter.Flush();
+                if (!exported)
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "failed:export"));
+                    return;
+                }
+
+                byte[] properties = stream.ToArray();
+                byte[] keys = resKeys.Serialize() ?? new byte[0];
+                byte[] objects = objectIds.Serialize() ?? new byte[0];
+                byte[] payload = new byte[properties.Length + keys.Length + objects.Length];
+                Buffer.BlockCopy(properties, 0, payload, 0, properties.Length);
+                Buffer.BlockCopy(keys, 0, payload, properties.Length, keys.Length);
+                Buffer.BlockCopy(objects, 0, payload, properties.Length + keys.Length, objects.Length);
+                sSimBlobOut[id] = payload;
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "total=" + payload.Length.ToString(c)
+                    + ";props=" + properties.Length.ToString(c) + ";keys=" + keys.Length.ToString(c) + ";objects=" + objects.Length.ToString(c)
+                    + ";crc=" + ComputeCrc32(payload).ToString("X8", c)));
+            }
+            catch (Exception e)
+            {
+                SwallowedErrors.Note();
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "failed:" + e.GetType().Name + ":" + e.Message));
+            }
+        }
+
+        // MP_SIMPULL|corr|descId|offset|length : hex of that slice of the exported bytes.
+        private static void HandleMpSimPull(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            byte[] blob;
+            ulong id = ulong.Parse(command.Parts[2], c);
+            if (!sSimBlobOut.TryGetValue(id, out blob))
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "none"));
+                return;
+            }
+
+            int offset = int.Parse(command.Parts[3], c);
+            int length = Math.Min(int.Parse(command.Parts[4], c), blob.Length - offset);
+            StringBuilder hex = new StringBuilder();
+            for (int i = 0; i < length; i++)
+            {
+                hex.Append(blob[offset + i].ToString("X2", c));
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", length <= 0 ? "-" : hex.ToString()));
+        }
+
+        // MP_SIMPUSH|corr|descId|offset|base64 : offset 0 starts a new buffer.
+        private static void HandleMpSimPush(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            ulong id = ulong.Parse(command.Parts[2], c);
+            int offset = int.Parse(command.Parts[3], c);
+            string pieceHex = command.Parts[4];
+            byte[] piece = new byte[pieceHex.Length / 2];
+            for (int i = 0; i < piece.Length; i++)
+            {
+                piece[i] = byte.Parse(pieceHex.Substring(i * 2, 2), NumberStyles.HexNumber, c);
+            }
+
+            MemoryStream buffer;
+            if (offset == 0 || !sSimBlobIn.TryGetValue(id, out buffer))
+            {
+                buffer = new MemoryStream();
+                sSimBlobIn[id] = buffer;
+            }
+
+            buffer.Write(piece, 0, piece.Length);
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "have=" + buffer.Length.ToString(c)));
+        }
+
+        // MP_SIMIMPORT|corr|descId|motherDescId|total|props|keys|objects|crcHex : the baby joins its mother's household
+        // here (the NPC household when the mother is not here). Answers imported / existed / failed:<why>.
+        private static void HandleMpSimImport(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            string answer;
+            try
+            {
+                ulong id = ulong.Parse(command.Parts[2], c);
+                ulong motherId = ulong.Parse(command.Parts[3], c);
+                int total = int.Parse(command.Parts[4], c);
+                int propertyBytes = int.Parse(command.Parts[5], c);
+                int keyBytes = int.Parse(command.Parts[6], c);
+                int objectBytes = int.Parse(command.Parts[7], c);
+                uint crc = uint.Parse(command.Parts[8], NumberStyles.HexNumber, c);
+                MemoryStream buffer;
+                if (SimDescription.Find(id) != null)
+                {
+                    answer = "existed";
+                }
+                else if (!sSimBlobIn.TryGetValue(id, out buffer) || buffer.Length != total || propertyBytes + keyBytes + objectBytes != total
+                    || ComputeCrc32(buffer.ToArray()) != crc)
+                {
+                    answer = "failed:blob";
+                }
+                else
+                {
+                    byte[] blob = buffer.ToArray();
+                    byte[] properties = new byte[propertyBytes];
+                    byte[] keys = new byte[keyBytes];
+                    byte[] objects = new byte[objectBytes];
+                    Buffer.BlockCopy(blob, 0, properties, 0, propertyBytes);
+                    Buffer.BlockCopy(blob, propertyBytes, keys, 0, keyBytes);
+                    Buffer.BlockCopy(blob, propertyBytes + keyBytes, objects, 0, objectBytes);
+                    PropertyStreamReader reader = new PropertyStreamReader();
+                    reader.Open(new BinaryReader(new MemoryStream(properties)));
+                    SimDescription description = new SimDescription();
+                    bool imported = description.ImportContent(new ResKeyTable(keys), new ObjectIdTable(objects), reader);
+                    reader.Close();
+                    if (!imported || description.SimDescriptionId != id)
+                    {
+                        answer = "failed:import:" + imported.ToString() + ":" + description.SimDescriptionId.ToString(c);
+                    }
+                    else
+                    {
+                        SimDescription mother = motherId == 0uL ? null : SimDescription.Find(motherId);
+                        Household home = mother != null && mother.Household != null ? mother.Household : Household.NpcHousehold;
+                        home.Add(description);
+                        string note = string.Empty;
+                        try
+                        {
+                            description.Fixup();
+                        }
+                        catch (Exception)
+                        {
+                            note += ";fixup";
+                        }
+
+                        try
+                        {
+                            home.FixupGenealogy();
+                        }
+                        catch (Exception)
+                        {
+                            note += ";genealogy";
+                        }
+
+                        sSimBlobIn.Remove(id);
+                        answer = "imported;household=" + (home == Household.NpcHousehold ? "npc" : "mother") + note;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                SwallowedErrors.Note();
+                answer = "failed:" + e.GetType().Name + ":" + e.Message;
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", answer));
+        }
+
+        // After a Sim got a new outfit: expire its portrait thumbnails, tell the HUD, and show a baby (what the game's own
+        // SimDescription.SetBodyShapeInGameObject does for the thumbnails).
+        private static void RefreshSimAppearance(Sim sim)
+        {
+            try
+            {
+                sim.SimDescription.SetBodyShapeInGameObject(sim.ObjectId, true);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            try
+            {
+                Sims3.SimIFace.ThumbnailManager.InvalidateThumbnail(sim.GetThumbnailKey());
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            try
+            {
+                HudModel hud = Responder.Instance.HudModel as HudModel;
+                if (hud != null)
+                {
+                    hud.OnSimAppearanceChanged(sim.ObjectId);
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            try
+            {
+                if (sim.SimDescription != null && sim.SimDescription.Baby)
+                {
+                    Pregnancy.MakeBabyVisible(sim);
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        // A Sim put into the world by the mod showed up invisible (a newborn comes hidden until the game places it):
+        // clear every hidden flag, fade it in, and let the game's own "make the baby visible" run.
+        private static string MakeSimVisible(Sim sim)
+        {
+            string before = "?";
+            try
+            {
+                before = sim.GetHiddenFlags().ToString();
+                sim.SetHiddenFlags(HiddenFlags.Nothing);
+                sim.SetOpacity(1f, 0f);
+                sim.FadeIn();
+                // The model of an imported Sim is only built when its outfit is put on (the portrait stays an empty
+                // square and the Sim is not drawn until then).
+                string outfit = string.Empty;
+                // An outfit whose resource is not in this game (key only) is not valid: reading it would run native
+                // calls on a null handle and could wipe the age/gender flags, so it is left alone until recipes arrive.
+                Sims3.SimIFace.CAS.SimOutfit everyday = sim.SimDescription.GetOutfit(Sims3.SimIFace.CAS.OutfitCategories.Everyday, 0);
+                bool valid = false;
+                try
+                {
+                    valid = everyday != null && everyday.IsValid;
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+
+                outfit += valid ? "outfitValid;" : "outfitMISSING;";
+                if (valid)
+                {
+                    try
+                    {
+                        sim.SimDescription.UpdateFromOutfit(Sims3.SimIFace.CAS.OutfitCategories.Everyday);
+                        outfit += "update;";
+                    }
+                    catch (Exception)
+                    {
+                        SwallowedErrors.Note();
+                        outfit += "updateFailed;";
+                    }
+                }
+
+                try
+                {
+                    outfit += "switch=" + sim.SwitchToOutfitWithoutSpin(Sims3.SimIFace.CAS.OutfitCategories.Everyday, 0).ToString() + ";";
+                    sim.UpdateOutfitInfo();
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                    outfit += "switchFailed;";
+                }
+
+                before += ";" + outfit;
+                MethodInfo visible = typeof(Pregnancy).GetMethod("MakeBabyVisible", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                if (visible != null && sim.SimDescription != null && sim.SimDescription.Baby)
+                {
+                    visible.Invoke(null, new object[] { sim });
+                }
+            }
+            catch (Exception e)
+            {
+                SwallowedErrors.Note();
+                return "visible:error:" + e.GetType().Name;
+            }
+
+            return "visible:was=" + before;
+        }
+
+        // --- Life of the actions of my Sims -------------------------------------------------------------------------
+        // The other games used to guess from a poll whether my Sim's action had ended or been cancelled. Here every
+        // action of a Sim of mine that is not a copy is followed in the queue; when one leaves it, the journal says
+        // whether the player cancelled it or it ended by itself. MP_LIFE|corr|sinceSeq returns
+        // "lastSeq;seq:descId:Q|S|E:interactionId:type:cancelled;..." (at most ~3 KB).
+        private sealed class LifeTrack
+        {
+            public InteractionInstance Instance;
+            public string Type;
+            public bool Started;
+        }
+
+        private static readonly Dictionary<ulong, Dictionary<ulong, LifeTrack>> sLifeTracks = new Dictionary<ulong, Dictionary<ulong, LifeTrack>>();
+        private static readonly List<string> sLifeJournal = new List<string>();
+        private static int sLifeFirstSeq = 1;
+        private static int sLifeNextTick;
+
+        private static void LifeNote(ulong desc, string kind, ulong interactionId, string type, bool cancelled)
+        {
+            sLifeJournal.Add((sLifeFirstSeq + sLifeJournal.Count).ToString(CultureInfo.InvariantCulture) + ":" + desc.ToString(CultureInfo.InvariantCulture)
+                + ":" + kind + ":" + interactionId.ToString(CultureInfo.InvariantCulture) + ":" + type + ":" + (cancelled ? "1" : "0"));
+            if (sLifeJournal.Count > 400)
+            {
+                sLifeJournal.RemoveRange(0, 100);
+                sLifeFirstSeq += 100;
+            }
+        }
+
+        private static void PollMpLifecycle()
+        {
+            if (!sPlayerMode || !SafeIsInWorld())
+            {
+                return;
+            }
+
+            int now = System.Environment.TickCount;
+            if (sLifeNextTick != 0 && now - sLifeNextTick < 0)
+            {
+                return;
+            }
+
+            sLifeNextTick = now + 150;
+            if (sLifeNextTick == 0)
+            {
+                sLifeNextTick = 1;
+            }
+
+            try
+            {
+                Household home = Household.ActiveHousehold;
+                if (home == null)
+                {
+                    return;
+                }
+
+                foreach (SimDescription sd in home.AllSimDescriptions)
+                {
+                    Sim sim = sd == null ? null : sd.CreatedSim;
+                    if (sim == null || sim.HasBeenDestroyed || sim.InteractionQueue == null || sMpNoFire.ContainsKey(sd.SimDescriptionId))
+                    {
+                        continue;
+                    }
+
+                    ulong desc = sd.SimDescriptionId;
+                    Dictionary<ulong, LifeTrack> tracks;
+                    if (!sLifeTracks.TryGetValue(desc, out tracks))
+                    {
+                        tracks = new Dictionary<ulong, LifeTrack>();
+                        sLifeTracks[desc] = tracks;
+                    }
+
+                    Dictionary<ulong, bool> present = new Dictionary<ulong, bool>();
+                    InteractionInstance current = sim.InteractionQueue.GetCurrentInteraction();
+                    foreach (InteractionInstance instance in sim.InteractionQueue.InteractionList)
+                    {
+                        if (instance == null || instance.InteractionDefinition == null)
+                        {
+                            continue;
+                        }
+
+                        ulong id = instance.Id;
+                        present[id] = true;
+                        LifeTrack track;
+                        if (!tracks.TryGetValue(id, out track))
+                        {
+                            track = new LifeTrack();
+                            track.Instance = instance;
+                            track.Type = instance.InteractionDefinition.GetType().FullName;
+                            tracks[id] = track;
+                            LifeNote(desc, "Q", id, track.Type, false);
+                        }
+
+                        if (!track.Started && current != null && current.Id == id)
+                        {
+                            track.Started = true;
+                            LifeNote(desc, "S", id, track.Type, false);
+                        }
+                    }
+
+                    List<ulong> gone = null;
+                    foreach (KeyValuePair<ulong, LifeTrack> pair in tracks)
+                    {
+                        if (!present.ContainsKey(pair.Key))
+                        {
+                            if (gone == null)
+                            {
+                                gone = new List<ulong>();
+                            }
+
+                            gone.Add(pair.Key);
+                        }
+                    }
+
+                    if (gone != null)
+                    {
+                        for (int i = 0; i < gone.Count; i++)
+                        {
+                            LifeTrack track = tracks[gone[i]];
+                            bool cancelled = false;
+                            try
+                            {
+                                cancelled = track.Instance != null && track.Instance.Cancelled;
+                            }
+                            catch (Exception)
+                            {
+                                SwallowedErrors.Note();
+                            }
+
+                            LifeNote(desc, "E", gone[i], track.Type, cancelled);
+                            tracks.Remove(gone[i]);
+                        }
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        private static void HandleMpLife(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            int since = command.Parts.Length > 2 ? int.Parse(command.Parts[2], c) : 0;
+            StringBuilder text = new StringBuilder();
+            int last = sLifeFirstSeq + sLifeJournal.Count - 1;
+            for (int i = Math.Max(0, since + 1 - sLifeFirstSeq); i < sLifeJournal.Count; i++)
+            {
+                if (text.Length + sLifeJournal[i].Length > 3000)
+                {
+                    last = sLifeFirstSeq + i - 1;
+                    break;
+                }
+
+                text.Append(';');
+                text.Append(sLifeJournal[i]);
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", last.ToString(c) + text.ToString()));
+        }
+
+        // MP_SIMFIX|corr|descId : runs the visibility steps again on a Sim that is already in the world here.
+        private static void HandleMpSimFix(BridgeCommand command)
+        {
+            SimDescription sd = SimDescription.Find(ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture));
+            Sim sim = sd == null ? null : sd.CreatedSim;
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", sim == null ? "nosim" : MakeSimVisible(sim)));
+        }
+
+        // MP_SIMLOOK|corr|descId : read-only look at an imported Sim (hidden flags, where it is, what it does).
+        private static void HandleMpSimLook(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            SimDescription sd = SimDescription.Find(ulong.Parse(command.Parts[2], c));
+            Sim sim = sd == null ? null : sd.CreatedSim;
+            string answer = sim == null ? "nosim" : "hidden=" + sim.GetHiddenFlags().ToString() + ";inWorld=" + sim.InWorld.ToString()
+                + ";lot=" + (sim.LotCurrent == null ? "none" : sim.LotCurrent.LotId.ToString(c))
+                + ";running=" + (sim.InteractionQueue != null && sim.InteractionQueue.GetCurrentInteraction() != null
+                    ? sim.InteractionQueue.GetCurrentInteraction().InteractionDefinition.GetType().Name : "-");
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", answer));
+        }
+
+        // MP_SIMSPAWN|corr|descId|x|y|z : puts the imported Sim into the world here (where its mother is).
+        private static void HandleMpSimSpawn(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            string answer;
+            try
+            {
+                SimDescription sd = SimDescription.Find(ulong.Parse(command.Parts[2], c));
+                if (sd == null)
+                {
+                    answer = "nosim";
+                }
+                else if (sd.CreatedSim != null && !sd.CreatedSim.HasBeenDestroyed)
+                {
+                    answer = "existed:" + sd.CreatedSim.ObjectId.Value.ToString(c);
+                }
+                else
+                {
+                    Sim sim = sd.Instantiate(new Vector3(float.Parse(command.Parts[3], c), float.Parse(command.Parts[4], c), float.Parse(command.Parts[5], c)));
+                    answer = sim == null ? "failed" : "spawned:" + sim.ObjectId.Value.ToString(c);
+                    if (sim != null)
+                    {
+                        answer += ";" + MakeSimVisible(sim);
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                SwallowedErrors.Note();
+                answer = "failed:" + e.GetType().Name + ":" + e.Message;
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", answer));
+        }
+
+        // MP_SIMRENAME|corr|descId|firstHex|lastHex : the mother named the baby (after it was sent).
+        private static void HandleMpSimRename(BridgeCommand command)
+        {
+            ulong id = ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture);
+            SimDescription sd = SimDescription.Find(id);
+            if (sd == null)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "nosim"));
+                return;
+            }
+
+            sd.FirstName = command.Parts[3] == "-" ? string.Empty : OutfitUnhex(command.Parts[3]);
+            sd.LastName = command.Parts[4] == "-" ? string.Empty : OutfitUnhex(command.Parts[4]);
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "renamed"));
         }
 
         private static void PollMpNoFire()
