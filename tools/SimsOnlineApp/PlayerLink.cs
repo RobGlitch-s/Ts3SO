@@ -595,6 +595,103 @@ public sealed class PlayerLink : IDisposable
         if (cancelled.Count > 0) SendRelay(new JsonObject { ["t"] = "life", ["cancel"] = cancelled });
     }
 
+    // ---------------------------------------------------------------- Needs online (live)
+    //
+    // The owner of a Sim is the authority for its needs (hunger, energy, bladder, social, hygiene, fun) and its moodlets.
+    // Before this, they travelled only when a session was saved: in the other games the copy ran down by itself while
+    // the real Sim was fed, and only hunger had a floor against starving. Now the owner's game sends them by event (a
+    // need moved by a few points, a moodlet came or went) and as a heartbeat every few seconds; the copies only apply.
+    //
+    // Every message has a per-Sim sequence number: an old value can never overwrite a newer one, and the heartbeat
+    // brings a game that was late or disconnected back in line within seconds.
+
+    const double NeedsChangePoints = 2.0;                  // motives run from -100 to +100
+    static readonly TimeSpan NeedsHeartbeat = TimeSpan.FromSeconds(5);
+    static readonly TimeSpan NeedsCheckEvery = TimeSpan.FromSeconds(1);
+
+    readonly Dictionary<ulong, (double[] Motives, string Buffs, DateTime At)> _needsSent = new();   // my Sims: what the others have
+    readonly Dictionary<ulong, long> _needsSeqOut = new();                                          // my Sims: next sequence number
+    readonly Dictionary<ulong, (int From, long Seq)> _needsSeqIn = new();                           // copies: newest message applied
+    readonly Dictionary<ulong, (int From, long Seq, string Motives, string Buffs)> _needsInbox = new();
+    DateTime _lastNeedsCheck = DateTime.MinValue;
+    int _needsSentCount, _needsAppliedCount, _needsStaleCount, _needsFailedCount;
+
+    static bool TryParseNeedsEntry(string entry, out string motivesCsv, out string buffs)
+    {
+        // PROBE_SIM_STATE entry: <simId>:<m0>,<m1>,<m2>,<m3>,<m4>,<m5>:<buffs>
+        string[] f = entry.Split(':');
+        motivesCsv = f.Length >= 2 ? f[1] : "";
+        buffs = f.Length >= 3 ? f[2] : "-";
+        return f.Length >= 3 && motivesCsv.Split(',').Length == 6;
+    }
+
+    async Task SyncNeedsAsync()
+    {
+        // 1. needs of copies that arrived: apply the newest, the same moment they come in
+        List<KeyValuePair<ulong, (int From, long Seq, string Motives, string Buffs)>> arrived;
+        lock (_needsInbox) { arrived = _needsInbox.ToList(); _needsInbox.Clear(); }
+        foreach (var item in arrived)
+        {
+            SimPos? local;
+            lock (_local) _local.TryGetValue(item.Key, out local);
+            if (local == null || !local.Present) continue;       // the copy is not in this world yet: the heartbeat will bring it again
+            string entry = $"{local.LocalId}:{item.Value.Motives}:{item.Value.Buffs}";
+            (bool ok, string rep) = await _admin!.SendAsync("APPLY_SIM_STATE " + entry);
+            if (ok) { _needsAppliedCount++; _needsSeqIn[item.Key] = (item.Value.From, item.Value.Seq); }
+            else { _needsFailedCount++; Trace($"necessidades de {item.Key}: FALHOU ao aplicar (seq {item.Value.Seq}): {rep}"); }
+        }
+
+        // 2. my own Sims: send what changed, and a heartbeat for the rest
+        if (DateTime.UtcNow - _lastNeedsCheck < NeedsCheckEvery) return;
+        _lastNeedsCheck = DateTime.UtcNow;
+        List<(ulong Desc, ulong Id)> mine;
+        lock (_local) lock (_family)
+            mine = _mine.Where(d => _local.TryGetValue(d, out SimPos? p) && p.Present).Select(d => (d, _local[d].LocalId)).ToList();
+        foreach (var batch in mine.Chunk(8))
+        {
+            (bool ok, string rep) = await _admin!.SendAsync("PROBE_SIM_STATE " + string.Join(",", batch.Select(b => b.Id)));
+            if (!ok || rep.Length == 0 || rep == "-") continue;
+            foreach (string entry in rep.Split(';', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] f = entry.Split(':');
+                if (!ulong.TryParse(f[0], out ulong localId)) continue;
+                if (!_descByLocalId.TryGetValue(localId, out ulong desc)) continue;
+                if (!TryParseNeedsEntry(entry, out string motivesCsv, out string buffs)) continue;
+                double[] now = motivesCsv.Split(',').Select(v => double.Parse(v, C)).ToArray();
+                bool send;
+                if (!_needsSent.TryGetValue(desc, out var last)) send = true;
+                else
+                {
+                    send = DateTime.UtcNow - last.At >= NeedsHeartbeat || last.Buffs != buffs;
+                    for (int i = 0; i < now.Length && !send; i++) send = Math.Abs(now[i] - last.Motives[i]) >= NeedsChangePoints;
+                }
+                if (!send) continue;
+                long seq = _needsSeqOut.GetValueOrDefault(desc) + 1;
+                _needsSeqOut[desc] = seq;
+                _needsSent[desc] = (now, buffs, DateTime.UtcNow);
+                SendRelay(new JsonObject { ["t"] = "needs", ["d"] = desc.ToString(C), ["seq"] = seq, ["m"] = motivesCsv, ["b"] = buffs });
+                if (++_needsSentCount % 20 == 1)
+                    Trace($"necessidades de {desc} → enviadas (seq {seq}): fome {now[0]:F0} energia {now[1]:F0} bexiga {now[2]:F0} social {now[3]:F0} higiene {now[4]:F0} diversão {now[5]:F0}");
+            }
+        }
+    }
+
+    void ReceiveNeeds(JsonObject msg)
+    {
+        if (!ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong d) || msg["seq"] == null) return;
+        int from = msg["from"]?.GetValue<int>() ?? 0;
+        long seq = msg["seq"]!.GetValue<long>();
+        bool copy; lock (_puppets) copy = _puppets.ContainsKey(d);
+        if (!copy) return;                                       // never overwrite a Sim this player controls
+        // The same owner's older message never replaces a newer one. A different owner (the Sim changed hands) restarts the count.
+        if (_needsSeqIn.TryGetValue(d, out var seen) && seen.From == from && seq <= seen.Seq) { _needsStaleCount++; return; }
+        lock (_needsInbox)
+        {
+            if (_needsInbox.TryGetValue(d, out var waiting) && waiting.From == from && waiting.Seq >= seq) { _needsStaleCount++; return; }
+            _needsInbox[d] = (from, seq, msg["m"]?.GetValue<string>() ?? "", msg["b"]?.GetValue<string>() ?? "-");
+        }
+    }
+
     // What the game's save keeps of a Sim's clothes is only a list of KEYS of outfit resources that the game built while
     // the Sim was made (a baby from Genetics.MakeBaby: SimBuilder → cached SimOutfit). In another game those keys point to
     // nothing: the imported baby has no model (not drawn, empty portrait). The outfits travel as recipes like a CAS change.
@@ -652,6 +749,7 @@ public sealed class PlayerLink : IDisposable
             try { await RefreshLocalAsync(); } catch (Exception e) { Trace("erro ao ler os Sims: " + e); }
             try { SendOwnStatus(); } catch (Exception e) { Trace("erro ao enviar a família: " + e); }
             try { await SyncLifeAsync(); } catch (Exception e) { Trace("erro ao ler o fim das ações: " + e); }
+            try { await SyncNeedsAsync(); } catch (Exception e) { Trace("erro ao sincronizar as necessidades: " + e); }
             try { await CorrectPuppetsAsync(); } catch (Exception e) { Trace("erro ao corrigir os outros Sims: " + e); }
             if (++round % 4 == 0)
                 try { await FollowSelectionAsync(); } catch (Exception e) { Trace("erro ao ler o Sim selecionado: " + e); }
@@ -1506,6 +1604,9 @@ public sealed class PlayerLink : IDisposable
                 break;
             case "life":
                 if (msg["cancel"] is JsonArray lifeCancel) await ApplyCancelAsync(lifeCancel);
+                break;
+            case "needs":
+                ReceiveNeeds(msg);
                 break;
             case "baby":
                 await ApplyNewcomerAsync(msg);

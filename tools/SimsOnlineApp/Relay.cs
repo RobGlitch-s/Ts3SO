@@ -382,6 +382,7 @@ public sealed class RelayServer : IDisposable
                     case "baby":
                     case "babyname":
                     case "life":
+                    case "needs":
                     case "fire":
                     case "fireout":
                     case "chat":
