@@ -3383,8 +3383,7 @@ namespace SimsOnlineServerHost
                 }
 
                 sMpSelectBounced++;
-                sMpSelfSelectTick = System.Environment.TickCount;
-                PlumbBob.ForceSelectActor(back);
+                SelectSim(back, SelectCause.Player);   // the one choke point (it also stamps sMpSelfSelectTick)
             }
             catch (Exception)
             {
