@@ -647,15 +647,18 @@ public sealed class PlayerLink : IDisposable
             (bool ok, string rep) = await _admin!.SendAsync($"MP_LOT_NEAR {d} 5");
             int bar = rep.IndexOf('|');
             if (!ok || bar < 0) continue;
-            string body = rep[(bar + 1)..];
-            if (body.Length == 0) continue;
+            // The game lists the objects in no fixed order: sorted, so the same surroundings give the same text.
+            string[] entries = rep[(bar + 1)..].Split(';', StringSplitOptions.RemoveEmptyEntries);
+            if (entries.Length == 0) continue;
+            Array.Sort(entries, StringComparer.Ordinal);
+            string body = string.Join(";", entries);
             lock (_reconLast)
             {
                 if (_reconLast.TryGetValue(d, out string? last) && last == body) continue;   // nothing changed around it
                 _reconLast[d] = body;
             }
             var arr = new JsonArray();
-            foreach (string e in body.Split(';', StringSplitOptions.RemoveEmptyEntries)) arr.Add(e);
+            foreach (string e in entries) arr.Add(e);
             SendRelay(new JsonObject { ["t"] = "recon", ["d"] = d.ToString(C), ["entries"] = arr });
             _reconSent++;
             Trace($"conciliar lote: {arr.Count} objetos perto de {d} → enviar aos outros jogos");
