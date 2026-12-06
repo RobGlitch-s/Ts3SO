@@ -21732,10 +21732,21 @@ namespace SimsOnlineServerHost
                 }
 
                 GameObject obj = args.ObjectId.ObjectFromId<GameObject>();
+                if ((obj == null || obj.HasBeenDestroyed) && hasSnap)
+                {
+                    DragJournalDelete(snap);   // gone already when the drop is reported (the trash took it)
+                    return;
+                }
+
                 if (obj != null && !(obj is Sim) && !(obj is Lot))
                 {
                     sDragEvents++;
                     RecordDrag(obj, hasOld, old);
+                    // Dropped on a trash can the object is "placed" and the can destroys it a moment later: watch it, and when
+                    // it is gone, tell the other games to delete theirs (at the place where it was dropped).
+                    sDragWatch.Add(BuildDragEntry(obj, true, obj.Position));
+                    sDragWatchId.Add(args.ObjectId.Value);
+                    sDragWatchTick.Add(System.Environment.TickCount);
                 }
             }
             catch (Exception)
@@ -21744,6 +21755,58 @@ namespace SimsOnlineServerHost
             }
         }
 
+
+        private static readonly List<string> sDragWatch = new List<string>();
+        private static readonly List<ulong> sDragWatchId = new List<ulong>();
+        private static readonly List<int> sDragWatchTick = new List<int>();
+
+        private static void DragJournalDelete(string entry)
+        {
+            string[] sf = entry.Split(',');
+            if (sf.Length < 19)
+            {
+                return;
+            }
+
+            sf[4] = "2";
+            sDragSeq++;
+            sDragJournal.Add(sDragSeq.ToString(CultureInfo.InvariantCulture) + "," + string.Join(",", sf));
+            if (sDragJournal.Count > 200)
+            {
+                sDragJournal.RemoveAt(0);
+            }
+        }
+
+        // Called on every MP_DRAGS poll: a dropped object that has been destroyed within 6 s was thrown away.
+        private static void DragWatchPoll()
+        {
+            int now = System.Environment.TickCount;
+            for (int i = sDragWatch.Count - 1; i >= 0; i--)
+            {
+                bool gone = false;
+                try
+                {
+                    GameObject o = new ObjectGuid(sDragWatchId[i]).ObjectFromId<GameObject>();
+                    gone = o == null || o.HasBeenDestroyed;
+                }
+                catch (Exception)
+                {
+                    gone = true;
+                }
+
+                if (gone)
+                {
+                    DragJournalDelete(sDragWatch[i]);
+                }
+
+                if (gone || now - sDragWatchTick[i] > 6000)
+                {
+                    sDragWatch.RemoveAt(i);
+                    sDragWatchId.RemoveAt(i);
+                    sDragWatchTick.RemoveAt(i);
+                }
+            }
+        }
 
         private static string DragPlace(GameObject obj)
         {
@@ -21799,6 +21862,7 @@ namespace SimsOnlineServerHost
         {
             CultureInfo c = CultureInfo.InvariantCulture;
             HookDragEvents();
+            DragWatchPoll();
             long after = command.Parts.Length > 2 ? long.Parse(command.Parts[2], c) : 0;
             StringBuilder text = new StringBuilder();
             for (int i = 0; i < sDragJournal.Count; i++)
