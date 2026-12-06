@@ -20703,8 +20703,10 @@ namespace SimsOnlineServerHost
 
                 InWorldState.SubState state = MpCurrentSubState();
                 TrackBuildState(state);
-                if ((!sMpBuildAllowed && (state == InWorldState.SubState.BuildMode || state == InWorldState.SubState.BuyMode))
-                    || state == InWorldState.SubState.EditTown || state == InWorldState.SubState.BlueprintMode)
+                // Edit Town is allowed while build/buy online is on: the lots the player changes there (a plaza, a park)
+                // travel like the houses do (see TrackBuildState: the lot being edited, not only the home lot).
+                if ((!sMpBuildAllowed && (state == InWorldState.SubState.BuildMode || state == InWorldState.SubState.BuyMode || state == InWorldState.SubState.EditTown))
+                    || state == InWorldState.SubState.BlueprintMode)
                 {
                     GameStates.TransitionToLiveMode();
                     sMpModeBlocked++;
@@ -23076,7 +23078,8 @@ namespace SimsOnlineServerHost
             {
                 sBuildHadEdits = false;
                 Household home = Household.ActiveHousehold;
-                Lot lot = home == null ? null : home.LotHome;
+                // The lot the player is building on (a community lot opened from Edit Town, or the home lot).
+                Lot lot = LotManager.sActiveBuildBuyLot != null ? LotManager.sActiveBuildBuyLot : (home == null ? null : home.LotHome);
                 sBuildKind = state;
                 sBuildEntryLot = lot == null ? 0 : lot.LotId;
                 sBuildEntrySig = lot == null ? string.Empty : MpLotSignature(lot);
