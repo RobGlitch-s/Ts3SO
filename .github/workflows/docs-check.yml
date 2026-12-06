@@ -21,6 +21,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -43,13 +44,21 @@ jobs:
           rust/simlink_headless_server/tests/fixtures/README.md tools/tester_kit/README.md
 
       - name: Test the checker
-        run: python -m unittest scripts.check_docs_test
+        run: python -m unittest scripts.check_docs_test scripts.doc_gaps_test scripts.seo_meta_test
+
+      - name: Report documentation gaps (a tool this pull request adds without a page fails)
+        if: github.event_name == 'pull_request'
+        run: python scripts/doc_gaps.py --base "origin/${{ github.base_ref }}" --fail-new
+
+      - name: Report documentation gaps
+        if: github.event_name != 'pull_request'
+        run: python scripts/doc_gaps.py
 
       - name: Build documentation site
         run: mkdocs build --strict
 
       - name: Upload built documentation for preview
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: documentation-site
           path: site/

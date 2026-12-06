@@ -21,7 +21,8 @@ param(
     [string]$SandboxieStart = "C:\Program Files\Sandboxie-Plus\Start.exe",
     [string]$SavesDir = "",
     [string]$BridgectlListen = "",
-    [string]$StateFile = ""
+    [string]$StateFile = "",
+    [string]$StackClaim = ""
 )
 
 # Card 57 read-only lookup. Kept in join.ps1 so older kit packagers include it.
@@ -147,6 +148,20 @@ if (-not $Server) { $Server = Read-Host "Host address (ip:port, from the host, e
 if (-not $Sim) { $Sim = Read-Host "Your Sim's id or first name (from the host)" }
 if (-not $Display) { $Display = "player-$Player" }
 if ($Server -notmatch '^[^:]+:\d+$') { Fail "-Server must be <ip>:<port>, got '$Server'" }
+# A developer's computer: a session that holds the live stack leaves a copy of its claim here (scripts/stack_claim.py).
+# A kit must not join that session's server, and the Sims lookup below would already connect to it. The controller
+# checks the same file (KitJoinGuard). A friend's PC has no such file.
+$claimCopy = Join-Path $env:LOCALAPPDATA "SimsOnline-dev\stack-claim.txt"
+$serverHost = $Server.Split(':')[0]
+if (($serverHost -in @("localhost", $env:COMPUTERNAME) -or $serverHost -like "127.*") -and (Test-Path -LiteralPath $claimCopy)) {
+    $claimLine = @(Get-Content -LiteralPath $claimCopy)[0]
+    if ($claimLine -match '^"?(.+?)"? \d{4}-\d{2}-\d{2}') {
+        $claimHolder = $Matches[1]
+        if ($claimHolder -ne $StackClaim) {
+            Fail "$Server is a server on this computer and session $claimHolder holds the live stack (python scripts/stack_claim.py status). Wait for the release, or pass -StackClaim $claimHolder if this join is that session's own."
+        }
+    }
+}
 $hostName, $port = $Server.Split(':')
 
 $Exe = Join-Path $Here "client\SimsOnline.Client.exe"
@@ -255,6 +270,7 @@ $arguments = @("--endpoint", $Server, "--player", "$Player", "--display", $Displ
 if ($Wire -eq "line") { $arguments += @("--wire", "line") }
 if ($SandboxieBox) { $arguments += @("--client-ts3-sandboxie-box", $SandboxieBox, "--client-ts3-sandboxie-start", $SandboxieStart) }
 if ($BridgectlListen) { $arguments += @("--client-bridgectl-listen", $BridgectlListen) }
+if ($StackClaim) { $arguments += @("--stack-claim", $StackClaim) }
 $argumentLine = ($arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
 
 foreach ($name in @("SIMSONLINE_SIMLINK_CLIENT_RING", "SIMSONLINE_WORLD_FROM_SERVER")) { [Environment]::SetEnvironmentVariable($name, "1", "Process") }

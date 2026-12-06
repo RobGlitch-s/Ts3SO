@@ -14,7 +14,12 @@ fn controller_and_rust_replay_same_offline_trace() {
     assert!(status.success(), "controller/Rust differential failed");
     let summary = std::fs::read_to_string(dir.join("trace_diff.jsonl")).unwrap();
     let summary: serde_json::Value = serde_json::from_str(summary.lines().last().unwrap()).unwrap();
+    assert_eq!(summary["equal"], true);
     assert_eq!(summary["frames_dropped"], 0);
     assert_eq!(summary["seq_regressions"], 0);
     assert_eq!(summary["leak_events"], 0);
+    assert_eq!(summary["history_trimmed"], 0);
+    assert_eq!(summary["history_trimmed_oracle"], 0);
+    assert_eq!(summary["history_failed"], 1);
+    assert_eq!(summary["history_failed_oracle"], 1);
 }

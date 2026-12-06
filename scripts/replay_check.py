@@ -181,6 +181,12 @@ SESSIONS = ("sessions", "warmResets")  # controller sessions on this game, re-at
 # Late-join resets this client applied (each Sim's seq-0 StopAllAnimation of a join history): it rises on this client's
 # own joins only; a rise while another player joins is (a history broadcast to an established client).
 JOINS = ("joinResets",)
+# Frame time (FrameLedger and UpdatePass in the mod, status fields): frames the game showed, how many took 100 ms and
+# 250 ms or longer, the mod's own ms in them, the position mirror's ms, its passes, the batch ends that ran none, and
+# the copies a pass walks over (a gauge).
+FRAMES = ("frames", "frames100", "frames250", "frameOwnMs", "mirrorMs", "mirrorPasses", "mirrorSkips", "mirrorTargets")
+# The mirror's moves (placements, facings, join settles), split from its reads; a mod from before the split lacks it.
+FRAMES_OPTIONAL = ("mirrorApplyMs",)
 # The fork's PresenterHook (SACS_RECORDER presenter-idle status): applied rises only on a real posture change, unchanged
 # on the 10 s repeats; failures stays 0.
 PRESENTER = ("postures.applied", "postures.unchanged", "postures.cleared", "postures.failures", "settles", "settles.skipped")
@@ -231,7 +237,7 @@ def parse_counters(status: str, failures: str, presenter: str = "", authority: s
     AuthorityHook: authority;Mode=..;Checked=..;Blocked=.., as authority.<field>) replies; a counter a reply lacks (a mod
     or fork from before it) is left out."""
     found: dict[str, int] = {}
-    for name in GAUGES + tuple(t for t in TOTALS if t != "failures") + SESSIONS + JOINS:
+    for name in GAUGES + tuple(t for t in TOTALS if t != "failures") + SESSIONS + JOINS + FRAMES + FRAMES_OPTIONAL:
         m = re.search(rf"(?:^|[;\s]){name}=(\d+)", status)
         if m:
             found[name] = int(m.group(1))
@@ -309,6 +315,45 @@ def actor_rows(text: str) -> list[dict]:
             rows.append({"handle": f[0], "machine": f[1].lower(), "state": f[2], "seq": f[3], "cosmetic": f[4] == "1",
                          "alive": len(f) == 5 or f[5] == "1", "origin": f[6] if len(f) == 7 else ""})
     return rows
+
+
+def missing_machine_evidence(server: str, client: str, sim_id: str) -> list[str]:
+    """Resolve missing server machine states to the client's replay map while the games are still up."""
+    replies = parallel([(endpoint, "SACS_RECORDER", "actor", sim_id) for endpoint in (server, client)])
+    if any(code for code, _ in replies):
+        return ["recorder actor lookup unavailable"]
+    source, target = (actor_rows(text) for _, text in replies)
+    # Remove one matching layer at a time: two live drivers may be in the same state.
+    matched = [(row["machine"], row["state"]) for row in target if row["alive"] and not row["cosmetic"]]
+    missing = []
+    for row in source:
+        if row["alive"] and not row["cosmetic"]:
+            key = (row["machine"], row["state"])
+            if key in matched:
+                matched.remove(key)
+            else:
+                missing.append(row)
+    if not missing:
+        return ["no missing server driver on diagnostic reread"]
+
+    calls = [(endpoint, "SACS_RECORDER", "replay-driver", row["handle"])
+             for row in missing[:4] for endpoint in (server, client)]
+    calls.extend((client, "SACS_RECORDER", "replay-skips", kind) for kind in ("A", "R"))
+    diagnostics = parallel(calls)
+    lines = []
+    for i, row in enumerate(missing[:4]):
+        lines.append(f"missing {row['machine']}:{row['state']} handle={row['handle']}")
+        for side, (code, text) in zip(("server", "client"), diagnostics[2 * i:2 * i + 2]):
+            mapping = next((line for line in text.splitlines() if "serverDriver=" in line), "mapping unavailable")
+            lines.append(f"{side}: {mapping if code == 0 else 'mapping unavailable'}")
+    for kind, (code, text) in zip(("A", "R"), diagnostics[-2:]):
+        if code == 0:
+            # Report exact lines for the missing driver, since the recorder also tracks unrelated Sims.
+            handles = {row["handle"] for row in missing[:4]}
+            for line in text.splitlines():
+                if any(f"|{kind}|{handle}|" in line for handle in handles):
+                    lines.append(f"replay skip: {line.strip()}")
+    return lines
 
 
 def doubles(rows: list[dict]) -> dict[str, list[dict]]:
@@ -480,6 +525,31 @@ def boundary_changes(before: dict, after: dict) -> dict[str, str]:
     return {label: ("restarted in between (a count fell: its TS3 began again); since then: " + counters_text(a[label])
                     if restarted(b[label], a[label]) else change_text(counter_change(b[label], a[label])))
             for label in a if label in b}
+
+
+def frame_text(before: dict, after: dict) -> str | None:
+    """One client's frame time between two readings of its counters: "812 frames, 14 of 100 ms or longer (3 of 250 ms or
+    longer), the mod 3.1 s of them, the position mirror 0.4 s in 790 passes over 92 copies (22 batch ends ran none)".
+    None from a mod without the fields, on an error, or when the game began again in between."""
+    if "error" in before or "error" in after or restarted(before, after):
+        return None
+    if any(name not in before or name not in after for name in FRAMES):
+        return None
+    d = {name: after[name] - before[name] for name in FRAMES}
+    if d["frames"] <= 0:
+        return None
+    return (f"{d['frames']} frames, {d['frames100']} of 100 ms or longer ({d['frames250']} of 250 ms or longer), "
+            f"the mod {d['frameOwnMs'] / 1000:.1f} s of them, the position mirror {d['mirrorMs'] / 1000:.1f} s in "
+            f"{d['mirrorPasses']} passes over {after['mirrorTargets']} copies ({d['mirrorSkips']} batch ends ran none)"
+            + (f", its moves {(after['mirrorApplyMs'] - before['mirrorApplyMs']) / 1000:.1f} s"
+               if "mirrorApplyMs" in before and "mirrorApplyMs" in after else ""))
+
+
+def frame_changes(before: dict, after: dict) -> dict[str, str]:
+    """{client label: frame_text} of two snapshots, for the clients that have one."""
+    b, a = before.get("counters", {}), after.get("counters", {})
+    texts = {label: frame_text(b[label], a[label]) for label in a if label in b}
+    return {label: text for label, text in texts.items() if text}
 
 
 def clients_up(candidates: list[str] | None = None) -> list[str]:

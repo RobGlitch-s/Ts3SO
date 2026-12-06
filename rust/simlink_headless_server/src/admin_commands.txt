@@ -5,7 +5,7 @@ SAVE_GAME <hexSaveName>
 SET_GAME_SPEED <Pause|Normal|Double|Triple|Skip>
 SET_WORLD_TIME <day:0-6> <hours:0-23> <minutes:0-59>  (DEV-116 absolute clock; SimClockUtils.SetStartTime)
 REQUEST_SNAPSHOT [sinceTick]  (heavy: chunked, use @60)
-BULK_REF snapshot|snapshot-part|diag|probe-upload (v11 bulk metadata)
+BULK_REF snapshot|snapshot-part|diag|probe-upload|sacs-replay (v11 bulk metadata, sacs-replay slots staged by the presenter)
 QUEUE_INTERACTION <actorId> <hexKey> <targetId|0> <hasPos:0|1> <x> <y> <z>
 SET_ACTIVE_SIM <simId>
 CANCEL_INTERACTION <actorId> <interactionId>
@@ -28,9 +28,12 @@ PROBE_SIM_PRESENCE [sinceSeq]  (W2 identity: journal of Sims entering/leaving th
 SPAWN_SIM <serverObjectId> <simDescriptionId> <x> <y> <z>  (client role; W2 identity: instantiate the server's Sim)
 DESPAWN_SIM <serverObjectId> <simDescriptionId>  (client role; W2 identity: remove a Sim the server removed)
 PROBE_PRESENTATION [lotId,...|-] [simId,...|-]
-SACS_RECORDER on|off|status|ring-on|ring-off|dump [sinceSeq [simId,...]]|snapshot <simId,...>|snapshot-driver <handle> [offset]
+SACS_RECORDER on|off|status|ring-on|ring-off|dump [sinceSeq [simId,...]]|snapshot <simId,...>|snapshot-driver <handle> [offset]|snapshot-drivers <handle:offset,...> <snapshot> [maxChars]
 SACS_REPLAY <hexLines>  (client role; replay the server's recorded animation calls)
 APPLY_AUTONOMY <simId> <disabled:0|1>  (client role)
+SUPPRESS_AUTONOMY_BATCH <id1,id2,...>  (snapshot-autonomy-batch=16; private client mirror)
+BASELINE_GUARDED_POSITIONS <id:x:y:z;...>  (1-16 guarded baselines; private client mirror)
+RELEASE_SNAPSHOT_GUARD <id>  (conditionally release an owned increment; private client mirror)
 SET_ROLE <server|client>
 APPLY_POSITION <simId> <x> <y> <z>  (client role)
 APPLY_POSITIONS <simId:x:y:z>;<simId:x:y:z>;...  (client role; DEV-124 batched, one frame N Sims)

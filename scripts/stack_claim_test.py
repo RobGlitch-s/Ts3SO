@@ -232,6 +232,35 @@ class LineAndQuietTest(unittest.TestCase):
     def line(self) -> list[str]:
         return [entry[0] for entry in sc.read_queue()]
 
+    def test_claim_provenance_tracks_acquisition_and_expires_at_session_end(self) -> None:
+        checkout = self.claim.parent / "holder checkout"
+        next_checkout = self.claim.parent / "another checkout"
+        legacy = "legacy 2020-01-01T00:00:00 hand-written purpose\n"
+        self.claim.write_text(legacy, encoding="utf-8")
+        code, _ = self.main(["status"], "observer")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.claim.read_text(encoding="utf-8"), legacy)
+
+        with mock.patch.object(sc, "WORKTREE", checkout):
+            code, _ = self.main(["take", "--force", "two\nlines"], "holder")
+        self.assertEqual(code, 0)
+        written = self.claim.read_text(encoding="utf-8")
+        self.assertEqual(sc.parse(written)[0::2], ("holder", "two lines"))
+        self.assertEqual(written.splitlines()[1:], [f"worktree {checkout}"])
+        self.assertFalse(sc.mark_ended("previous", "late hook", path=self.claim))
+        self.assertEqual(self.claim.read_text(encoding="utf-8"), written)
+        self.assertTrue(sc.mark_ended("holder", "closed", now=NOW, path=self.claim))
+        self.assertEqual(self.claim.read_text(encoding="utf-8").splitlines(),
+                         [written.splitlines()[0], sc.format_line(sc.ENDED, NOW, "closed")])
+
+        with mock.patch.object(sc, "WORKTREE", next_checkout):
+            self.assertEqual(self.main(["take", "--force", "next run"], "next")[0], 0)
+        new_claim = self.claim.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(sc.parse(new_claim[0])[0::2], ("next", "next run"))
+        self.assertEqual(new_claim[1:], [f"worktree {next_checkout}"])
+        self.assertEqual(self.main(["release"], "next")[0], 0)
+        self.assertFalse(self.claim.exists())
+
     def test_the_line_keeps_its_order_through_a_release(self) -> None:
         self.assertEqual(self.main(["take", "arms", "series"], "aaaaaaaa")[0], 0)
         code, out = self.main(["queue", "boot", "fix"], "bbbbbbbb")
@@ -266,6 +295,8 @@ class LineAndQuietTest(unittest.TestCase):
             code = sc.wait_turn("bbbbbbbb", sleep=sleep, clock=lambda: 0.0)
         self.assertEqual((code, len(looks)), (0, 2))
         self.assertEqual(sc.current()[0::2], ("bbbbbbbb", "[quiet] gc series"))
+        self.assertEqual(self.claim.read_text(encoding="utf-8").splitlines()[1:],
+                         [f"worktree {Path(sc.__file__).resolve().parents[1]}"])
         self.assertEqual(self.line(), [])
 
     def test_wait_gives_up_at_its_timeout_and_needs_a_place(self) -> None:
@@ -372,6 +403,28 @@ class LineAndQuietTest(unittest.TestCase):
             self.assertFalse([s for s in steps if "NET" in s or s.startswith("build ")], steps)
             dev.test(argparse.Namespace(all=True, dotnet=True, force=True, pytest_args=[]))
         self.assertIn(".NET tests", steps)  # --force runs them
+
+
+class MirrorTest(unittest.TestCase):
+    """The copy of the claim a tester kit reads (SimsOnline.Client/KitJoinGuard.cs, tools/tester_kit/join.ps1)."""
+
+    def test_the_copy_follows_the_claim_and_goes_with_it(self) -> None:
+        d = Path(tempfile.mkdtemp())
+        claim, copy = d / "stack-claim.txt", d / "elsewhere" / "stack-claim.txt"
+        claim.write_text("0b7d0476 2026-12-05T09:09:33 W1 suite\nworktree C:/repo\n", encoding="utf-8")
+        with mock.patch.object(sc, "CLAIM", claim):
+            sc.mirror(copy)
+            self.assertEqual(copy.read_text(encoding="utf-8"), claim.read_text(encoding="utf-8"))
+            claim.unlink()
+            sc.mirror(copy)
+        self.assertFalse(copy.exists())
+
+    def test_a_claim_file_pointed_elsewhere_leaves_the_computers_copy_alone(self) -> None:
+        d = Path(tempfile.mkdtemp())
+        with mock.patch.object(sc, "CLAIM", d / "stack-claim.txt"), mock.patch.object(sc, "MIRROR", d / "copy.txt"):
+            (d / "stack-claim.txt").write_text("a 2026-12-05T09:09:33 x\n", encoding="utf-8")
+            sc.mirror()
+        self.assertFalse((d / "copy.txt").exists())
 
 
 if __name__ == "__main__":

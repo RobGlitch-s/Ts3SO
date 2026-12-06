@@ -1,6 +1,68 @@
 {% extends "base.html" %}
 
+{#- The description comes from the page's front matter, or from its first
+    paragraph (overrides/hooks/seo_meta.py), or from site_description. -#}
+{% set seo_description = (page.meta.description if page and page.meta and page.meta.description else config.site_description) %}
+{% set seo_home_title = "Sims3Online documentation: multiplayer for The Sims 3" %}
+{% if page and page.is_homepage %}
+  {% set seo_title = seo_home_title %}
+{% elif page and page.meta and page.meta.title %}
+  {% set seo_title = page.meta.title ~ " - " ~ config.site_name %}
+{% elif page and page.title %}
+  {% set seo_title = (page.title | striptags) ~ " - " ~ config.site_name %}
+{% else %}
+  {% set seo_title = config.site_name %}
+{% endif %}
+
+{% block htmltitle %}
+  {% if page and page.is_homepage %}
+    <title>{{ seo_home_title }}</title>
+  {% else %}
+    {{ super() }}
+  {% endif %}
+{% endblock %}
+
 {% block extrahead %}
   {{ super() }}
   <!-- <meta name="google-site-verification" content="REPLACE_WITH_GSC_TOKEN" /> -->
+  {% if page and page.canonical_url and config.site_url %}
+    {% set seo_image = config.site_url ~ "assets/sims-online-512.png" %}
+    <meta property="og:type" content="{{ 'website' if page.is_homepage else 'article' }}">
+    <meta property="og:site_name" content="{{ config.site_name }}">
+    <meta property="og:title" content="{{ seo_title }}">
+    <meta property="og:description" content="{{ seo_description }}">
+    <meta property="og:url" content="{{ page.canonical_url }}">
+    <meta property="og:image" content="{{ seo_image }}">
+    <meta property="og:image:width" content="512">
+    <meta property="og:image:height" content="512">
+    <meta property="og:image:alt" content="Sims3Online logo">
+    <meta name="twitter:card" content="summary">
+    <meta name="twitter:title" content="{{ seo_title }}">
+    <meta name="twitter:description" content="{{ seo_description }}">
+    <meta name="twitter:image" content="{{ seo_image }}">
+    {% if page.is_homepage %}
+      {% set seo_ld = {
+        "@context": "https://schema.org",
+        "@type": "WebSite",
+        "name": config.site_name,
+        "alternateName": ["Sims 3 Online", "Sims3Online docs"],
+        "url": config.site_url,
+        "description": config.site_description,
+        "publisher": {"@type": "Organization", "name": config.site_author, "url": "https://github.com/ObsidianNetwork"}
+      } %}
+    {% else %}
+      {% set seo_ld = {
+        "@context": "https://schema.org",
+        "@type": "TechArticle",
+        "headline": page.title | striptags,
+        "description": seo_description,
+        "url": page.canonical_url,
+        "image": seo_image,
+        "inLanguage": "en",
+        "isPartOf": {"@type": "WebSite", "name": config.site_name, "url": config.site_url},
+        "publisher": {"@type": "Organization", "name": config.site_author, "url": "https://github.com/ObsidianNetwork"}
+      } %}
+    {% endif %}
+    <script type="application/ld+json">{{ seo_ld | tojson }}</script>
+  {% endif %}
 {% endblock %}

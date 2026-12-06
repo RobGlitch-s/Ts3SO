@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -43,6 +46,7 @@ class FakeBuild:
 class KitTest(unittest.TestCase):
     def setUp(self) -> None:
         self.build = FakeBuild()
+        self.addCleanup(shutil.rmtree, self.build.root)
         self.kit = self.build.root / "out" / "SimsOnline-tester-kit-20261022-120000"
 
     def test_a_kit_has_the_client_side_layout_and_a_manifest_of_every_file(self) -> None:
@@ -215,6 +219,153 @@ class BoxTest(unittest.TestCase):
         text = tk.box_missing_text("Client5Box", "Client4Box")
         self.assertIn("Duplicate Box Config", text)
         self.assertIn("[Client5Box]", text)
+
+
+@unittest.skipUnless(os.name == "nt", "tester recovery uses Windows filesystem semantics")
+class RecoveryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.engines = [exe for name in ("powershell", "pwsh") if (exe := shutil.which(name))]
+        if not self.engines:
+            self.skipTest("PowerShell is not installed")
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    @staticmethod
+    def quote(path: Path) -> str:
+        return "'" + str(path).replace("'", "''") + "'"
+
+    def run_ps(self, engine: str, command: str) -> subprocess.CompletedProcess:
+        return subprocess.run([engine, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                               "$ErrorActionPreference = 'Stop'; " + command],
+                              capture_output=True, text=True, timeout=30)
+
+    def uninstall(self, engine: str, install: Path) -> subprocess.CompletedProcess:
+        # Never inspect running games or touch the real desktop shortcut in these isolated fixtures.
+        return self.run_ps(engine, r"""
+function Get-Process { }
+function Test-Path([string]$LiteralPath) {
+    if ((Split-Path -Leaf $LiteralPath) -eq 'SimsOnline - join.lnk') { return $false }
+    Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath
+}
+& """ + self.quote(install / "uninstall.ps1") + " -KeepInstall")
+
+    def prepare_install(self, root: Path) -> Path:
+        install = root / "install"
+        install.mkdir(parents=True)
+        for name in ("uninstall.ps1", "install-record.ps1"):
+            shutil.copy2(tk.TEMPLATES / name, install / name)
+        return install
+
+    def helper_setup(self, install: Path) -> str:
+        return ". " + self.quote(install / "install-record.ps1") + r"""
+function Sha256([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($Path))) }
+    finally { $sha.Dispose() }
+}
+$Record = [ordered]@{}
+$RecordPath = """ + self.quote(install / "installed.json") + "; "
+
+    def test_partial_install_has_usable_recovery_before_the_next_copy_fails(self) -> None:
+        for index, engine in enumerate(self.engines):
+            with self.subTest(engine=engine):
+                build = FakeBuild()
+                self.addCleanup(shutil.rmtree, build.root)
+                sources = build.sources(fork=False, loader=False)
+                sources.templates = tk.TEMPLATES
+                kit = build.root / "kit"
+                tk.assemble(sources, kit, {})
+                root = self.root / str(index)
+                install = root / "install"
+                game = root / "game"
+                profile = root / "profile"
+                ts3 = game / "Game" / "Bin" / "TS3W.exe"
+                ts3.parent.mkdir(parents=True)
+                ts3.write_bytes(b"fixture game, never executed")
+                mods = profile / "Mods"
+                mods.mkdir(parents=True)
+                cfg = mods / "Resource.cfg"
+                cfg.write_bytes(b"original configuration")
+                (mods / "Packages").write_bytes(b"blocks package directory creation")
+                result = self.run_ps(engine, "& " + self.quote(kit / "install.ps1")
+                                     + " -GameDir " + self.quote(game) + " -ProfileDir " + self.quote(profile)
+                                     + " -InstallDir " + self.quote(install)
+                                     + " -NoShortcut -SkipGameBin -AllowRunningGame -SkipVersionCheck")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                record = json.loads((install / "installed.json").read_text(encoding="utf-8-sig"))
+                self.assertEqual(record, [
+                    {"target": str(mods / "Packages" / tk.MOD_PACKAGE), "how": "added"},
+                    {"target": str(cfg), "how": "replaced"},
+                ], result.stdout + result.stderr)
+                self.assertEqual(cfg.read_bytes(), tk.RESOURCE_CFG.encode("ascii"))
+                result = self.uninstall(engine, install)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(cfg.read_bytes(), b"original configuration")
+                self.assertEqual(json.loads((install / "installed.json").read_text(encoding="utf-8-sig")), [])
+
+    def test_upgrade_of_kept_file_preserves_original_across_updates_and_uninstall_retries(self) -> None:
+        for index, engine in enumerate(self.engines):
+            with self.subTest(engine=engine):
+                root = self.root / str(index)
+                install = self.prepare_install(root)
+                source, target, added = root / "source", root / "target", root / "added"
+                source.write_text("original", encoding="ascii")
+                target.write_bytes(source.read_bytes())
+                command = self.helper_setup(install)
+                command += "$Source = " + self.quote(source) + "; $Target = " + self.quote(target) + "; "
+                command += r"""
+Install-RecoverableFile $Source $Target $Record $RecordPath
+[IO.File]::WriteAllText($Source, 'update one')
+Install-RecoverableFile $Source $Target $Record $RecordPath
+[IO.File]::WriteAllText($Source, 'update two')
+Install-RecoverableFile $Source $Target $Record $RecordPath
+Install-RecoverableFile $Source """ + self.quote(added) + " $Record $RecordPath"
+                result = self.run_ps(engine, command)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(target.read_bytes(), b"update two")
+                self.assertEqual(Path(str(target) + ".simsonline-backup").read_bytes(), b"original")
+                for _ in range(2):
+                    result = self.uninstall(engine, install)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(target.read_bytes(), b"original")
+                    self.assertFalse(added.exists())
+
+    def test_failed_journal_write_never_overwrites_the_live_file(self) -> None:
+        for index, engine in enumerate(self.engines):
+            with self.subTest(engine=engine):
+                root = self.root / str(index)
+                install = self.prepare_install(root)
+                (install / "installed.json").mkdir()  # cannot atomically replace a directory with a record
+                source, target = root / "source", root / "target"
+                source.write_bytes(b"new")
+                target.write_bytes(b"original")
+                result = self.run_ps(engine, self.helper_setup(install)
+                                     + "Install-RecoverableFile " + self.quote(source) + " " + self.quote(target)
+                                     + " $Record $RecordPath")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(target.read_bytes(), b"original")
+                self.assertEqual(Path(str(target) + ".simsonline-backup").read_bytes(), b"original")
+                self.assertEqual(list(install.glob("*.tmp")), [])
+
+    def test_missing_original_backup_stops_uninstall_before_any_removal(self) -> None:
+        for index, engine in enumerate(self.engines):
+            with self.subTest(engine=engine):
+                root = self.root / str(index)
+                install = self.prepare_install(root)
+                added, replaced = root / "added", root / "replaced"
+                added.write_bytes(b"added")
+                replaced.write_bytes(b"installed over original")
+                record = install / "installed.json"
+                record.write_text(json.dumps([{"target": str(added), "how": "added"},
+                                              {"target": str(replaced), "how": "replaced"}]), encoding="utf-8")
+                before = record.read_bytes()
+                result = self.uninstall(engine, install)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("missing original backup", result.stdout)
+                self.assertEqual(added.read_bytes(), b"added")
+                self.assertEqual(replaced.read_bytes(), b"installed over original")
+                self.assertEqual(record.read_bytes(), before)
 
 
 if __name__ == "__main__":

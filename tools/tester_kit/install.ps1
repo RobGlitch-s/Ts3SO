@@ -25,8 +25,8 @@ if ($AllowRunningGame -and -not $SkipGameBin) { Write-Host "[install] STOPPED: -
 
 $ErrorActionPreference = "Stop"
 $Kit = $PSScriptRoot
+. (Join-Path $Kit "install-record.ps1")
 $Ts3Sha256 = "10b2423e2368e161774462b0ef1960231ad0af298d564a7bb6a6e78c5e880609"
-$BackupSuffix = ".simsonline-backup"
 
 function Say([string]$Text) { Write-Host "[install] $Text" }
 function Fail([string]$Text) { Write-Host "[install] STOPPED: $Text" -ForegroundColor Red; exit 1 }
@@ -108,27 +108,14 @@ $Record = @{}
 if (Test-Path -LiteralPath $RecordPath) {
     foreach ($row in (Get-Content $RecordPath -Raw | ConvertFrom-Json)) { $Record[$row.target] = $row.how }
 }
+# Make recovery available before changing any game or profile file, even if a later copy fails.
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+foreach ($name in @("uninstall.ps1", "uninstall.cmd", "install-record.ps1")) {
+    Copy-Item -LiteralPath (Join-Path $Kit $name) -Destination (Join-Path $InstallDir $name) -Force
+}
+Save-InstallRecord $Record $RecordPath
 function Put-File([string]$Source, [string]$Target) {
-    $dir = Split-Path -Parent $Target
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    $how = "added"
-    if (Test-Path -LiteralPath $Target) {
-        if ((Sha256 $Target) -eq (Sha256 $Source)) {
-            if (-not $Record.ContainsKey($Target)) { $Record[$Target] = "kept" }
-            return "already in place"
-        }
-        $keep = Join-Path $Backup ($Target -replace '[:\\]+', '_')
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $keep) | Out-Null
-        Copy-Item -LiteralPath $Target -Destination $keep -Force
-        if (-not $Record.ContainsKey($Target) -and -not (Test-Path -LiteralPath ($Target + $BackupSuffix))) {
-            Copy-Item -LiteralPath $Target -Destination ($Target + $BackupSuffix)
-        }
-        $how = "replaced"
-    }
-    Copy-Item -LiteralPath $Source -Destination $Target -Force
-    if (-not $Record.ContainsKey($Target)) { $Record[$Target] = $how }
-    if ($how -eq "replaced") { return "replaced (backup kept)" }
-    return "added"
+    Install-RecoverableFile $Source $Target $Record $RecordPath $Backup
 }
 
 # The gameplay fork package (EA-derived, so a kit sent to a tester leaves it out): which one a profile already has.
@@ -152,7 +139,7 @@ if (-not $SkipGameBin) {
         $source = Join-Path $Kit "game-bin\$name"
         if (Test-Path -LiteralPath $source) {
             try { $how = Put-File $source (Join-Path $GameDir "Game\Bin\$name") }
-            catch { Fail "could not write $GameDir\Game\Bin\$name ($($_.Exception.Message)). Run this from a PowerShell opened as administrator." }
+            catch { Fail "could not install $GameDir\Game\Bin\$name ($($_.Exception.Message)). Recovery: run $InstallDir\uninstall.ps1; preserve installed.json and backups." }
             Say "Game\Bin\$name $how"
         }
     }
@@ -188,12 +175,11 @@ foreach ($profileDir in $ProfileDir) {
 
 # 6. The controller and the scripts into the install folder.
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-$rows = @($Record.Keys | Sort-Object | ForEach-Object { New-Object PSObject -Property ([ordered]@{ target = $_; how = $Record[$_] }) })
-ConvertTo-Json -InputObject $rows | Set-Content -Path $RecordPath -Encoding UTF8
+Save-InstallRecord $Record $RecordPath
 $client = Join-Path $InstallDir "client"
 if (Test-Path -LiteralPath $client) { Remove-Item -LiteralPath $client -Recurse -Force }
 Copy-Item -LiteralPath (Join-Path $Kit "client") -Destination $client -Recurse
-foreach ($name in @("README.md", "join.ps1", "collect-logs.ps1", "uninstall.ps1", "join.cmd", "collect-logs.cmd", "uninstall.cmd", "manifest.json")) {
+foreach ($name in @("README.md", "join.ps1", "collect-logs.ps1", "join.cmd", "collect-logs.cmd", "manifest.json")) {
     if (Test-Path -LiteralPath (Join-Path $Kit $name)) { Copy-Item -LiteralPath (Join-Path $Kit $name) -Destination (Join-Path $InstallDir $name) -Force }
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "logs") | Out-Null

@@ -146,7 +146,7 @@ switches. Values are not persisted: a game restart returns to code defaults.
 
 The mod exposes a command path shown in source as `SACS_RECORDER tune [name value]`. Example
 tunable names and defaults in the current `Presentation/Walks.cs` include `mirror.deadband`
-(`0.25`), `mirror.posture-snap` (`1.5`), `walk.end-snap` (`0.1`), and `walk.path-goal`
+(`0.25`), `mirror.posture-snap` (`1.5`), `walk.track-max-step` (`0.18`), and `walk.path-goal`
 (`0.5`). These values are internal tuning points, not a stable external config schema;
 confirm the current source default before relying on one.
 

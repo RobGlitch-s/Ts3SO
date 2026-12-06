@@ -1,8 +1,9 @@
 # Development setup
 
-This guide covers the open-source controller and documentation workflow. Live game testing
-requires the developer to supply a compatible, legally acquired installation of The Sims 3;
-the game and its data are not included.
+This guide covers the open-source controller and documentation workflow. For a two-track guided
+setup (offline contributor vs. isolated live multiplayer copy), start with the
+[easy setup guide](guides/easy-setup.md). Live game testing requires the developer to supply a
+compatible, legally acquired installation of The Sims 3; the game and its data are not included.
 
 ## Prerequisites
 
@@ -38,7 +39,8 @@ separately so a contributor can tell which boundary failed.
 ## Run repository checks
 
 ```sh
-python -m pip install -r requirements-dev.txt
+python scripts/bootstrap.py check
+python scripts/bootstrap.py install-deps
 python scripts/dev.py doctor
 python scripts/dev.py check
 ```

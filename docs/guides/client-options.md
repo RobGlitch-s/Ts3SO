@@ -6,7 +6,9 @@
 
 | Option | Default | Notes |
 |---|---|---|
-| `--endpoint <host:port>` | `127.0.0.1:34019` | Public server endpoint. |
+| `--endpoint <host:port>` | none (required) | Public server endpoint. A start without it is refused. |
+| `--help` | | Prints the options and connects to nothing. |
+| `--stack-claim <id>` | | Developer computers only: a tester kit joining a server on the same computer passes the id of the session that holds the live stack. Without it that join is refused. |
 | `--wire <json|line>` | `json` | Select public wire codec. |
 | `--player <n>` | 1 | Player ID sent by this connection. Use a distinct ID per client. |
 | `--display <name>` | `client-scaffold` | Display name. |

@@ -13,9 +13,9 @@
   "start": "park",
   "player2": "Iliana",
   "steps": [
-    "probe:server:scratch/ParkStrangersProbe.cs",
-    "probe:1:scratch/ParkStrangersProbe.cs",
-    "probe:2:scratch/ParkStrangersProbe.cs",
+    "probe:server:scenarios/probes/ParkStrangersProbe.cs",
+    "probe:1:scenarios/probes/ParkStrangersProbe.cs",
+    "probe:2:scenarios/probes/ParkStrangersProbe.cs",
     "until:server:Jennifer:^(?:[^|]*\\|){2}9038443088839058560\\|:30",
     "until:server:Iliana:^(?:[^|]*\\|){2}9038443088839058560\\|:30",
     "until:client1:Jennifer:^(?:[^|]*\\|){2}{server:2}\\|(?:[^|]*\\|){13}0\\|high\\b:60",

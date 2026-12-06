@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using SimsOnline.DedicatedServer.Mirroring;
 using SimsOnline.DedicatedServer.Protocol;
+using SimsOnlineServerHost;
 
 namespace SimsOnline.Client;
 
@@ -34,16 +35,24 @@ public sealed class MirrorCoordinator
     private static readonly string PostedWorkMarker = new("(posted work)".ToCharArray());
 
     private readonly CoordinatorConfig _config;
+    private readonly VehicleReplayOrigins _vehicles;
+    private readonly bool _observeOnDrain;
     private readonly System.Collections.Concurrent.ConcurrentQueue<Func<CancellationToken, Task>> _posted = new();
 
     // Drift / resync state.
     private long _lastContiguousTick = -1;   // last raw-delta tick seen (for tick-contiguity LP-4)
     private DateTime _lastRequestSnapshotAt = DateTime.MinValue;
+    // Public wire v2: per-entity debounce for RequestEntityBaseline, separate from the RequestSnapshot cooldown.
+    private readonly Dictionary<ulong, DateTime> _lastEntityBaselineAt = new();
     private bool _serverForceFullInFlight;    // suppresses client requests when ForceFull arrived (LP-6)
 
-    public MirrorCoordinator(CoordinatorConfig config)
+    public MirrorCoordinator(CoordinatorConfig config) : this(config, null) { }
+
+    internal MirrorCoordinator(CoordinatorConfig config, VehicleReplayOrigins? vehicles)
     {
         _config = config;
+        _vehicles = vehicles ?? new VehicleReplayOrigins();
+        _observeOnDrain = vehicles == null;
     }
 
     /// <summary>
@@ -198,8 +207,11 @@ public sealed class MirrorCoordinator
                 continue;
             }
 
-            // Greedy drain: collect everything currently available (bounded by MaxFoldPerCycle).
-            List<string> batch = new List<string>(_config.MaxFoldPerCycle) { firstLine };
+            // Greedy drain: collect everything currently available (expanded to BacklogMaxFoldPerCycle when queued).
+            int cycleLimit = reader.CanCount && reader.Count >= _config.MaxFoldPerCycle
+                ? _config.EffectiveBacklogMaxFoldPerCycle
+                : _config.MaxFoldPerCycle;
+            List<string> batch = new List<string>(cycleLimit) { firstLine };
             DrainAvailable(reader, batch);
             if (batch.Count == 1)
             {
@@ -209,6 +221,7 @@ public sealed class MirrorCoordinator
             if (batch.Count == 1)
             {
                 // Fast path: no coalescing.
+                if (_observeOnDrain) _vehicles.Observe(firstLine);
                 bool drift = await tryMirrorDispatch(mirrorEngine, firstLine, jsonStdout, cancellationToken, sendCommandAsync);
                 await HandleDriftAsync(drift, sendCommandAsync, jsonStdout, cancellationToken);
                 eventCount++;
@@ -317,6 +330,11 @@ public sealed class MirrorCoordinator
 
         // reconcile can burst WorldTimeChanged while snapshot applies backlog; keep latest only.
         string? pendingWorldTimeLine = null;
+        List<string> pendingWorldTimeRawLines = new();
+
+        // Ring-routed SimAnimation events arrive as empty placeholders; skip redundant dispatches once
+        // interaction replay is already off so they never interrupt SnapshotDelta coalescing.
+        List<string> pendingEmptyAnimations = new();
 
         // SimAnimation events in a row go out as one dispatch. Over the bridge each event costs at least one SACS_REPLAY
         // round trip (about a game tick), and the server ring path sends an event per simulator update, so one event
@@ -325,6 +343,27 @@ public sealed class MirrorCoordinator
         // SACS_REPLAY-sized batches, in order; afterLine runs for every raw line.
         List<(IReadOnlyList<string> Lines, string RawLine)> pendingAnimations = new();
 
+        async Task<bool> FlushEmptyAnimationsAsync()
+        {
+            if (pendingEmptyAnimations.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (string rawLine in pendingEmptyAnimations)
+            {
+                eventCount++;
+                if (afterLine != null && await afterLine(rawLine, eventCount))
+                {
+                    pendingEmptyAnimations.Clear();
+                    return true;
+                }
+            }
+
+            pendingEmptyAnimations.Clear();
+            return false;
+        }
+
         async Task<bool> FlushAnimationsAsync()
         {
             if (pendingAnimations.Count == 0)
@@ -332,9 +371,22 @@ public sealed class MirrorCoordinator
                 return false;
             }
 
-            string dispatchLine = pendingAnimations.Count == 1
-                ? pendingAnimations[0].RawLine
-                : PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(pendingAnimations.SelectMany(static a => a.Lines).ToList()));
+            string dispatchLine;
+            if (pendingAnimations.Count == 1)
+            {
+                dispatchLine = pendingAnimations[0].RawLine;
+            }
+            else
+            {
+                List<string> combined = pendingAnimations.SelectMany(static a => a.Lines).ToList();
+                IReadOnlyList<string> coalesced = combined;
+                if (combined.Count > 64 && !pendingAnimations.Any(p => _vehicles.RequiresExactReplay(p.RawLine)))
+                {
+                    string firstWithRows = pendingAnimations.First(p => p.Lines.Count > 0).RawLine;
+                    coalesced = StreamLineCoalescer.CoalesceBacklog(combined, _vehicles.Before(firstWithRows));
+                }
+                dispatchLine = PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(coalesced));
+            }
             List<string> rawLines = pendingAnimations.Select(static a => a.RawLine).ToList();
             pendingAnimations.Clear();
             bool drift = await tryMirrorDispatch(mirrorEngine, dispatchLine, jsonStdout, cancellationToken, sendCommandAsync);
@@ -359,13 +411,18 @@ public sealed class MirrorCoordinator
             }
 
             pendingWorldTimeLine = null;
+            List<string> rawLines = new(pendingWorldTimeRawLines);
+            pendingWorldTimeRawLines.Clear();
 
             bool drift = await tryMirrorDispatch(mirrorEngine, line, jsonStdout, cancellationToken, sendCommandAsync);
             await HandleDriftAsync(drift, sendCommandAsync, jsonStdout, cancellationToken);
-            eventCount++;
-            if (afterLine != null && await afterLine(line, eventCount))
+            foreach (string rawLine in rawLines)
             {
-                return true;
+                eventCount++;
+                if (afterLine != null && await afterLine(rawLine, eventCount))
+                {
+                    return true;
+                }
             }
 
             return false;
@@ -484,7 +541,10 @@ public sealed class MirrorCoordinator
                 return true;
             }
 
-            if (pendingDeltas.Count == 0) return false;
+            if (pendingDeltas.Count == 0)
+            {
+                return await FlushEmptyAnimationsAsync();
+            }
 
             if (pendingDeltas.Count == 1)
             {
@@ -536,7 +596,7 @@ public sealed class MirrorCoordinator
 
             pendingDeltas.Clear();
             pendingSpeed = null;
-            return false;
+            return await FlushEmptyAnimationsAsync();
         }
 
         foreach (string item in batch)
@@ -560,6 +620,13 @@ public sealed class MirrorCoordinator
 
             if (decoded is ServerEvent.SimAnimation animation)
             {
+                if (_observeOnDrain) _vehicles.Observe(item, animation);
+                if (animation.Lines.Count == 0 && mirrorEngine is { InteractionReplayEnabled: false })
+                {
+                    pendingEmptyAnimations.Add(item);
+                    continue;
+                }
+
                 // The first of a run: what came before goes first (as for any other event).
                 if (pendingAnimations.Count == 0 && await FlushAndCheckAsync(item))
                 {
@@ -592,6 +659,21 @@ public sealed class MirrorCoordinator
                     // ForceFull: discard accumulated backlog positions, mark server resync received.
                     pendingDeltas.Clear();
                     pendingSpeed = null;
+                    pendingWorldTimeLine = null;
+                    if (pendingWorldTimeRawLines.Count > 0)
+                    {
+                        foreach (string wtRaw in pendingWorldTimeRawLines)
+                        {
+                            eventCount++;
+                            if (afterLine != null && await afterLine(wtRaw, eventCount))
+                            {
+                                pendingWorldTimeRawLines.Clear();
+                                return (true, eventCount);
+                            }
+                        }
+                        pendingWorldTimeRawLines.Clear();
+                    }
+                    if (await FlushEmptyAnimationsAsync()) return (true, eventCount);
                     _serverForceFullInFlight = false; // server resync delivered
 
                     // Dispatch the ForceFull directly (full snapshot resets client state).
@@ -635,6 +717,7 @@ public sealed class MirrorCoordinator
             else if (decoded is ServerEvent.WorldTimeChanged)
             {
                 pendingWorldTimeLine = item;
+                pendingWorldTimeRawLines.Add(item);
             }
             else
             {
@@ -691,6 +774,27 @@ public sealed class MirrorCoordinator
         }
         catch (OperationCanceledException) { throw; }
         catch { /* best-effort -- never abort the drain loop for a failed resync request */ }
+    }
+
+    /// <summary>
+    /// Public wire v2: ask the server for one entity's baseline, at most once per entity per
+    /// <see cref="CoordinatorConfig.EffectiveEntityBaselineCooldown"/>. Returns false when the cooldown suppressed it.
+    /// No caller yet; the sync-rework pieces decide when to ask.
+    /// </summary>
+    public async Task<bool> RequestEntityBaselineAsync(
+        ulong entity,
+        Func<ClientCommand, Task> sendCommandAsync)
+    {
+        DateTime now = DateTime.UtcNow;
+        lock (_lastEntityBaselineAt)
+        {
+            if (_lastEntityBaselineAt.TryGetValue(entity, out DateTime last)
+                && now - last < _config.EffectiveEntityBaselineCooldown)
+                return false;
+            _lastEntityBaselineAt[entity] = now;
+        }
+        await sendCommandAsync(new ClientCommand.RequestEntityBaseline(Guid.NewGuid(), _config.SelfPlayerId, entity));
+        return true;
     }
 
     private static void PostedWorkFailedLog(bool jsonStdout, string error)
@@ -767,4 +871,223 @@ public sealed record CoordinatorConfig(
     int SelfPlayerId,
     int MaxFoldPerCycle,
     TimeSpan ResyncCooldown,
-    TimeSpan? InteractionBatchReadAhead = null);
+    TimeSpan? InteractionBatchReadAhead = null,
+    TimeSpan? EntityBaselineCooldown = null,
+    int? BacklogMaxFoldPerCycle = null)
+{
+    /// <summary>Per-entity RequestEntityBaseline debounce; defaults to two seconds.</summary>
+    public TimeSpan EffectiveEntityBaselineCooldown => EntityBaselineCooldown ?? TimeSpan.FromSeconds(2);
+    /// <summary>Maximum items drained per cycle when a receive backlog is waiting.</summary>
+    public int EffectiveBacklogMaxFoldPerCycle => Math.Max(MaxFoldPerCycle, BacklogMaxFoldPerCycle ?? MaxFoldPerCycle);
+}
+
+/// <summary>
+/// Safely coalesces superseded pose lines (Vp, in-world Ob|SetTransform:m, Pz) and redundant
+/// adjacent Ck lines in a stream backlog while preserving every lifecycle, SACS state,
+/// attachment, posture, route, and out-of-world barrier in exact arrival order.
+/// </summary>
+public static class StreamLineCoalescer
+{
+    private const float OutOfWorldCoordFloor = -10000f;
+
+    public static IReadOnlyList<string> CoalesceBacklog(IReadOnlyList<string> lines) =>
+        CoalesceBacklog(lines, new VehicleReplayOccupancy());
+
+    internal static IReadOnlyList<string> CoalesceBacklog(IReadOnlyList<string> lines, VehicleReplayOccupancy before)
+    {
+        if (lines.Count <= 1)
+        {
+            return lines;
+        }
+
+        bool[] moving = before.Copy().MovingPoseRows(lines as IList<string> ?? lines.ToArray());
+        Dictionary<string, bool> seenPose = new();
+        List<string> reversed = new(lines.Count);
+        bool hasKeptCkSinceContent = false;
+
+        for (int i = lines.Count - 1; i >= 0; i--)
+        {
+            string line = lines[i];
+            if (string.IsNullOrEmpty(line))
+            {
+                continue;
+            }
+
+            string? kind = Field(line, 1);
+            if (kind == "Ck")
+            {
+                if (!hasKeptCkSinceContent)
+                {
+                    reversed.Add(line);
+                    hasKeptCkSinceContent = true;
+                }
+
+                continue;
+            }
+
+            string? obj = Field(line, 2);
+            bool isPose = false;
+            if (kind == "Vp" && obj != null && obj != "rt" && IsInWorldVehiclePose(line))
+            {
+                isPose = true;
+            }
+            else if (kind == "Ob" && obj != null && Field(line, 3) == "SetTransform:m"
+                && IsInWorldSetTransform(Field(line, 4)))
+            {
+                isPose = true;
+            }
+            else if (kind == "Pz" && obj != null)
+            {
+                isPose = true;
+            }
+
+            if (isPose)
+            {
+                string key = kind + "|" + obj;
+                if (seenPose.ContainsKey(key) && (moving.Length == 0 || !moving[i]))
+                {
+                    continue;
+                }
+
+                seenPose[key] = true;
+                reversed.Add(line);
+                hasKeptCkSinceContent = false;
+                continue;
+            }
+
+            reversed.Add(line);
+            hasKeptCkSinceContent = false;
+            ClearPoseBarriers(seenPose, obj);
+            if (kind is "T" or "Tx" or "B" or "U" or "Vh")
+            {
+                ClearPoseBarriers(seenPose, Field(line, 3));
+            }
+        }
+
+        reversed.Reverse();
+        return reversed;
+    }
+
+    private static void ClearPoseBarriers(Dictionary<string, bool> seenPose, string? id)
+    {
+        if (string.IsNullOrEmpty(id) || seenPose.Count == 0)
+        {
+            return;
+        }
+
+        seenPose.Remove("Vp|" + id);
+        seenPose.Remove("Ob|" + id);
+        seenPose.Remove("Pz|" + id);
+    }
+
+    private static bool IsInWorldVehiclePose(string line)
+    {
+        return TryParseFiniteCoord(Field(line, 4), out float x)
+            && TryParseFiniteCoord(Field(line, 5), out float y)
+            && TryParseFiniteCoord(Field(line, 6), out float z)
+            && x > OutOfWorldCoordFloor && y > OutOfWorldCoordFloor && z > OutOfWorldCoordFloor;
+    }
+
+    private static bool IsInWorldSetTransform(string? matText)
+    {
+        if (string.IsNullOrEmpty(matText))
+        {
+            return false;
+        }
+
+        string[] p = matText.Split('~');
+        if (p.Length < 15)
+        {
+            return false;
+        }
+
+        return TryParseFiniteCoord(p[12], out float x)
+            && TryParseFiniteCoord(p[13], out float y)
+            && TryParseFiniteCoord(p[14], out float z)
+            && x > OutOfWorldCoordFloor && y > OutOfWorldCoordFloor && z > OutOfWorldCoordFloor;
+    }
+
+    private static bool TryParseFiniteCoord(string? s, out float value)
+    {
+        return float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+            && !float.IsNaN(value) && !float.IsInfinity(value);
+    }
+
+    private static string? Field(string line, int index)
+    {
+        int start = 0;
+        for (int i = 0; i < index; i++)
+        {
+            int bar = line.IndexOf('|', start);
+            if (bar < 0)
+            {
+                return null;
+            }
+
+            start = bar + 1;
+        }
+
+        int end = line.IndexOf('|', start);
+        return end < 0 ? line.Substring(start) : line.Substring(start, end - start);
+    }
+}
+
+// Capture occupancy before a queued envelope, in producer order. The receive thread
+// can already have seen a dismount by the time the drain processes the earlier ride.
+internal sealed class VehicleReplayOrigins
+{
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<string, VehicleReplayOccupancy> _starts = new();
+    private static readonly VehicleReplayOccupancy Empty = new();
+    private static readonly VehicleReplayOccupancy Exact = new();
+    private VehicleReplayOccupancy _current = Empty;
+
+    internal VehicleReplayOccupancy Before(string envelope) =>
+        _starts.TryGetValue(envelope, out var before) ? before : Empty;
+
+    internal bool RequiresExactReplay(string envelope) => ReferenceEquals(Before(envelope), Exact);
+    internal void PreserveReclaimed(string envelope) => _starts.AddOrUpdate(envelope, Exact);
+
+    internal string ReclaimedEnvelope(List<string> unreadRingRows, List<string> pendingHold, IReadOnlyList<string> newRows)
+    {
+        unreadRingRows.AddRange(pendingHold);
+        pendingHold.Clear();
+        unreadRingRows.AddRange(newRows);
+        string envelope = PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(unreadRingRows));
+        PreserveReclaimed(envelope);
+        return envelope;
+    }
+
+    internal void Remember(string envelope, VehicleReplayOccupancy before)
+    {
+        if (before.HasHistory) _starts.AddOrUpdate(envelope, before);
+    }
+
+    internal VehicleReplayOccupancy Observe(string envelope, ServerEvent.SimAnimation? animation = null,
+        bool remember = true)
+    {
+        var before = _current;
+        if (animation == null && !envelope.Contains("\"sim_animation\"", StringComparison.Ordinal)) return before;
+        if (remember) Remember(envelope, before);
+        if (!before.MayChange(envelope)) return before;
+        if (animation == null)
+        {
+            try { animation = PublicProtocolCodec.DecodeEvent(envelope) as ServerEvent.SimAnimation; }
+            catch (JsonException) { return before; } // existing dispatch path diagnoses malformed input
+            catch (NotSupportedException) { return before; }
+        }
+        if (animation != null) _current = Advance(before, animation.Lines);
+        return before;
+    }
+
+    internal static VehicleReplayOccupancy Advance(VehicleReplayOccupancy before, IReadOnlyList<string> lines)
+    {
+        VehicleReplayOccupancy? changed = null;
+        foreach (var row in lines)
+        {
+            if (!(changed ?? before).WouldChange(row)) continue;
+            changed ??= before.Copy();
+            changed.Observe(row);
+        }
+        return changed ?? before;
+    }
+}

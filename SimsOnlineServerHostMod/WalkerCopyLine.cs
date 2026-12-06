@@ -87,6 +87,22 @@ namespace SimsOnlineServerHost
             return on && !cosmetic && seedLine != null;
         }
 
+        // Client: whether an AW| line is for this client's copy of the driver. The line is rung to every client, but only
+        // a copy that met the server driver mid-life needs the server's counters: one this client acquired from the join
+        // history (its A| line came with the history's sequence 0), or one that borrowed the client's own driver. A copy
+        // this client acquired from the driver's live A| line has counted every request and EnterState itself, in step
+        // with its own machine; the server's counters, read on the server's tick, are at the server's machine's point,
+        // and writing them onto a copy whose transitions run later counts those transitions twice. Suite 13
+        // late-join-bed: client 1 joined at 00:16:49 and the AW| for Pablo's bed driver went to all three clients;
+        // client 1 (history) then replayed the server's 26 ms relax-to-get-up path, clients 2 and 3 (live since 00:15:05)
+        // each played a 2 s relax path instead and re-entered BedRelax, and their get-up finished 2 s after the
+        // server's. An unknown acquire (no A| line kept) takes the line, as before. Once per acquire: a later AW| for the
+        // same mapping is another client's join, and by then this copy follows the driver live too.
+        internal static bool TakesCopy(string acquireLine, bool borrowed, bool copiedAlready)
+        {
+            return !copiedAlready && (borrowed || acquireLine == null || acquireLine.StartsWith("0|"));
+        }
+
         // A SacsWalkerWrite / placement result as a bucket.
         internal static int Bucket(int result)
         {

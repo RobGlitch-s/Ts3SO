@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://sims3online.dev/sitemap.xml
+Sitemap: https://wiki.sims3online.dev/sitemap.xml

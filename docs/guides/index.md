@@ -9,6 +9,7 @@ distinguish offline checks from game-backed evidence.
 
 | Goal | Reading path |
 |---|---|
+| Guided bootstrap & live copy | [Easy setup](easy-setup.md) → [first live session](first-live-session.md) |
 | First source build | [Prerequisites](prerequisites.md) → [build from source](build-source.md) → [developer CLI](dev-cli.md) |
 | Run a local session | [configuration](configuration.md) → [server](run-server.md) → [clients](run-client.md) |
 | Choose a test and interpret it | [test strategy](test-strategy.md) → [scenario catalog](scenario-catalog.md) → [scenario CLI](tool-reference-scenarios.md) |
@@ -19,7 +20,7 @@ distinguish offline checks from game-backed evidence.
 
 | Topic | Pages |
 |---|---|
-| Environment and configuration | [Prerequisites](prerequisites.md), [configuration](configuration.md), [environment variables](environment-variables.md) |
+| Environment and configuration | [Easy setup](easy-setup.md), [prerequisites](prerequisites.md), [configuration](configuration.md), [environment variables](environment-variables.md) |
 | Process launch | [Run a server](run-server.md), [run clients](run-client.md), [warm reattach](reattach-workflow.md) |
 | Automated checks | [Developer CLI](dev-cli.md), [test strategy](test-strategy.md), [CI](ci.md) |
 | Live testing | [Scenario catalog](scenario-catalog.md), [scenario and user-test CLI](tool-reference-scenarios.md), [quick loop](quick-loop-reference.md), [tester kit](tester-kit.md), [private testing boundaries](private-beta.md) |

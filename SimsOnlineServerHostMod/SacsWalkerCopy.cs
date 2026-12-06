@@ -37,6 +37,7 @@ namespace SimsOnlineServerHost
         internal static long Applied;
         internal static long Malformed;
         internal static long Skipped;
+        internal static long Followed; // AW| lines for a copy this client followed from the driver's start (TakesCopy)
         internal static readonly long[] Placed = new long[4]; // WalkerCopyLine buckets
         internal static long Carries;
         internal static long Carried;
@@ -107,11 +108,18 @@ namespace SimsOnlineServerHost
         }
 
         // Client: f = seq|AW|serverDriver|spare|walker..., onto the copy's driver.
-        internal static void Apply(uint serverDriver, uint clientDriver, string[] f)
+        internal static void Apply(uint serverDriver, uint clientDriver, string acquireLine, bool borrowed, bool copiedAlready, string[] f)
         {
             if (!On)
             {
                 Skipped++;
+                return;
+            }
+
+            if (!WalkerCopyLine.TakesCopy(acquireLine, borrowed, copiedAlready))
+            {
+                Followed++;
+                Note("client " + U(serverDriver) + "->" + U(clientDriver) + " followed");
                 return;
             }
 
@@ -207,6 +215,7 @@ namespace SimsOnlineServerHost
                 + ",awApplied=" + Applied.ToString(c) + ",awWritten=" + Placed[WalkerCopyLine.Written].ToString(c)
                 + ",awPending=" + Placed[WalkerCopyLine.Pending].ToString(c) + ",awSpareDiffers=" + Placed[WalkerCopyLine.SpareDiffers].ToString(c)
                 + ",awFailed=" + Placed[WalkerCopyLine.Failed].ToString(c) + ",awMalformed=" + Malformed.ToString(c) + ",awSkipped=" + Skipped.ToString(c)
+                + ",awFollowed=" + Followed.ToString(c)
                 + ",awCarries=" + Carries.ToString(c) + ",awCarried=" + Carried.ToString(c) + ",awCarryFailed=" + CarryFailed.ToString(c)
                 + ",native=[" + NativeCounters() + "],recent=[" + recent + "]";
         }

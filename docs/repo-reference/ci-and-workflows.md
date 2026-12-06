@@ -42,7 +42,7 @@ Windows-only gates require Windows compilers, PowerShell and native build tools.
 
 ## Documentation workflows
 
-`docs-check.yml` runs `python scripts/check_docs.py --anchors --strict` over public docs and selected READMEs, tests the checker with `python -m unittest scripts.check_docs_test`, runs `mkdocs build --strict`, and uploads `site/` as a seven-day preview artifact. It runs on every push and pull request.
+`docs-check.yml` runs `python scripts/check_docs.py --anchors --strict` over public docs and selected READMEs, tests the checker with `python -m unittest scripts.check_docs_test scripts.doc_gaps_test scripts.seo_meta_test`, reports documentation gaps with `python scripts/doc_gaps.py` (on a pull request `--base origin/<base> --fail-new`, which fails when the branch adds a script or tool that no page names), runs `mkdocs build --strict`, and uploads `site/` as a seven-day preview artifact. It runs on every push and pull request.
 
 `deploy-docs.yml` builds and publishes the canonical docs from the triggering `main` commit. The
 push filters cover `docs/` (including theme assets), `mkdocs.yml`, `requirements-docs.txt`, and the

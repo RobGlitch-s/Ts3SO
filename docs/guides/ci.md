@@ -44,6 +44,16 @@ Keep the repository's Pages source set to **GitHub Actions** and the deployment 
 enabled. The build reads the site URL from GitHub Pages so canonical links
 and the sitemap use the configured domain and path.
 
+### Project home page
+
+The project home page at `sims3online.dev` is the static page in `website/`: one HTML file with
+its styles inline, a 404 page, `robots.txt`, `sitemap.xml` and a share image. It has no build
+step. Edit it in a pull request; the public documentation boundary scan covers its text files.
+A push to `main` that changes `website/` copies the folder to the public repository
+`ObsidianNetwork/Sims3Online-site`, which serves it with GitHub Pages. Preview a change by
+opening `website/index.html` in a browser. Keep its status lists in step with
+[current status](../status.md).
+
 ### Deployment runner
 
 The Pages workflow deliberately uses the repository self-hosted runner with both the `self-hosted`

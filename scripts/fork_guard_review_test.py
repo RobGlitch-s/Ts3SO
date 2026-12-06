@@ -56,7 +56,7 @@ class ReviewRegressions(unittest.TestCase):
         with mock.patch.object(fork_census, "resolved_profiles", side_effect=AssertionError("profile read by self-test")), \
                 mock.patch.object(fork_census, "write_evidence", side_effect=AssertionError("real evidence write")), \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(stackctl.run_script_tests(), (27, 0), out.getvalue())
+            self.assertEqual(stackctl.run_script_tests(), (29, 0), out.getvalue())
 
     def test_absent_targeted_wine_prefix_is_classified_stock(self):
         prefix = self.root / ".sims3-client"

@@ -66,7 +66,7 @@ void InitSection(Ring& ring, uint8_t* base, uint32_t ringSize, uint32_t pid, con
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
     Store64(base, off::QpcFrequency, static_cast<uint64_t>(frequency.QuadPart));
-    Store32(base, off::NativeVersion, static_cast<uint32_t>(kNativeVersion));
+    Store32(base, off::NativeVersion, static_cast<uint32_t>(kRingNativeVersion));
     if (build != nullptr)
     {
         strncpy_s(reinterpret_cast<char*>(base + off::Build), 64, build, _TRUNCATE);

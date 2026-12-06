@@ -10,7 +10,7 @@
 | `summary` | string | Human-readable intent; it can also flag an expected gap or prerequisite. |
 | `clients` | optional integer array | Participating client slots. |
 | `household`, `start`, `player2`, `players` | optional setup values | Household, lot/position or player-to-Sim setup; structure varies by case. |
-| `steps` | string array | Ordered action DSL interpreted by the runner (`act:`, `sleep:`, `cpick:`, `until:`, `hud:`, `probe:`, `capture:` and related commands). |
+| `steps` | string array | Ordered action DSL interpreted by the runner (`act:`, `sleep:`, `idle:`, `cpick:`, `until:`, `hud:`, `probe:`, `capture:` and related commands). |
 | `watch` | optional object | Observation window, commonly `sims`, `seconds`, `capture`. |
 | `after` | optional string array | Post-run assertions and observations such as `sims:`, `drivers`, `nonotice:` and `capture:`. |
 | `expect` | string | Desired/documented classification, typically `pass` or `known-failing: ...`; not a fresh test result. |
@@ -67,10 +67,10 @@ Forwarding, queueing and event delivery each confirm one stage. Record direct ob
 | `fire-near.json` / `fire-near` | Nearby fire state and flame location. | pass |
 | `fridge-snack.json` / `fridge-snack` | Fridge-to-counter snack flow and food-prop comparison. | known-failing: food props differ |
 | `holiday-lights.json` / `holiday-lights` | Lot holiday-light presentation. | pass |
-| `idle-repair-stand-walk.json` / `idle-repair-stand-walk` | Repair loop and return to standing/walking state. | known-failing: repaired idle reconstruction differs |
+| `idle-repair-stand-walk.json` / `idle-repair-stand-walk` | Repair loop and return to standing/walking state. | pass |
 | `late-join-bed.json` / `late-join-bed` | Join while a Sim is in bed, then observe the exit. | pass |
 | `late-join-phone.json` / `late-join-phone` | Join during a phone action and replay recent history. | known-failing: finished phone driver is replayed |
-| `late-join-seated.json` / `late-join-seated` | Join while seated and replay the sit transition. | known-failing: seat-relative root motion diverges |
+| `late-join-seated.json` / `late-join-seated` | Join while seated and replay the sit transition. | pass |
 | `phone-seated.json` / `phone-seated` | Browse on a phone while seated. | pass |
 | `phone-standing.json` / `phone-standing` | Standing phone action and hand-off. | pass |
 | `puddle-sound.json` / `puddle-sound` | Puddle creation plus resulting sound/presentation. | pass |
@@ -79,6 +79,7 @@ Forwarding, queueing and event delivery each confirm one stage. Record direct ob
 | `sit-dining.json` / `sit-dining` | Walk to dining chair and sit. | pass |
 | `sleep-bed.json` / `sleep-bed` | Bed entry and sleep posture. | pass |
 | `social-chat.json` / `social-chat` | Paired-social facing, balloons and state. | pass |
+| `stairs-sit.json` / `stairs-sit` | Walk up a staircase to a seat above the ground floor and sit; both clients show the Sim upstairs. The seat must stand 2.5 m or more above the ground (run 20261205-141505 picked a foundation floor); not yet run on a real upper floor. | pass |
 | `sting-owner.json` / `sting-owner` | Owner-targeted career sting across two clients. | pass |
 | `walker-copy-rejoin.json` / `walker-copy-rejoin` | Rejoin while a movement/animation copy is in progress. | pass |
 
@@ -90,7 +91,7 @@ Forwarding, queueing and event delivery each confirm one stage. Record direct ob
 | `conv-client-leave.json` / `conv-client-leave` | A participant leaves during a conversation. | pass |
 | `conv-group-leave.json` / `conv-group-leave` | Group conversation when one participant leaves. | pass |
 | `conv-save-stale.json` / `conv-save-stale` | Recover client/server stale conversation state. | pass |
-| `park-menu-parity.json` / `park-menu-parity` | Compare interaction-menu choices with server refusal at a public lot. | known-failing: client offers a social the server refuses |
+| `park-menu-parity.json` / `park-menu-parity` | Compare interaction-menu choices with server refusal at a public lot. | pass |
 | `park-walk.json` / `park-walk` | Two players route from separate homes to the park. | known-failing: long-distance driving/presentation remains open |
 | `three-park-meet.json` / `three-park-meet` | Three-player, multi-household park meeting and relationship state. | known-failing: long-term relationship state is not carried live |
 | `two-chairs.json` / `two-chairs` | Two players choose different dining chairs simultaneously. | pass |
@@ -109,7 +110,7 @@ Forwarding, queueing and event delivery each confirm one stage. Record direct ob
 | `two-paper-delivery.json` / `two-paper-delivery` | Service-created newspaper delivery replicated to the client. | pass |
 | `two-paper-refused.json` / `two-paper-refused` | Refuse a newspaper action when it is stale/unavailable. | pass |
 | `two-park-meet.json` / `two-park-meet` | Two players meet at a community park. | pass |
-| `two-same-chair.json` / `two-same-chair` | Simultaneous attempt to claim the same chair. | pass |
+| `two-same-chair.json` / `two-same-chair` | Both players claim the same chair, player 2 while the server's Jennifer is on her way to it. | pass |
 | `two-shelf-read.json` / `two-shelf-read` | Shared bookshelf availability and read action. | pass |
 | `two-social-cut.json` / `two-social-cut` | HUD cancellation and interruption of a paired social. | pass |
 | `two-social.json` / `two-social` | Player 2 initiates a paired social with the other player's Sim. | pass |

@@ -16,17 +16,64 @@ namespace SimsOnlineServerHost
     // the other player's client. The server sends a watched inventory's whole set when it changes and now and then again:
     //   Iv|owner|item,item,...|Type,Type,...   (ids ascending, each once; "-" = empty; each item's type name, same order)
     // and the client moves its objects in or out of its copy of the owner's inventory (Presentation/Inventories.cs).
-    // The types are for items the server made at runtime (Milton Tong's BookGeneral, 2026-10-21): no client has their
-    // ids, and each client's copy of the owner holds its own object instead, which the client took out and left in
-    // neither the inventory nor the scene. The client pairs such an item with its own object of the same type (Pair).
-    // A line without types (an older server) pairs nothing. Public: the presentation module, a separate assembly,
-    // reads the lines with it.
+    // O descriptions normally establish each item's server-id alias before this line. Types are a fallback for runtime
+    // items whose object cannot be described; only a unique server/local type match is safe to pair. A line without
+    // types (an older server) pairs nothing. Public: the presentation module, a separate assembly, reads the lines.
     public static class InventorySet
     {
         public const string Kind = "Iv";
 
         // A larger set (a full fridge) is not sent; that owner's menus keep the client's own state.
         public const int MaxItems = 200;
+
+        // Current complete membership only. An oversized or unreadable set withdraws the previous snapshot;
+        // it must not masquerade as the current state when a client joins. No engine types so tests use this cache.
+        public sealed class SnapshotCache
+        {
+            private readonly int mCapacity;
+            private readonly Dictionary<ulong, string> mLines = new Dictionary<ulong, string>();
+
+            public SnapshotCache(int capacity)
+            {
+                mCapacity = capacity;
+            }
+
+            public void Record(ulong owner, int itemCount, string line)
+            {
+                if (itemCount < 0 || itemCount > MaxItems || line == null)
+                {
+                    Forget(owner);
+                    return;
+                }
+
+                if (mLines.ContainsKey(owner) || mLines.Count < mCapacity)
+                {
+                    mLines[owner] = line;
+                }
+            }
+
+            public void Forget(ulong owner)
+            {
+                mLines.Remove(owner);
+            }
+
+            public List<string> Lines(IEnumerable<ulong> owners, Dictionary<ulong, int> depths)
+            {
+                List<ulong> ordered = new List<ulong>(owners);
+                SortOwnersByDepth(ordered, depths);
+                List<string> lines = new List<string>();
+                for (int i = 0; i < ordered.Count; i++)
+                {
+                    string line;
+                    if (mLines.TryGetValue(ordered[i], out line))
+                    {
+                        lines.Add(line);
+                    }
+                }
+
+                return lines;
+            }
+        }
 
         public static string Membership(List<ulong> items)
         {
@@ -131,8 +178,8 @@ namespace SimsOnlineServerHost
             return true;
         }
 
-        // Runtime items: the server's items this client has no object for (missing), each paired with this client's own
-        // object of the same type that no server set named (own), in order, each used once. "?" pairs with nothing.
+        // Runtime items that could not be described: pair only a type that occurs once on each side. "?" and ambiguous
+        // same-type groups remain unmapped rather than assigning a local object an arbitrary server identity.
         public static void Pair(List<ulong> missing, List<string> missingTypes, List<ulong> own, List<string> ownTypes,
             List<ulong> pairedServer, List<ulong> pairedLocal)
         {
@@ -141,10 +188,28 @@ namespace SimsOnlineServerHost
                 return;
             }
 
+            Dictionary<string, int> missingCounts = new Dictionary<string, int>();
+            Dictionary<string, int> ownCounts = new Dictionary<string, int>();
+            for (int i = 0; i < missingTypes.Count; i++)
+            {
+                if (missingTypes[i] != "?")
+                {
+                    missingCounts[missingTypes[i]] = missingCounts.ContainsKey(missingTypes[i]) ? missingCounts[missingTypes[i]] + 1 : 1;
+                }
+            }
+
+            for (int i = 0; i < ownTypes.Count; i++)
+            {
+                ownCounts[ownTypes[i]] = ownCounts.ContainsKey(ownTypes[i]) ? ownCounts[ownTypes[i]] + 1 : 1;
+            }
+
             bool[] used = new bool[own.Count];
             for (int i = 0; i < missing.Count; i++)
             {
-                if (missingTypes[i] == "?")
+                int missingCount;
+                int ownCount;
+                if (missingTypes[i] == "?" || !missingCounts.TryGetValue(missingTypes[i], out missingCount)
+                    || missingCount != 1 || !ownCounts.TryGetValue(missingTypes[i], out ownCount) || ownCount != 1)
                 {
                     continue;
                 }
@@ -160,6 +225,26 @@ namespace SimsOnlineServerHost
                     }
                 }
             }
+        }
+
+        public static void SortOwnersByDepth(List<ulong> owners, Dictionary<ulong, int> depths)
+        {
+            owners.Sort(delegate(ulong a, ulong b)
+            {
+                int depthA;
+                int depthB;
+                if (depths == null || !depths.TryGetValue(a, out depthA))
+                {
+                    depthA = int.MaxValue;
+                }
+
+                if (depths == null || !depths.TryGetValue(b, out depthB))
+                {
+                    depthB = int.MaxValue;
+                }
+
+                return depthA != depthB ? depthA.CompareTo(depthB) : a.CompareTo(b);
+            });
         }
 
         // A ring line as the replay splits it: f[0] the ring sequence, f[1] "Iv", f[2] the owner, f[3] the set.

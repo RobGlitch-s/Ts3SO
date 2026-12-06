@@ -369,8 +369,12 @@ impl HistoryGather {
                 return Err(DriverError("boundary snapshot capture capacity exceeded".into()));
             }
         }
-        if metadata.is_some() && next >= 0 && self.pages + 1 >= page_limit {
-            return Err(DriverError("tokenized snapshot history page limit reached".into()));
+        if next >= 0 && self.pages + 1 >= page_limit {
+            return Err(DriverError(if metadata.is_some() {
+                "tokenized snapshot history page limit reached"
+            } else {
+                "driver history exceeded its page limit"
+            }.into()));
         }
         self.boundary_chars = boundary_chars;
         self.result.lines.extend(lines);
@@ -699,10 +703,11 @@ mod frozen_tests {
             } else if mode == 1 {
                 page(&mut gather, -1, 9, "0|R|7|5|6|0|10").unwrap();
             } else {
-                for index in 0..MAX_DUMP_PAGES {
+                for index in 0..MAX_DUMP_PAGES - 1 {
                     gather.accept(&format!("next={}\n0|A|7|1|2|3|4|-2", index + 1)).unwrap();
                 }
-                assert_eq!(gather.result.history_trimmed, 1);
+                assert!(gather.accept(&format!("next={MAX_DUMP_PAGES}\n0|A|7|1|2|3|4|-2")).unwrap_err().0.contains("page limit"));
+                assert_eq!(gather.result.history_trimmed, 0);
             }
             let before = gather.result.lines.len();
             let live = ["0|A|7|1|2|3|4|-2", "0|S|7|5|10", "9|R|7|5|6|0|10"].map(String::from).to_vec();

@@ -10,7 +10,7 @@ Choose the smallest observer that answers the question. A live watcher can pertu
 | Measure bridge pump/transport | `scripts/pump_ms.py`, `scripts/transport_latency_report.py`, `scripts/transport_latency_ab.py`, `scripts/transport_latency_sweep.py` | Align roles, build, and capture windows before comparing. |
 | Check snapshot delivery and acknowledgments | `scripts/syncmon.py` | Log mode reports stream delivery and acknowledgment lag. Client-side probes add presentation evidence. |
 | Compare server and client presentation | `scripts/presentation_compare.py` | Live samples cover Sims on player-occupied lots. Read the sample count and coverage with the scores. |
-| Observe movement | `scripts/motion_watch.py`, `scripts/motion_track.py` | Confirm actor, role, and whether state updates were captured. |
+| Observe movement | `scripts/motion_watch.py` | Confirm actor, role, and whether state updates were captured. |
 | Check machine contention | `scripts/machine_load.py` | A load spike is correlation, not attribution to a code path. |
 | Inspect event records | `scripts/stream_gaps.py`, `scripts/stream_kinds.py` | A capture gap can resemble a missing server event. |
 

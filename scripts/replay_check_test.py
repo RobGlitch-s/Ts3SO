@@ -11,6 +11,37 @@ import replay_check as rc  # noqa: E402
 import sacs_names  # noqa: E402
 
 PABLO = "18031287978496800272"
+
+
+class MachineMismatchEvidence(unittest.TestCase):
+    def test_identifies_missing_server_driver_and_only_its_skips(self):
+        idle = "537475977|e9a2077ed45629ff|2689084685|100|0|1"
+        chair = "1345|446c9ce1af1b84b7|3948043036|99|0|1"
+        client = chair.replace("1345|", "4321|") + "\n" + idle[:-1] + "0"
+        attempts = []
+
+        def calls(requests):
+            attempts.append(requests)
+            if len(attempts) == 1:
+                return [(0, idle + "\n" + chair), (0, client)]
+            return [(0, "accepted=True\nserverDriver=537475977;recorded=1;ownedLayer=1"),
+                    (0, "accepted=True\nserverDriver=537475977;mapped=0;pendingLines=23"),
+                    (0, "skip=0"), (0, "6982|100|R|537475977|84696423|2689084685\n6982|200|R|77777|1|2")]
+
+        with mock.patch.object(rc, "parallel", side_effect=calls):
+            lines = rc.missing_machine_evidence("server", "client2", PABLO)
+        self.assertEqual(attempts[1][1], ("client2", "SACS_RECORDER", "replay-driver", "537475977"))
+        self.assertEqual(len(lines), 4)
+        self.assertIn("ownedLayer=1", lines[1])
+        self.assertIn("pendingLines=23", lines[2])
+        self.assertIn("6982|100|R|537475977", lines[3])
+
+    def test_matching_reread_needs_no_driver_lookups(self):
+        row = "1234|e9a2077ed45629ff|2689084685|100|0|1"
+        with mock.patch.object(rc, "parallel", return_value=[(0, row), (0, row)]) as calls:
+            self.assertIn("no missing", rc.missing_machine_evidence("server", "client2", PABLO)[0])
+        self.assertEqual(calls.call_count, 1)
+
 # The 2026-10-21 rows (main session's transcript): Pablo's bed relax, server driver 548318810, the same two server
 # requests refused on both clients.
 CLIENT1_FAILURES = """accepted=True
@@ -53,6 +84,26 @@ class Counters(unittest.TestCase):
     PRESENTER = ("accepted=True\npresenterIdle=status,on=1,postures=applied:7,unchanged:40,cleared:1,failures:0,"
                  "settles=3,skipped:2,restore=armed:0,reset:0")
     AUTHORITY = "accepted=True\nauthority;Mode=1;Checked=812;Blocked=4;AllowedOwned=700;HeartbeatSkipped=9;FundsBlocked=0"
+
+    def test_frame_time_between_two_readings(self) -> None:
+        fields = ";frames=1000;frames100=5;frames250=1;frameOwnMs=2000;mirrorMs=300;mirrorPasses=990;mirrorSkips=40;mirrorTargets=90"
+        before = rc.parse_counters(self.STATUS + fields, "failures=0\n")
+        self.assertEqual(before["mirrorTargets"], 90)
+        later = (";frames=1812;frames100=19;frames250=4;frameOwnMs=5100;mirrorMs=700;mirrorPasses=1780;mirrorSkips=62;"
+                 "mirrorTargets=92")
+        after = rc.parse_counters(self.STATUS + later, "failures=0\n")
+        self.assertEqual(rc.frame_text(before, after),
+                         "812 frames, 14 of 100 ms or longer (3 of 250 ms or longer), the mod 3.1 s of them, "
+                         "the position mirror 0.4 s in 790 passes over 92 copies (22 batch ends ran none)")
+        self.assertEqual(rc.frame_changes({"counters": {"client1": before}}, {"counters": {"client1": after, "client2": after}}),
+                         {"client1": rc.frame_text(before, after)})
+        self.assertIsNone(rc.frame_text(rc.parse_counters(self.STATUS, "failures=0\n"), after))  # an older mod
+        # The mirror's moves, split from its reads (mirrorMs is then the reads only).
+        split_before = rc.parse_counters(self.STATUS + fields + ";mirrorApplyMs=100", "failures=0\n")
+        split_after = rc.parse_counters(self.STATUS + later + ";mirrorApplyMs=1600", "failures=0\n")
+        self.assertTrue(rc.frame_text(split_before, split_after).endswith("(22 batch ends ran none), its moves 1.5 s"))
+        self.assertIsNone(rc.frame_text(after, before))  # the game began again: no frames since
+        self.assertIsNone(rc.frame_text({"error": "no reply"}, after))
 
     def test_parse_both_replies(self) -> None:
         self.assertEqual(rc.parse_counters(self.STATUS, CLIENT1_FAILURES),

@@ -1,17 +1,17 @@
 {
   "name": "carry-paper",
-  "summary": "Pablo recycles a newspaper made a metre in front of him (PaperPlaceProbe): the game's CarrySystem.PickUp turns the paper's floor shadow off (Objects.EnableDropShadow, CarrySystem.cs:287), an Ob line the client replays on its copy (seam-gaps row 6); the watch covers the pick-up and the walk to the trash can (14 s), then 25 s for both games to finish the walk back before the compare (the walk back is FastWalk through a door, where pace flags are an older walk defect: sleep-bed 27 of 373 runs). prop:FoodProp is --known: the food fridge-snack leaves on the counter differs (fridge-snack's known failure)",
+  "summary": "Pablo recycles a newspaper made a metre in front of him (PaperPlaceProbe): the game's CarrySystem.PickUp turns the paper's floor shadow off (Objects.EnableDropShadow, CarrySystem.cs:287), an Ob line the client replays on its copy (seam-gaps row 6); the watch covers the pick-up and the start of the walk to the trash can (14 s), then idle:Pablo waits until the interaction is over before the compare (a 25 s sleep ended with Pablo still walking in 6 of 8 runs, 0.3 m ahead of his copy: run 20261205-122043; the walk is FastWalk through a door, where pace flags are an older walk defect: sleep-bed 27 of 373 runs). prop:FoodProp is --known: the food fridge-snack leaves on the counter differs (fridge-snack's known failure) The game's Recycle also takes the lot's own delivered newspaper when there is one (suite 8: a 6 m walk to the bin, a 6 m walk to the lot's paper, an 11 m carry to the outdoor bin, then a RouteAway, 41 s in all), so the watch covers 45 s: client 1 missed the 11 m carry in suite 8 after a 14 s watch had ended.",
   "steps": [
-    "probe:server:scratch/PaperPlaceProbe.cs",
+    "probe:server:scenarios/probes/PaperPlaceProbe.cs",
     "sleep:3",
     "act:Pablo id:{paper} RecycleNewspaper --wait 30",
-    "sleep:25"
+    "idle:Pablo:90"
   ],
   "watch": {
     "sims": [
       "Pablo"
     ],
-    "seconds": 14,
+    "seconds": 45,
     "capture": true
   },
   "after": [

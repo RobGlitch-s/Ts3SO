@@ -30,9 +30,16 @@ behind the server, and classifies:
              server's game did not request too (same machine and state, lag-aligned, within 1.5 s): a copy's own
              reaction overlay (react_generic, 97 watches of sleep-bed and shower), a route interrupt, a reset. A request
              both games make (the walk's own Idle:Standing bridge) pairs and is not flagged (2026-10-25)
+  ride stalled  the copy stood still (under 1 m in 2 s) while the server's Sim rode 10 m or more: a car copy the stream
+             stopped moving (motion 075046: the car's lines ended 7 s into a drive)
+A ride is what the server's Sim does in a vehicle posture, on both games (as_rides): its steps are the car's, a
+teleport only beyond the server's own longest ride step (ride_step_limit), and never a walk's pace or step. A Sim the stream stopped carrying ("left the stream") is
+not compared until it joins again; the report says when (stream_gaps).
 Each client walk also gets a step line (report only): its median step in cm per simulator tick, the server's over the
 walk it overlaps, and their ratio, so a walk's pace is one number (two-hud on client 2: 3.2 against 5.7, 0.56x).
 Events are listed per side; those with no matching server event (lag-aligned, within 1.5 s) are marked CLIENT-ONLY.
+A slide also matches when the server's Sim made the same move from the same place without a walk, at its own speed
+and up to 1.5 s earlier than the lag says (same_root_move): a clip's root motion on both games is not client-only.
 An event whose caller chain runs through a vehicle (GetInVehicleRouteAction, SittingInVehicle, Vehicle.PutIn[Passenger],
 Vehicle/Car.GetOut, CarNpcWithNpcDriver, VehicleFollowSubPathRouteAction) is tagged [vehicle] in events.txt and the
 report, and each Sim gets a vehicle line per side: the span of those events, the frames seen, and on the client the
@@ -45,6 +52,8 @@ from __future__ import annotations
 
 import argparse
 import bisect
+from collections import Counter
+from dataclasses import dataclass
 import json
 import math
 import re
@@ -193,6 +202,43 @@ def repair_label(who: str) -> tuple[str, str]:
     return caller or "-", entry or "-"
 
 
+# What a pace event follows (run 20261205-074503). A copy that walks at twice the server's speed for a second is
+# catching up, and what it fell behind for is one of two things the watch can already see: the client's game drew no
+# frame for a second (dj-booth, client 2: a 1127 ms frame, the pace 2.13x after it), or frames went on and the walk
+# track placed nothing for half a second because no new point of the record reached it (sleep-bed, both clients, right
+# after four sim_spawned controls: the stream waits in the client's ring hold while a lifecycle control is applied).
+PACE_CAUSE_BEFORE_MS = 1500
+PACE_CAUSE_AFTER_MS = 1500
+PACE_FREEZE_MS = 500
+PACE_TRACK_GAP_MS = 300
+TRACK_PLACED = re.compile(r"SetPosition\S* by walk track")
+
+
+def pace_cause(client: list[tuple], client_events: list[tuple], t: int) -> str | None:
+    """Why the copy's pace broke around t: the longest gap between two client samples (a frozen game) or, with frames
+    going on, between two placements by the walk track; None when neither is long enough."""
+    lo, hi = t - PACE_CAUSE_BEFORE_MS, t + PACE_CAUSE_AFTER_MS
+    times = [s[0] for s in client if lo <= s[0] <= hi]
+    freeze = max((b - a for a, b in zip(times, times[1:])), default=0)
+    if freeze >= PACE_FREEZE_MS:
+        return f"the client's game drew no frame for {freeze} ms"
+    placed = [et for et, what in client_events if lo <= et <= hi and TRACK_PLACED.search(what)]
+    pairs = list(zip(placed, placed[1:]))
+    if not pairs:
+        return None
+    start, end = max(pairs, key=lambda p: p[1] - p[0])
+    gap = end - start
+    if gap < PACE_TRACK_GAP_MS:
+        return None
+    # Frames inside the track's gap: when one frame took half the gap or more, the copy waited for the game's frames
+    # (the mod's own work: suite 20261205-204954, sleep-bed and dj-booth, 273-566 ms frames), not for the record.
+    inside = [start] + [s[0] for s in client if start < s[0] < end] + [end]
+    longest = max((b - a for a, b in zip(inside, inside[1:])), default=0)
+    if longest * 2 >= gap:
+        return f"the walk track placed nothing for {gap} ms: the client's frames slowed (one took {longest} ms), not the record"
+    return f"the walk track placed nothing for {gap} ms while frames went on: the record reached it late"
+
+
 def repair_cause(client_events: list[tuple], t: int, detail: str) -> str | None:
     """"after a repair: caller C, entry K" when the copy's events in a restart's cause window hold the mod's repair of
     the restarted state's machine (the latest such entry), else None. detail: the restart's ("<Machine>:<state> entered
@@ -245,8 +291,50 @@ def cadence(samples: list[tuple]) -> float:
     return float(gaps[len(gaps) // 2]) if gaps else 0.0
 
 
-def events(samples: list[tuple]) -> list[tuple[int, str, str]]:
-    """(ms, kind, detail) for one side's samples of one Sim."""
+# The ride rule (user, 2026-12-04). The on-foot teleport rule (over 0.25 m and over 6 m/s) flags every frame of a Sim
+# seated in a moving car: in run 20261204-171537 the server's own riders moved at a median 27.6 and 32.4 m/s, and 30
+# of client one's 32 flags were ride steps. While both samples of a step are seated in a vehicle and the server rode in
+# this watch, a step is a teleport only when it is over 0.25 m and faster than the server's own ride speed (the 90th
+# percentile of its seated steps' speeds) times RIDE_STEP_MARGIN. With no server ride to compare with (ride_limit None)
+# the on-foot rule stands, as before.
+# A speed, not a distance (2026-12-06, suite 8 stairs-sit): the first rule took the server's longest seated step, which
+# was the 3.03 m snap into the seat, so its 4.54 m limit flagged every client frame over about 150 ms in a car at
+# 30 m/s (5.78 m in 196 ms is 29.5 m/s, the server's own pace) and passed a 4.5 m jump inside one 33 ms frame
+# (136 m/s). Against the server's speed a long frame at the car's pace is a ride, and that jump is a teleport.
+RIDE_STEP_MARGIN = 1.5
+RIDE_SPEED_PERCENTILE = 0.9
+RIDE_MIN_STEP_S = 0.02  # server steps shorter than this give no speed (sample clock jitter)
+
+
+def ride_step_limit(server: list[tuple]) -> float | None:
+    """The server's ride speed in m/s (the 90th percentile of its seated-in-vehicle steps' speeds), times the margin;
+    None with no ride."""
+    speeds = []
+    for a, b in zip(server, server[1:]):
+        dt = (b[0] - a[0]) / 1000.0
+        if len(a) > 9 and len(b) > 9:
+            dt = max(dt, (b[9] - a[9]) * TICK_MS / 1000.0)  # the samples' wall times bunch; their ticks do not
+        if is_vehicle_sample(a) and is_vehicle_sample(b) and dt >= RIDE_MIN_STEP_S:
+            d = math.hypot(b[1] - a[1], b[3] - a[3])
+            if d > 0.01:
+                speeds.append(d / dt)
+    if not speeds:
+        return None
+    speeds.sort()
+    speed = speeds[min(len(speeds) - 1, int(len(speeds) * RIDE_SPEED_PERCENTILE))]
+    return speed * RIDE_STEP_MARGIN if speed > 1.0 else None
+
+
+def ride_steps_passed(samples: list[tuple], ride_limit: float | None) -> int:
+    """How many ride steps the on-foot rule flags and the ride rule passes (reported beside the count, never hidden)."""
+    if ride_limit is None:
+        return 0
+    return len([e for e in events(samples) if e[1] == "teleport"]) - len(
+        [e for e in events(samples, ride_limit) if e[1] == "teleport"])
+
+
+def events(samples: list[tuple], ride_limit: float | None = None) -> list[tuple[int, str, str]]:
+    """(ms, kind, detail) for one side's samples of one Sim; ride_limit: ride_step_limit of the server's samples."""
     out: list[tuple[int, str, str]] = []
     if len(samples) < 3:
         return out
@@ -261,7 +349,10 @@ def events(samples: list[tuple]) -> list[tuple[int, str, str]]:
                 span = max(dt, max(1, b[9] - a[9]) * TICK_MS / 1000.0)
             else:
                 span = max(dt, min(b[0] - still_since, TELEPORT_BURST_MS) / 1000.0)
-        if d > 0.25 and d / span > 6.0:
+        # A step between two samples of a ride is the car's: a snap only faster than the server's own ride speed
+        # (ride_limit, m/s, over the step's span: its game ticks when the samples carry them). With no server ride to compare with, the on-foot rule stands.
+        riding = ride_limit is not None and is_vehicle_sample(a) and is_vehicle_sample(b)
+        if d > 0.25 and d / span > (ride_limit if riding else 6.0):
             out.append((b[0], "teleport", f"{d:.2f} m in {span * 1000:.0f} ms ({state_name(b[7])}, walking={int(b[6])})"))
         if d > 0.001:
             still_since = b[0]
@@ -276,7 +367,16 @@ def events(samples: list[tuple]) -> list[tuple[int, str, str]]:
             j += 1
         window = samples[i:j]
         if len(window) > 2 and not any(s[6] for s in window):
-            moved = math.hypot(window[-1][1] - window[0][1], window[-1][3] - window[0][3])
+            # A single snap inside the window is already a teleport event; only what the other steps moved is a slide
+            # (run 20261205-052116: one 0.49 m snap was reported as a teleport and again as a half-second slide).
+            mx = mz = 0.0
+            for p, q in zip(window, window[1:]):
+                step = math.hypot(q[1] - p[1], q[3] - p[3])
+                if step > 0.25 and step / (max(1, q[0] - p[0]) / 1000.0) > 6.0:
+                    continue
+                mx += q[1] - p[1]
+                mz += q[3] - p[3]
+            moved = math.hypot(mx, mz)
             if moved > 0.2:
                 out.append((window[0][0], "slide", f"{moved:.2f} m in {(window[-1][0] - window[0][0])} ms without a walk ({state_name(window[-1][7])})"))
                 i = j
@@ -488,9 +588,8 @@ def tick_cadence(client: list[tuple], server: list[tuple]) -> list[tuple[int, st
     return out
 
 
-# Walking speed against the server's at the same places: each client walking sample's speed (over +-PACE_HALF_MS) next
-# to the server's speed at its nearest walking sample within PACE_RADIUS (and PACE_TIME_MS of the lag-shifted time),
-# over one-second windows of the client's walk (its median speed against the server's median there). Two windows or
+# Walking speed against the server at the same places: time both copies through the same cross-sections of the path,
+# within PACE_RADIUS and PACE_TIME_MS of the lag-shifted walk. Two comparable one-second windows or
 # more in a row more than PACE_TOLERANCE off, or any more than PACE_TOLERANCE_SHORT off, are a different pace: FastWalk
 # after a door (1.33-1.38x for 1-3 s), the copy at avoidance scale 0 (0.75x for 4 s) or 0.01 in a tight bedroom
 # (0.80x for 4 s). Clean walks read 0.9-1.1 with a lone window down to 0.82 now and then (FastWalk's speed changes
@@ -505,8 +604,132 @@ PACE_WINDOW_MS = 1000
 PACE_MIN_SERVER_SPEED = 1.0
 
 
+SITTING_IN_VEHICLE_MACHINE = "f974c01809e2e249:"
+
+
+def is_vehicle_sample(s: tuple) -> bool:
+    """True when the sample's SACS state is SittingInVehicle (server IsRouting and client vehicle rides both set walking=1)."""
+    return len(s) > 7 and isinstance(s[7], str) and (
+        s[7].startswith(SITTING_IN_VEHICLE_MACHINE) or state_name(s[7]).startswith("SittingInVehicle:")
+    )
+
+
+def ride_spans(server: list[tuple]) -> list[tuple[int, int]]:
+    """(first ms, last ms) of each stretch of the server's samples in a vehicle posture."""
+    spans: list[tuple[int, int]] = []
+    start = last = None
+    for s in server:
+        if is_vehicle_sample(s):
+            start = s[0] if start is None else start
+            last = s[0]
+        elif start is not None:
+            spans.append((start, last))
+            start = None
+    if start is not None:
+        spans.append((start, last))
+    return spans
+
+
+def as_rides(client: list[tuple], server: list[tuple], lag: int, early: int | None = None) -> list[tuple]:
+    """The client's samples, with the server's vehicle state on each one taken while the server's Sim rode. The
+    server's Sim decides what is a ride: a copy whose posture lines came late or not at all still sits in the car and
+    moves with it, and its samples carried a walk's state and walking=1 (a drive is a leg of the Sim's route), so the
+    ride was scored as a walk at seven times the pace. The copy's ride is the server's from `early` ms after its start
+    (the stream lag: the soonest a line reaches the copy) to `lag` ms after its end (the path lag: how far the copy
+    trails); the path lag alone put the first three seconds of a drive on foot (motion 075046, path lag 2950 ms)."""
+    spans = ride_spans(server)
+    if not spans:
+        return client
+    early = lag if early is None else min(early, lag)
+    starts = [a + early for a, _ in spans]
+    state = next(s[7] for s in server if is_vehicle_sample(s))
+    out = []
+    for c in client:
+        i = bisect.bisect_right(starts, c[0]) - 1
+        if i >= 0 and c[0] <= spans[i][1] + lag and not is_vehicle_sample(c):
+            c = c[:7] + (state,) + c[8:]
+        out.append(c)
+    return out
+
+
+RIDE_STALL_MS = 2000
+RIDE_STALL_SERVER_M = 10.0
+RIDE_STALL_CLIENT_M = 1.0
+
+
+def ride_stalls(client: list[tuple], server: list[tuple], lag: int) -> list[tuple[int, str, str]]:
+    """(client ms, "ride stalled", detail), one for each of the server's rides during which the copy stood still for
+    RIDE_STALL_MS while the server's Sim rode on: the first such window."""
+    out = []
+    for start, end in ride_spans(server):
+        t = start
+        while t + RIDE_STALL_MS <= end:
+            s0, s1 = sample_at(server, t), sample_at(server, t + RIDE_STALL_MS)
+            c0, c1 = sample_at(client, t + lag), sample_at(client, t + lag + RIDE_STALL_MS)
+            if None in (s0, s1, c0, c1):
+                break
+            rode = math.hypot(s1[1] - s0[1], s1[3] - s0[3])
+            moved = math.hypot(c1[1] - c0[1], c1[3] - c0[3])
+            if rode >= RIDE_STALL_SERVER_M and moved < RIDE_STALL_CLIENT_M:
+                out.append((c0[0], "ride stalled", f"the copy moved {moved:.2f} m in {RIDE_STALL_MS} ms while the server's Sim rode {rode:.1f} m"))
+                break
+            t += RIDE_STALL_MS // 4
+    return out
+
+
+# A Sim the stream stopped carrying ("left the stream", the server's RingStreamLeaves and the client's replay of Sl)
+# is not compared until it joins again: after that line the two games are not meant to show the same thing, and every
+# step the server's Sim then made read as a client-only fault.
+LEFT_STREAM = "left the stream"
+JOINED_STREAM = "joined the stream"
+
+
+def stream_gaps(server_events: list[tuple]) -> list[tuple[int, int | None]]:
+    """(left ms, joined ms or None while still out) on the server's clock, from its stream notes."""
+    gaps: list[tuple[int, int | None]] = []
+    left = None
+    for t, what in sorted(server_events):
+        if what.startswith(LEFT_STREAM) and left is None:
+            left = t
+        elif what.startswith(JOINED_STREAM) and left is not None:
+            gaps.append((left, t))
+            left = None
+    if left is not None:
+        gaps.append((left, None))
+    return gaps
+
+
+def gap_offset(gaps: list[tuple[int, int | None]], client_events: list[tuple], fallback: int) -> int:
+    """How much later the copy left than the server's Sim: its own note of the first gap, else the fallback (a lag)."""
+    if gaps:
+        for t, what in sorted(client_events):
+            if what.startswith(LEFT_STREAM) and 0 <= t - gaps[0][0] <= 10_000:
+                return t - gaps[0][0]
+    return fallback
+
+
+def in_stream(rows: list[tuple], gaps: list[tuple[int, int | None]], offset: int = 0) -> list[list[tuple]]:
+    """The rows (samples or events, ms first) outside every gap, as one list per streamed stretch."""
+    parts: list[list[tuple]] = [[]]
+    for r in rows:
+        t = r[0] - offset
+        if any(a <= t and (b is None or t < b) for a, b in gaps):
+            if parts[-1]:
+                parts.append([])
+            continue
+        parts[-1].append(r)
+    return [p for p in parts if p] or [[]]
+
+
+def gap_text(gaps: list[tuple[int, int | None]]) -> str:
+    def clock(t: int) -> str:
+        return time.strftime("%H:%M:%S", time.gmtime(epoch_ms(t) / 1000))
+    return ", ".join(f"{LEFT_STREAM} at {clock(a)}" + (f" and joined again at {clock(b)}" if b is not None else "")
+                     for a, b in gaps) + ": not compared in between"
+
+
 def walking_speeds(samples: list[tuple]) -> list[tuple[int, float, float, float]]:
-    """(ms, x, z, m/s) at each walking sample: the distance over the samples within +-PACE_HALF_MS, all of them walking."""
+    """(ms, x, z, m/s) at each walking sample: the distance over the samples within +-PACE_HALF_MS, all of them walking on foot."""
     out = []
     j = k = 0
     n = len(samples)
@@ -516,49 +739,185 @@ def walking_speeds(samples: list[tuple]) -> list[tuple[int, float, float, float]
             j += 1
         while k + 1 < n and samples[k + 1][0] <= t + PACE_HALF_MS:
             k += 1
-        if k <= j or samples[k][0] - samples[j][0] < PACE_HALF_MS * 1.5 or not all(s[6] for s in samples[j:k + 1]):
+        if (k <= j or samples[k][0] - samples[j][0] < PACE_HALF_MS * 1.5
+                or not all(s[6] and not is_vehicle_sample(s) for s in samples[j:k + 1])):
             continue
         a, b = samples[j], samples[k]
         out.append((t, samples[i][1], samples[i][3], math.hypot(b[1] - a[1], b[3] - a[3]) / ((b[0] - a[0]) / 1000.0)))
     return out
 
 
+@dataclass
+class PaceWindow:
+    start: int
+    end: int
+    client_speed: float = 0.0
+    server_speed: float = 0.0
+    issue: str = ""
+
+
+def _pace_continuous(rows: list[tuple]) -> bool:
+    """A stalled frame counts toward elapsed time. Do not interpolate through an unobserved move or teleport."""
+    for a, b in zip(rows, rows[1:]):
+        dt = (b[0] - a[0]) / 1000
+        step = math.dist(a[1:4], b[1:4])
+        if not math.isfinite(step) or dt <= 0 or dt > 0.5 or (dt > PACE_HALF_MS / 1000 and step > PACE_RADIUS):
+            return False
+        tick_time = max(0, b[9] - a[9]) / 30 if len(a) > 9 and len(b) > 9 else 0
+        if step > max(0.25, 6 * max(dt, tick_time)):
+            return False
+    return True
+
+
+def _pace_crossings(rows, progress, station, point, at):
+    """Unique forward crossings of a cross-section near this client's position and lag-adjusted time."""
+    crossings = []
+    for i, (lo, hi) in enumerate(zip(progress, progress[1:])):
+        if hi <= lo or station < lo - 1e-6 or station > hi + 1e-6:
+            continue
+        a, b = rows[i:i + 2]
+        f = min(1.0, max(0.0, (station - lo) / (hi - lo)))
+        observed = b[0] - a[0] <= PACE_HALF_MS or not 0.001 < f < 0.999
+        t = a[0] + (b[0] - a[0]) * f
+        spot = tuple(a[k] + f * (b[k] - a[k]) for k in (1, 2, 3))
+        if abs(t - at) > PACE_TIME_MS or math.dist(spot, point) > PACE_RADIUS:
+            continue
+        if not crossings or abs(t - crossings[-1][1]) > 0.001:
+            crossings.append((i, t, spot, observed))
+    return crossings
+
+
+def _moving_span(rows):
+    # The walking flag can precede departure or persist at rest. A crossing times the movement.
+    lo, hi = 0, len(rows) - 1
+    while lo < hi and rows[lo][1:4] == rows[lo + 1][1:4]:
+        lo += 1
+    while hi > lo and rows[hi][1:4] == rows[hi - 1][1:4]:
+        hi -= 1
+    return rows[lo:hi + 1]
+
+
+def _pace_paths_agree(stations, points, other_stations, other_points):
+    """Check every vertex against the interpolated position on the other path, including elevation."""
+    k = 0
+    for p, point in zip(stations, points):
+        while k + 2 < len(other_stations) and other_stations[k + 1] < p:
+            k += 1
+        delta = other_stations[k + 1] - other_stations[k]
+        f = min(1.0, max(0.0, (p - other_stations[k]) / delta)) if delta > 0 else 0
+        other = tuple(a + (b - a) * f for a, b in zip(other_points[k], other_points[k + 1]))
+        if math.dist(other, point) > PACE_RADIUS:
+            return False
+    return True
+
+
+def _pace_distance(points):
+    return sum(math.hypot(b[0] - a[0], b[2] - a[2]) for a, b in zip(points, points[1:]))
+
+
+def _pace_window(section, server_runs, lag):
+    result = PaceWindow(section[0][0], section[-1][0])
+    section = _moving_span(section)
+    first, last = section[0], section[-1]
+    if last[0] - first[0] < 0.7 * PACE_WINDOW_MS:
+        result.issue = "under 0.7 s of traversal"
+        return result
+    dx, dz = last[1] - first[1], last[3] - first[3]
+    distance = math.hypot(dx, dz)
+    if not _pace_continuous(section) or len(section) < 15:
+        result.issue = "discontinuous client samples"
+        return result
+    if distance < PACE_RADIUS:
+        result.issue = "too little forward distance"
+        return result
+    dx, dz = dx / distance, dz / distance
+
+    def stations(rows):
+        return [(r[1] - first[1]) * dx + (r[3] - first[3]) * dz for r in rows]
+
+    # A curve is comparable when the copies follow it together. A turn back through a
+    # cross-section makes its crossing time ambiguous (positions are recorded to the millimetre).
+    client_stations = stations(section)
+    client_points = [r[1:4] for r in section]
+    client_distance = _pace_distance(client_points)
+    if any(b < a - 0.002 for a, b in zip(client_stations, client_stations[1:])):
+        result.issue = "client changed direction"
+        return result
+
+    matches = []
+    missing_traversal = False
+    for times, run in server_runs:
+        lo = max(0, bisect.bisect_left(times, first[0] - lag - PACE_TIME_MS) - 1)
+        hi = bisect.bisect_right(times, last[0] - lag + PACE_TIME_MS) + 1
+        rows = run[lo:hi]
+        if len(rows) < 2:
+            continue
+        progress = stations(rows)
+        starts = _pace_crossings(rows, progress, 0, first[1:4], first[0] - lag)
+        ends = _pace_crossings(rows, progress, distance, last[1:4], last[0] - lag)
+        for i, begin, spot0, observed0 in starts:
+            for j, finish, spot1, observed1 in ends:
+                if finish <= begin:
+                    continue
+                span = rows[i:j + 2]
+                if not (observed0 and observed1) or not _pace_continuous(span):
+                    result.issue = "discontinuous server samples"
+                    missing_traversal = True
+                    continue
+                path = [spot0] + [r[1:4] for r in rows[i + 1:j + 1]] + [spot1]
+                along = [0.0] + progress[i + 1:j + 1] + [distance]
+                if any(b < a - 0.002 for a, b in zip(along, along[1:])):
+                    result.issue = "server changed direction"
+                    continue
+                # Match the whole path, including height. Two nearby visits or a detour
+                # between identical endpoints cannot establish a same-distance traversal.
+                if (not _pace_paths_agree(client_stations, client_points, along, path)
+                        or not _pace_paths_agree(along, path, client_stations, client_points)):
+                    result.issue = "paths diverged"
+                    continue
+                server_distance = _pace_distance(path)
+                if abs(client_distance / server_distance - 1) > PACE_TOLERANCE:
+                    result.issue = "different traversal lengths"
+                    continue
+                matches.append(server_distance * 1000 / (finish - begin))
+    if len(matches) == 1 and not missing_traversal:
+        result.client_speed = client_distance * 1000 / (last[0] - first[0])
+        result.server_speed = matches[0]
+        result.issue = ""
+    elif matches:
+        result.issue = "multiple server traversals"
+    elif not result.issue:
+        result.issue = "no matching server traversal"
+    return result
+
+
+def pace_measurements(client: list[tuple], server: list[tuple], lag: int) -> list[PaceWindow]:
+    """Time both games between the same two cross-sections of each one-second on-foot walk."""
+    server_runs = [([r[0] for r in run], run) for run in walk_runs(server) if len(run) > 1]
+    measured = []
+    for run in walk_runs(client):
+        run = _moving_span(run)
+        times = [r[0] for r in run]
+        i = 0
+        while i + 1 < len(run):
+            j = min(len(run) - 1, bisect.bisect_left(times, times[i] + PACE_WINDOW_MS, i + 1))
+            if times[j] - times[i] >= 0.7 * PACE_WINDOW_MS:
+                measured.append(_pace_window(run[i:j + 1], server_runs, lag))
+            i = j
+    return measured
+
+
 def pace_windows(client: list[tuple], server: list[tuple], lag: int) -> list[tuple[int, float, float]]:
-    """(client ms, client m/s, server m/s): the medians of each one-second window of client walking samples matched to
-    the server's speed at the same place."""
-    cells: dict[tuple[int, int], list] = {}
-    for q in walking_speeds(server):
-        cells.setdefault((int(q[1] // PACE_RADIUS), int(q[2] // PACE_RADIUS)), []).append(q)
-    matched = []
-    for t, x, z, v in walking_speeds(client):
-        best = None
-        cx, cz = int(x // PACE_RADIUS), int(z // PACE_RADIUS)
-        for dx in (-1, 0, 1):
-            for dz in (-1, 0, 1):
-                for q in cells.get((cx + dx, cz + dz), ()):
-                    d = math.hypot(q[1] - x, q[2] - z)
-                    if abs((t - lag) - q[0]) <= PACE_TIME_MS and d <= PACE_RADIUS and (best is None or d < best[0]):
-                        best = (d, q[3])
-        # where the server's Sim was slow (starting, stopping, at a door) the speed changes too fast to compare by place
-        if best is not None and best[1] >= PACE_MIN_SERVER_SPEED:
-            matched.append((t, v, best[1]))
-    out = []
-    i = 0
-    while i < len(matched):
-        j = i
-        while j < len(matched) and matched[j][0] - matched[i][0] < PACE_WINDOW_MS:
-            j += 1
-        window = matched[i:j]
-        if len(window) >= 15 and window[-1][0] - window[0][0] >= PACE_WINDOW_MS * 0.7:
-            mine = sorted(c for _, c, _ in window)[len(window) // 2]
-            theirs = sorted(s for _, _, s in window)[len(window) // 2]
-            out.append((window[0][0], mine, theirs))
-        i = max(j, i + 1)
-    return out
+    return [(w.start, w.client_speed, w.server_speed) for w in pace_measurements(client, server, lag)
+            if not w.issue and w.server_speed >= PACE_MIN_SERVER_SPEED]
 
 
 def walk_pace(client: list[tuple], server: list[tuple], lag: int) -> list[tuple[int, str, str]]:
     """(ms, kind, detail) for each stretch of windows walked slower or faster than the server at the same places."""
+    return _pace_events(pace_measurements(client, server, lag))
+
+
+def _pace_events(measurements: list[PaceWindow]) -> list[tuple[int, str, str]]:
     out = []
     stretch: list[tuple[int, float, float]] = []
 
@@ -571,7 +930,14 @@ def walk_pace(client: list[tuple], server: list[tuple], lag: int) -> list[tuple[
                                                    f"for {len(stretch)} s ({mine:.2f} m/s against {theirs:.2f})"))
             stretch.clear()
 
-    for w in pace_windows(client, server, lag):
+    last_end = None
+    for measurement in measurements:
+        if measurement.issue or measurement.start != last_end:
+            close()
+        last_end = measurement.end
+        if measurement.issue:
+            continue
+        w = (measurement.start, measurement.client_speed, measurement.server_speed)
         off = w[2] >= PACE_MIN_SERVER_SPEED and abs(w[1] / w[2] - 1) > PACE_TOLERANCE
         if not off or (stretch and (w[1] > w[2]) != (stretch[-1][1] > stretch[-1][2])):
             close()
@@ -592,16 +958,17 @@ WALK_STEP_MOVED = 0.005  # metres a tick: less is standing (a turn in place)
 
 
 def walk_runs(samples: list[tuple]) -> list[list[tuple]]:
-    """Each stretch of consecutive walking samples."""
+    """Each stretch of consecutive foot-walking samples (excludes SittingInVehicle rides)."""
     runs: list[list[tuple]] = []
     walking = False
     for s in samples:
-        if s[6]:
+        on_foot = bool(s[6]) and not is_vehicle_sample(s)
+        if on_foot:
             if walking:
                 runs[-1].append(s)
             else:
                 runs.append([s])
-        walking = bool(s[6])
+        walking = on_foot
     return runs
 
 
@@ -702,13 +1069,16 @@ def walk_rests(client: list[tuple], server: list[tuple], lag: int = 0) -> list[t
         if j >= len(server):
             continue
         walked_on = None
-        if server[j][6]:
+        if server[j][6] and not is_vehicle_sample(server[j]):
             k = j
-            while k < len(server) and server[k][6]:
+            while k < len(server) and server[k][6] and not is_vehicle_sample(server[k]):
                 k += 1
             if k >= len(server):
                 continue
-            walked_on, j = server[k][0] - server[j][0], k
+            rest_idx = k - 1 if is_vehicle_sample(server[k]) and k > j else k
+            walked_on, j = server[rest_idx][0] - server[j][0], rest_idx
+        elif server[j][6] and is_vehicle_sample(server[j]) and j > 0:
+            j -= 1
         rest = server[j]
         off = math.hypot(end[1] - rest[1], end[3] - rest[3])
         until = end[0] + REST_SETTLE_MS
@@ -750,6 +1120,69 @@ def moved_alike(server: list[tuple], client: list[tuple], t: int, lag: int, wind
     cdx, cdz = c1[1] - c0[1], c1[3] - c0[3]
     sdx, sdz = s1[1] - s0[1], s1[3] - s0[3]
     return math.hypot(cdx - sdx, cdz - sdz) <= max(SAME_MOVE_SLACK, 0.25 * math.hypot(cdx, cdz))
+
+
+SAME_PLACE = 0.25  # metres: the copy starts the move where the server's Sim did (the compare's tolerance)
+SAME_MOVE_EARLIER_MS = 1500  # how much earlier than the lag says the server's Sim may have begun the move
+SAME_MOVE_LONGEST_MS = 2000  # how long the server's Sim may take over what the copy did in one window
+
+
+def same_root_move(server: list[tuple], client: list[tuple], t: int, lag: int, window_ms: int = SLIDE_WINDOW_MS) -> bool:
+    """The copy's move from t is one the server's Sim made too, without a walk, from the same place: at any time from
+    lag + SAME_MOVE_EARLIER_MS before t up to t itself, and at its own speed.
+
+    moved_alike compares the two games over the same half second at one lag. Run 20261205-122043 had two shared root
+    moves it left client-only. sit-dining client 3: the sit-down's glide is 0.18 m per half second on the server, and
+    after a 317 ms frame the copy made 0.20 m of it in one window (the same path, faster for a moment). shower client
+    1: the lag is fitted on the walk before (1,700 ms), and the copy was 150 ms behind by the way out, so the server
+    stood still at t - lag. A copy that moves where the server's Sim never did still matches nothing here."""
+    c0, c1 = sample_at(client, t), sample_at(client, t + window_ms)
+    if c0 is None or c1 is None:
+        return False
+    cdx, cdz = c1[1] - c0[1], c1[3] - c0[3]
+    slack = max(SAME_MOVE_SLACK, 0.25 * math.hypot(cdx, cdz))
+    first, last = t - lag - SAME_MOVE_EARLIER_MS, t + window_ms
+    for i, s0 in enumerate(server):
+        if s0[0] < first or s0[6]:
+            continue
+        if s0[0] > t:
+            break
+        if math.hypot(s0[1] - c0[1], s0[3] - c0[3]) > SAME_PLACE:
+            continue
+        for s1 in server[i + 1:]:
+            if s1[6] or s1[0] > last or s1[0] - s0[0] > SAME_MOVE_LONGEST_MS:
+                break
+            if math.hypot((s1[1] - s0[1]) - cdx, (s1[3] - s0[3]) - cdz) <= slack:
+                return True
+    return False
+
+
+def same_snap(server: list[tuple], client: list[tuple], t: int, lag: int) -> bool:
+    """The copy's jump that ends at t is one the server's Sim made too: one server step from the same place to the same
+    place (each end within SAME_PLACE), lag-aligned, from SAME_MOVE_EARLIER_MS before to 1.5 s after.
+
+    A teleport is judged by speed over each game's own sample spacing, so one placement can pass on one game and flag on
+    the other. Suite 20261206-123506 stairs-sit: Car.GetOut set Jennifer 3.03 m from her seat to the kerb on both games;
+    the server's step spanned 69 ms (44 m/s, under its ride limit of about 45) and the copy's 43 ms (70 m/s), so the
+    copy's was marked client-only on both clients. A copy jumping where the server's Sim did not (a playout catch-up
+    after a long frame: 2 m steps where the server took 1 m ones) matches nothing here."""
+    prev = cur = None
+    for a, b in zip(client, client[1:]):
+        if b[0] == t:
+            prev, cur = a, b
+            break
+    if prev is None:
+        return False
+    first, last = t - lag - SAME_MOVE_EARLIER_MS, t - lag + 1500
+    for s0, s1 in zip(server, server[1:]):
+        if s1[0] < first:
+            continue
+        if s0[0] > last:
+            break
+        if (math.hypot(s0[1] - prev[1], s0[3] - prev[3]) <= SAME_PLACE
+                and math.hypot(s1[1] - cur[1], s1[3] - cur[3]) <= SAME_PLACE):
+            return True
+    return False
 
 
 # Two lags. best_lag is the path fit: how late the client's path best matches the server's. A copy that walks slower
@@ -1231,38 +1664,63 @@ def main(argv: list[str] | None = None) -> int:
     lengths: dict[str, list] = {}
     steps: dict[str, list] = {}
     rests: dict[str, list] = {}
+    pace_issues = []
     sims_samples: dict[str, tuple] = {}
+    left_stream: list[list] = []
     only_moments = []
+    ride_passed = 0  # client ride steps the on-foot teleport rule flagged and the ride rule passes
     repair_restarts = 0  # client-only restarts after the mod's repair of that machine (repair_cause)
     for oid in ids:
         name = label.get(oid, oid)
         server, client = data["server"].get(oid, []), data["client"].get(oid, [])
+        server_events, client_events = EVENTS.get((ENDPOINTS["server"], oid), []), EVENTS.get((ENDPOINTS["client"], oid), [])
+        # Only what the stream carried is compared: each streamed stretch is scored by itself (stream_gaps).
+        gaps = stream_gaps(server_events)
+        server_parts, client_parts = [server], [client]
+        if gaps:
+            early = stream_lag(server_events, client_events)
+            offset = gap_offset(gaps, client_events, early[0] if early else 0)
+            server_parts, client_parts = in_stream(server, gaps), in_stream(client, gaps, offset)
+            server, client = [s for p in server_parts for s in p], [s for p in client_parts for s in p]
+            server_events = [e for p in in_stream(server_events, gaps) for e in p]
+            client_events = [e for p in in_stream(client_events, gaps, offset) for e in p]
+            left_stream += [[name, epoch_ms(a), None if b is None else epoch_ms(b)] for a, b in gaps]
         sims_samples[name] = (server, client)
         lag, mean, worst, share = best_lag(server, client)
+        # Rides are the server's to name (as_rides): from here the copy's samples say so too.
+        soonest = stream_lag(server_events, client_events)
+        client = as_rides(client, server, lag, soonest[0] if soonest else None)
+        client_parts = [as_rides(p, server, lag, soonest[0] if soonest else None) for p in client_parts]
         rate = (len(client) / max(1, (client[-1][0] - client[0][0]) / 1000.0)) if len(client) > 1 else 0
         ticks = ""
         shares = (("server", tick_share(server)), ("client", tick_share(client)))
         if any(v is not None for _, v in shares):
             ticks = "; moved on " + ", ".join(f"{v * 100:.0f}% of walking ticks on the {side}" for side, v in shares if v is not None)
-        client_events = EVENTS.get((ENDPOINTS["client"], oid), [])
-        stream = stream_lag(EVENTS.get((ENDPOINTS["server"], oid), []), client_events)
-        entries = state_entries(EVENTS.get((ENDPOINTS["server"], oid), []), client_events, stream[0] if stream else lag)
+        stream = stream_lag(server_events, client_events)
+        entries = state_entries(server_events, client_events, stream[0] if stream else lag)
         entry_text = ", ".join(f"{n} {'missing' if d is None else f'{d:+d}'}" for _, n, d in entries[:16])
-        holds = clip_holds(event_holds(server, EVENTS.get((ENDPOINTS["server"], oid), [])), event_holds(client, client_events))
+        holds = clip_holds(event_holds(server, server_events), event_holds(client, client_events))
         hold_text = ", ".join(f"{k} server {sh[0]} ms{f' ({sh[1]} ticks)' if sh[1] is not None else ''}, client {ch[0]} ms"
                               f"{f' ({ch[1]} ticks)' if ch[1] is not None else ''}" for k, sh, ch in holds)
-        paces = " ".join(f"{c / s:.2f}" for _, c, s in pace_windows(client, server, lag) if s >= PACE_MIN_SERVER_SPEED)
-        lengths[name] = state_lengths(EVENTS.get((ENDPOINTS["server"], oid), []), client_events, lag)
+        measured = pace_measurements(client, server, lag)
+        paces = " ".join(f"{w.client_speed / w.server_speed:.2f}" for w in measured
+                         if not w.issue and w.server_speed >= PACE_MIN_SERVER_SPEED)
+        issues = Counter(w.issue for w in measured if w.issue)
+        pace_issues.extend([name, epoch_ms(w.start), w.issue] for w in measured if w.issue)
+        lengths[name] = state_lengths(server_events, client_events, lag)
         length_text = ", ".join(f"{n} server {s}, client {c}" for n, s, c in lengths[name])
         lag_text = f"client lag {lag} ms (path)" + (f", stream {stream[0]} ms (n{stream[1]})" if stream else "")
         lines.append(f"== {name}: server {len(server)} samples, client {len(client)} ({rate:.0f}/s); {lag_text}; "
                      f"distance after lag: mean {mean:.2f} m, max {worst:.2f} m, {share * 100:.0f}% of the time over 0.3 m; "
                      f"walking: a move every {cadence(server):g} sample(s) on the server, {cadence(client):g} on the client{ticks}"
                      + (f"; walking speed against the server's at the same places, a second each: {paces}" if paces else "")
+                     + ("; pace insufficient evidence: " + ", ".join(f"{n} {reason}" for reason, n in issues.items()) if issues else "")
                      + (f"; states entered on the client after the server (ms beyond the {'stream' if stream else 'path'} lag): "
                         f"{entry_text}" if entry_text else "")
                      + (f"; states longer on one game (ms): {length_text}" if length_text else "")
                      + (f"; still after a clip event, longer on one game: {hold_text}" if hold_text else ""))
+        if gaps:
+            lines.append(f"   stream  {gap_text(gaps)}")
         steps[name] = walk_steps(client, server, lag)
         rests[name] = walk_rests(client, server)
         walk_lines = [(st[0], step_text(st)) for st in steps[name]] + [(r[0], rest_text(r)) for r in rests[name]]
@@ -1270,12 +1728,19 @@ def main(argv: list[str] | None = None) -> int:
             lines.append(f"   walk    {time.strftime('%H:%M:%S', time.gmtime(epoch_ms(t) / 1000))}  {text}")
         if a.ticks:
             for side, rows in (("server", server), ("client", client)):
-                for head, evs_ in event_ticks(rows, EVENTS.get((ENDPOINTS[side], oid), []), a.ticks):
+                for head, evs_ in event_ticks(rows, server_events if side == "server" else client_events, a.ticks):
                     lines.append(f"   ticks {side:<6} from {head}: " + " ".join(f"{k}@{'?' if n is None else n}" for k, n in evs_))
-        sev = events(server)
+        ride_limit = ride_step_limit(server)
+        passed = ride_steps_passed(client, ride_limit)
+        if ride_limit is not None:
+            lines.append(f"   ride    the server's ride speed x{RIDE_STEP_MARGIN:g} = {ride_limit:.1f} m/s: {passed} client ride "
+                         "step(s) within it are not teleports (the on-foot rule, over 6 m/s, flagged them)")
+            ride_passed += passed
+        sev = sorted(e for part in server_parts for e in events(part, ride_limit))
         # tick cadence and pace compare the two games themselves: never on the server's list, so always client-only
-        cev = sorted(events(client) + tick_cadence(client, server) + walk_pace(client, server, lag)
-                     + own_requests(EVENTS.get((ENDPOINTS["server"], oid), []), client_events, stream[0] if stream else lag))
+        cev = sorted([e for part in client_parts for e in events(part, ride_limit)] + tick_cadence(client, server)
+                     + _pace_events(measured) + ride_stalls(client, server, lag)
+                     + own_requests(server_events, client_events, stream[0] if stream else lag))
         server_reentries = reentries(server)
         marked = []
         for t, kind, detail in cev:
@@ -1283,12 +1748,18 @@ def main(argv: list[str] | None = None) -> int:
             if not matched and kind == "restart":
                 matched = any(abs((t - lag) - ts) <= 1500 and f"{st} " in detail + " " for ts, st in server_reentries)
             if not matched and kind == "slide":
-                matched = moved_alike(server, client, t, lag)
+                matched = moved_alike(server, client, t, lag) or same_root_move(server, client, t, lag)
+            if not matched and kind == "teleport":
+                matched = same_snap(server, client, t, lag)
             cause = repair_cause(client_events, t, detail) if kind == "restart" else None
             if cause:
                 detail = f"{detail} ({cause})"
                 if not matched:
                     repair_restarts += 1
+            if kind == "pace":
+                after = pace_cause(client, client_events, t)
+                if after:
+                    detail = f"{detail} ({after})"
             marked.append((t, kind, detail, not matched))
         for t, kind, detail in sev:
             lines.append(f"   server  {time.strftime('%H:%M:%S', time.gmtime(epoch_ms(t) / 1000))}  {kind:<11} {detail}")
@@ -1301,7 +1772,7 @@ def main(argv: list[str] | None = None) -> int:
                 for et, what in client_events:
                     if t - 1200 <= et <= t + 150:
                         lines.append(f"            {et - t:+5d} ms  {tagged(what)}")
-        lines += vehicle_lines({"server": EVENTS.get((ENDPOINTS["server"], oid), []), "client": client_events}, marked)
+        lines += vehicle_lines({"server": server_events, "client": client_events}, marked)
         if a.events:
             for side in ("server", "client"):
                 for et, what in EVENTS.get((ENDPOINTS[side], oid), []):
@@ -1311,6 +1782,8 @@ def main(argv: list[str] | None = None) -> int:
             lines.append("   no events on either side")
     total_only = sum(1 for r in results.values() for e in r if e[3])
     lines.append(f"{total_only} client-only event(s)")
+    if ride_passed:
+        lines.append(f"{ride_passed} ride step(s) passed by the ride rule (at most that many more under the on-foot rule)")
     if repair_restarts:
         lines.append(f"{repair_restarts} client-only restart(s) after a repair (RepairOwnMachines)")
     # Every event on both games in time order (placements with who made them, walks, animation states): the whole
@@ -1328,6 +1801,9 @@ def main(argv: list[str] | None = None) -> int:
     (out / "summary.json").write_text(json.dumps({
         "client_only": total_only,
         "repair_restarts": repair_restarts,
+        "pace_insufficient": pace_issues,
+        # each stretch a watched Sim was out of the stream (stream_gaps): [who, Unix ms left, Unix ms joined or null]
+        "left_stream": left_stream,
         "state_lengths": [[who, n, s, c] for who, rows in lengths.items() for n, s, c in rows],
         # each client walk's step (walk_steps): [who, Unix ms, client cm/tick, server cm/tick or null]
         "walk_steps": [[who, epoch_ms(t), round(c, 2), None if v is None else round(v, 2)]

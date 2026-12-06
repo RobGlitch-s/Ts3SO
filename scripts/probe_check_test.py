@@ -100,6 +100,19 @@ class CompileTest(unittest.TestCase):
             self.assertEqual(pc.main(["sim_act", "--render-only"]), 0)  # rendering is no build
         self.assertIn("REFUSED: quiet", out.getvalue())
 
+    def test_desktop_only_compile_reports_unchecked_runtime(self) -> None:
+        warning = "Probe runtime unchecked: using desktop .NET 2."
+        dll = self.out / "Legacy.dll"
+
+        def built(source: str, stamp: str) -> str:
+            print(warning, file=sys.stderr)
+            dll.write_bytes(b"MZ")
+            return str(dll)
+
+        with mock.patch.object(bridgectl, "compile_probe", built):
+            self.assertEqual(pc.check_template(self.template, out=self.out), (True, warning))
+            self.assertEqual(pc.check_file(self.out / "sim_act_TEMPLATE.cs"), (True, warning))
+
 
 if __name__ == "__main__":
     unittest.main()

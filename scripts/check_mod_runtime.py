@@ -51,11 +51,13 @@ def csc() -> Path:
     return path
 
 
-def runtime_args(out: Path, extra_refs: list[Path] | None = None) -> list[str]:
+def runtime_args(out: Path, extra_refs: list[Path] | None = None, *,
+                 compiler: list[str] | None = None, reference_dir: Path | None = None) -> list[str]:
     """csc arguments that compile against the game's own runtime (also used by presentation_reload.py)."""
-    asm = assemblies()
+    asm = reference_dir or assemblies()
     refs = [asm / (name + ".dll") for name in RUNTIME + ENGINE] + list(extra_refs or [])
-    return [str(csc()), "/nostdlib+", "/noconfig", "/target:library", "/platform:x86", "/nologo", f"/out:{out}"] + [f"/reference:{r}" for r in refs]
+    flags = ["/nostdlib+", "/noconfig", "/target:library", "/platform:x86", "/nologo", f"/out:{out}"]
+    return (compiler or [str(csc())]) + flags + [f"/reference:{r}" for r in refs]
 
 
 def enclosing_method(path: Path, line: int) -> str:

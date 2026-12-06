@@ -86,7 +86,8 @@ The parser splits into three fields so names containing spaces remain intact.
 | Symptom/result | Meaning | Safe interpretation |
 |---|---|---|
 | `no .nhd file` | Required world file absent | Do not retain as last-good |
-| `DBPF index ends at ...` | File length does not match index end | Candidate is structurally incomplete |
+| `DBPF index ends at ...` | The index runs past the end of the file | Candidate is structurally incomplete |
+| `DBPF record N ends at ...` | A record the index names runs past the end of the file | Candidate is structurally incomplete |
 | `does not fit ... records` | Index size and record count disagree | Candidate fails structural validation |
 | `Verify` reports missing or changed file | Recovery copy no longer matches manifest | Do not restore it as verified |
 | Main folder is whole but differs | It may be a save written outside the controller's last-good path | Code leaves it untouched |

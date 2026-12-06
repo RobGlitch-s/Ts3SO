@@ -2,11 +2,243 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+#if !CARD55_PURE
+using Sims3.Gameplay.Abstracts;
 using Sims3.SimIFace;
 using Sims3.SimIFace.SACS;
+#endif
 
 namespace SimsOnlineServerHost
 {
+    // PURE C#2 handle/pin/sweep registry for EventQueueRecorder (linked into DedicatedServer.Tests under CARD55_PURE).
+    internal static class EventQueueGuardRegistry
+    {
+        internal const int HandleCapacity = 16384;
+        internal delegate bool OwnerAliveCheck(object owner);
+
+        private sealed class PinnedEntry
+        {
+            internal object Owner;
+            internal Delegate Permissive;
+            internal Delegate Drop;
+        }
+
+        private static readonly object sSync = new object();
+        private static readonly Dictionary<uint, bool> sHandles = new Dictionary<uint, bool>();
+        private static readonly Queue<uint> sHandleOrder = new Queue<uint>();
+        private static readonly Dictionary<uint, PinnedEntry> sPinnedReplay = new Dictionary<uint, PinnedEntry>();
+
+        internal static int HandleCount
+        {
+            get
+            {
+                lock (sSync)
+                {
+                    return sHandles.Count;
+                }
+            }
+        }
+
+        internal static int PinnedCount
+        {
+            get
+            {
+                lock (sSync)
+                {
+                    return sPinnedReplay.Count;
+                }
+            }
+        }
+
+        internal static void RegisterHandle(uint handle)
+        {
+            if (handle == 0u)
+            {
+                return;
+            }
+
+            lock (sSync)
+            {
+                if (sHandles.ContainsKey(handle))
+                {
+                    return;
+                }
+
+                while (sHandles.Count >= HandleCapacity && sHandleOrder.Count > 0)
+                {
+                    sHandles.Remove(sHandleOrder.Dequeue());
+                }
+
+                sHandles[handle] = true;
+                sHandleOrder.Enqueue(handle);
+            }
+        }
+
+        internal static void UnregisterHandle(uint handle)
+        {
+            if (handle == 0u)
+            {
+                return;
+            }
+
+            lock (sSync)
+            {
+                sHandles.Remove(handle);
+            }
+        }
+
+        internal static bool ContainsHandle(uint handle)
+        {
+            if (handle == 0u)
+            {
+                return false;
+            }
+
+            lock (sSync)
+            {
+                return sHandles.ContainsKey(handle);
+            }
+        }
+
+        internal static void PinReplayQueue(uint driver, object owner, Delegate permissive, Delegate drop)
+        {
+            if (driver == 0u || owner == null)
+            {
+                return;
+            }
+
+            PinnedEntry entry = new PinnedEntry();
+            entry.Owner = owner;
+            entry.Permissive = permissive;
+            entry.Drop = drop;
+            lock (sSync)
+            {
+                sPinnedReplay[driver] = entry;
+            }
+        }
+
+        internal static void UnpinReplayQueue(uint driver)
+        {
+            if (driver == 0u)
+            {
+                return;
+            }
+
+            lock (sSync)
+            {
+                sPinnedReplay.Remove(driver);
+            }
+        }
+
+        internal static bool IsDriverPinned(uint driver)
+        {
+            if (driver == 0u)
+            {
+                return false;
+            }
+
+            lock (sSync)
+            {
+                return sPinnedReplay.ContainsKey(driver);
+            }
+        }
+
+        internal static int SweepDeadPins(OwnerAliveCheck isAlive)
+        {
+            if (isAlive == null)
+            {
+                return 0;
+            }
+
+            List<uint> snapshotKeys = null;
+            List<PinnedEntry> snapshotEntries = null;
+            lock (sSync)
+            {
+                if (sPinnedReplay.Count == 0)
+                {
+                    return 0;
+                }
+
+                snapshotKeys = new List<uint>(sPinnedReplay.Count);
+                snapshotEntries = new List<PinnedEntry>(sPinnedReplay.Count);
+                foreach (KeyValuePair<uint, PinnedEntry> pair in sPinnedReplay)
+                {
+                    snapshotKeys.Add(pair.Key);
+                    snapshotEntries.Add(pair.Value);
+                }
+            }
+
+            List<uint> dead = null;
+            List<PinnedEntry> deadEntries = null;
+            for (int i = 0; i < snapshotKeys.Count; i++)
+            {
+                PinnedEntry entry = snapshotEntries[i];
+                if (entry == null || !isAlive(entry.Owner))
+                {
+                    if (dead == null)
+                    {
+                        dead = new List<uint>();
+                        deadEntries = new List<PinnedEntry>();
+                    }
+                    dead.Add(snapshotKeys[i]);
+                    deadEntries.Add(entry);
+                }
+            }
+
+            if (dead == null)
+            {
+                return 0;
+            }
+
+            int removed = 0;
+            lock (sSync)
+            {
+                for (int i = 0; i < dead.Count; i++)
+                {
+                    PinnedEntry current;
+                    if (sPinnedReplay.TryGetValue(dead[i], out current) && object.ReferenceEquals(current, deadEntries[i]))
+                    {
+                        sPinnedReplay.Remove(dead[i]);
+                        removed++;
+                    }
+                }
+            }
+
+            return removed;
+        }
+
+        internal static bool IsTargetAlive(bool hasTarget, bool isDestroyedGameObject, bool hasProxy, bool proxyValid)
+        {
+            if (!hasTarget)
+            {
+                return true;
+            }
+
+            if (isDestroyedGameObject)
+            {
+                return false;
+            }
+
+            if (hasProxy && !proxyValid)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        internal static void Reset()
+        {
+            lock (sSync)
+            {
+                sHandles.Clear();
+                sHandleOrder.Clear();
+                sPinnedReplay.Clear();
+            }
+        }
+    }
+
+#if !CARD55_PURE
     // The SACS event boundary (internal documentation). Every state machine's events reach script through an
     // IEventQueue built from the constructor the engine leaves in AppDomain data ("EventQueueCtor", cached in the internal
     // Sims3.SimIFace.EventQueueHost.sCtorInfo): StateMachineClient.Acquire makes one per driver, and the driver's events
@@ -25,7 +257,7 @@ namespace SimsOnlineServerHost
     // needs the mod to load; the dev worlds are not saved after a watch).
     // The client's replay drivers (acquired by the mod, no StateMachineClient) get a queue of their own (Attach), which
     // drops events after noting them.
-    internal sealed class EventQueueRecorder : ScriptCore.EventQueue, IEventQueue
+    internal sealed class EventQueueRecorder : ScriptCore.EventQueue, IEventQueue, IDisposable
     {
         internal static long Created;
         internal static long Events;
@@ -33,16 +265,33 @@ namespace SimsOnlineServerHost
 
         // The persistent filters a replay driver's queue gets: what a yielding RequestState listens to, without heartbeats, and
         // script events (clip events: an outfit change, a sound, a prop).
-        private static readonly uint[] sReplayFilters = new uint[] { 3u, 11u, 10u, 8u, 9u, 5u, 1u, 6u };
+        private static readonly uint[] sReplayFilters = ReplayFilters();
+
+        private static uint[] ReplayFilters()
+        {
+            // Avoid compiler FieldRVA storage beside generated switch dictionaries (TS3 loader corruption).
+            uint[] filters = new uint[8];
+            filters[0] = 3u; filters[1] = 11u; filters[2] = 10u; filters[3] = 8u;
+            filters[4] = 9u; filters[5] = 5u; filters[6] = 1u; filters[7] = 6u;
+            return filters;
+        }
         private static readonly Dictionary<uint, EventQueueRecorder> sReplayQueues = new Dictionary<uint, EventQueueRecorder>();
+        private static readonly OnEventDelegate sDropDelegate = new OnEventDelegate(Drop);
 
         // The engine's constructor, put back when the watch ends.
         private static ConstructorInfo sOriginal;
-        // The native handles of the queues of this type (SacsRecorder marks a driver whose events it sees).
-        private static readonly Dictionary<uint, bool> sHandles = new Dictionary<uint, bool>();
 
         [Persistable(false)]
         private OnEventDelegate mScriptPermissive;
+
+        [Persistable(false)]
+        private OnEventDelegate mOwnPermissive;
+
+        [Persistable(false)]
+        private readonly uint mHandle;
+
+        [Persistable(false)]
+        private bool mDisposed;
 
         public EventQueueRecorder()
             : this(false)
@@ -52,31 +301,152 @@ namespace SimsOnlineServerHost
         private EventQueueRecorder(bool drain)
         {
             Created++;
-            if (sHandles.Count >= 16384)
+            try
             {
-                sHandles.Clear();
+                mHandle = base.Handle;
+            }
+            catch (NullReferenceException)
+            {
+                SwallowedErrors.Note();
+                mHandle = 0u;
+            }
+            catch (ObjectDisposedException)
+            {
+                SwallowedErrors.Note();
+                mHandle = 0u;
             }
 
-            sHandles[Handle] = true;
-            base.PermissiveOnEvent = new OnEventDelegate(OnAny);
+            EventQueueGuardRegistry.RegisterHandle(mHandle);
+            mOwnPermissive = new OnEventDelegate(OnAny);
+            base.PermissiveOnEvent = mOwnPermissive;
             if (drain)
             {
-                base.OnEvent = new OnEventDelegate(Drop);
+                base.OnEvent = sDropDelegate;
+            }
+        }
+
+        ~EventQueueRecorder()
+        {
+            try
+            {
+                EventQueueGuardRegistry.UnregisterHandle(mHandle);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        public new void Dispose()
+        {
+            DisposeInternal();
+        }
+
+        void IDisposable.Dispose()
+        {
+            DisposeInternal();
+        }
+
+        private void DisposeInternal()
+        {
+            if (mDisposed)
+            {
+                return;
+            }
+
+            mDisposed = true;
+            EventQueueGuardRegistry.UnregisterHandle(mHandle);
+            mScriptPermissive = null;
+            mOwnPermissive = null;
+
+            try
+            {
+                base.PermissiveOnEvent = null;
+                base.OnEvent = null;
+            }
+            catch (NullReferenceException)
+            {
+                SwallowedErrors.Note();
+            }
+            catch (ObjectDisposedException)
+            {
+                SwallowedErrors.Note();
+            }
+
+            try
+            {
+                base.Dispose();
+            }
+            catch (NullReferenceException)
+            {
+                SwallowedErrors.Note();
+            }
+            catch (ObjectDisposedException)
+            {
+                SwallowedErrors.Note();
             }
         }
 
         // StateMachineClient sets this through IEventQueue (EnableSynchronousEventSupport): kept and called after the note.
         OnEventDelegate IEventQueue.PermissiveOnEvent
         {
-            set { mScriptPermissive = value; }
+            set { mScriptPermissive = mDisposed ? null : value; }
+        }
+
+        private static bool IsCallbackTargetAlive(object target)
+        {
+            if (target == null)
+            {
+                return true;
+            }
+
+            try
+            {
+                GameObject gameObj = target as GameObject;
+                if (gameObj != null)
+                {
+                    return EventQueueGuardRegistry.IsTargetAlive(true, gameObj.HasBeenDestroyed, false, true);
+                }
+
+                IScriptProxy proxy = target as IScriptProxy;
+                if (proxy != null)
+                {
+                    ObjectGuid id = proxy.ObjectId;
+                    bool valid = id.IsValid && Objects.IsValid(id);
+                    GameObject logicObj = valid ? (proxy.Target as GameObject) : null;
+                    bool destroyed = logicObj != null && logicObj.HasBeenDestroyed;
+                    return EventQueueGuardRegistry.IsTargetAlive(true, destroyed, true, valid);
+                }
+
+                return true;
+            }
+            catch (NullReferenceException)
+            {
+                SwallowedErrors.Note();
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                SwallowedErrors.Note();
+                return false;
+            }
         }
 
         private void OnAny(IEvent evt)
         {
+            if (mDisposed || evt == null)
+            {
+                return;
+            }
+
             try
             {
                 Events++;
-                SacsRecorder.RecordEvent(Handle, evt);
+                uint handle = mHandle;
+                if (handle != 0u)
+                {
+                    SacsRecorder.RecordEvent(handle, evt);
+                }
             }
             catch (Exception)
             {
@@ -84,9 +454,20 @@ namespace SimsOnlineServerHost
             }
 
             OnEventDelegate next = mScriptPermissive;
-            if (next != null)
+            if (next != null && !mDisposed && IsCallbackTargetAlive(next.Target))
             {
-                next(evt);
+                try
+                {
+                    next(evt);
+                }
+                catch (NullReferenceException)
+                {
+                    SwallowedErrors.Note();
+                }
+                catch (ObjectDisposedException)
+                {
+                    SwallowedErrors.Note();
+                }
             }
         }
 
@@ -96,7 +477,7 @@ namespace SimsOnlineServerHost
 
         internal static bool Owns(uint queueHandle)
         {
-            return sHandles.ContainsKey(queueHandle);
+            return EventQueueGuardRegistry.ContainsHandle(queueHandle);
         }
 
         // Installed while a motion watch runs or the state catch-up is on (sacs.catchup: the server streams its machines'
@@ -132,6 +513,7 @@ namespace SimsOnlineServerHost
                 }
                 catch (Exception)
                 {
+                    SwallowedErrors.Note();
                     return false;
                 }
             }
@@ -211,30 +593,90 @@ namespace SimsOnlineServerHost
             }
         }
 
+        private static bool IsReplayQueueAlive(object owner)
+        {
+            EventQueueRecorder queue = owner as EventQueueRecorder;
+            return queue != null && !queue.mDisposed && queue.mHandle != 0u;
+        }
+
+        private static void SweepDisposedReplayQueues()
+        {
+            EventQueueGuardRegistry.SweepDeadPins(new EventQueueGuardRegistry.OwnerAliveCheck(IsReplayQueueAlive));
+            if (sReplayQueues.Count == 0)
+            {
+                return;
+            }
+
+            List<uint> dead = null;
+            foreach (KeyValuePair<uint, EventQueueRecorder> pair in sReplayQueues)
+            {
+                if (!IsReplayQueueAlive(pair.Value))
+                {
+                    if (dead == null)
+                    {
+                        dead = new List<uint>();
+                    }
+                    dead.Add(pair.Key);
+                }
+            }
+
+            if (dead != null)
+            {
+                for (int i = 0; i < dead.Count; i++)
+                {
+                    EventQueueRecorder stale;
+                    if (sReplayQueues.TryGetValue(dead[i], out stale))
+                    {
+                        sReplayQueues.Remove(dead[i]);
+                        EventQueueGuardRegistry.UnpinReplayQueue(dead[i]);
+                        if (stale != null)
+                        {
+                            stale.Dispose();
+                        }
+                    }
+                }
+            }
+        }
+
         // A client replay driver (acquired by the mod, so no StateMachineClient and no queue): its own queue, so its events
         // are noted like the server's. Only while installed (a watch started).
         internal static void Attach(ISacsProxy proxy, uint driver)
         {
+            EventQueueRecorder queue = null;
             try
             {
+                SweepDisposedReplayQueues();
                 if (proxy == null || driver == 0u || !Installed || sReplayQueues.ContainsKey(driver) || sReplayQueues.Count >= 512)
                 {
                     return;
                 }
 
-                EventQueueRecorder queue = new EventQueueRecorder(true);
-                proxy.SetEventQueue(driver, queue.Handle);
+                queue = new EventQueueRecorder(true);
+                if (queue.mHandle == 0u)
+                {
+                    queue.Dispose();
+                    return;
+                }
+
+                EventQueueGuardRegistry.PinReplayQueue(driver, queue, queue.mOwnPermissive, sDropDelegate);
+                proxy.SetEventQueue(driver, queue.mHandle);
                 for (int i = 0; i < sReplayFilters.Length; i++)
                 {
                     proxy.UpdateEventFilter(driver, 0u, sReplayFilters[i], 0u, EventKeyOperation.kEKOAddPersistent);
                 }
 
                 sReplayQueues[driver] = queue;
+                queue = null;
                 Attached++;
             }
             catch (Exception)
             {
                 SwallowedErrors.Note();
+                EventQueueGuardRegistry.UnpinReplayQueue(driver);
+                if (queue != null)
+                {
+                    queue.Dispose();
+                }
             }
         }
 
@@ -243,12 +685,18 @@ namespace SimsOnlineServerHost
         {
             try
             {
+                EventQueueGuardRegistry.UnpinReplayQueue(driver);
                 EventQueueRecorder queue;
                 if (sReplayQueues.TryGetValue(driver, out queue))
                 {
                     sReplayQueues.Remove(driver);
-                    queue.Dispose();
+                    if (queue != null)
+                    {
+                        queue.Dispose();
+                    }
                 }
+
+                SweepDisposedReplayQueues();
             }
             catch (Exception)
             {
@@ -274,4 +722,5 @@ namespace SimsOnlineServerHost
                 + ",replayQueues=" + sReplayQueues.Count.ToString(c) + "/" + Attached.ToString(c);
         }
     }
+#endif
 }

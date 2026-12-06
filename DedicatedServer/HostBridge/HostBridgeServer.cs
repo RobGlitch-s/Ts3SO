@@ -46,6 +46,18 @@ public sealed class HostBridgeServer : IAsyncDisposable
 
     /// <summary>build stamp from the mod's HELLO line ({gitSha}@{builtUtc}), if present.</summary>
     public string? ModBuildStamp { get; private set; }
+    public bool SupportsBulkReplay => MaxBulkReplayBatches > 0;
+    public int MaxBulkReplayBatches { get; private set; }
+    public bool SupportsAutonomyBatch { get; private set; }
+
+    internal static int ReplayBatchLimit(bool layoutV11, string? caps)
+    {
+        if (!layoutV11 || caps is null) return 0;
+        string[] features = caps.Split(',');
+        if (!features.Contains(SimsOnlineServerHost.ReplayBatchGroup.BulkCapability, StringComparer.Ordinal)) return 0;
+        return features.Contains(SimsOnlineServerHost.ReplayBatchGroup.ExtendedCapability, StringComparer.Ordinal)
+            ? SimsOnlineServerHost.ReplayBatchGroup.ExtendedMaxBatches : SimsOnlineServerHost.ReplayBatchGroup.MaxBatches;
+    }
 
     public HostBridgeServer(string endpoint)
     {
@@ -111,6 +123,8 @@ public sealed class HostBridgeServer : IAsyncDisposable
         }
 
         ModBuildStamp = parsed.BuildStamp;
+        MaxBulkReplayBatches = ReplayBatchLimit(_memoryBridge?.LayoutV11 == true, parsed.Caps);
+        SupportsAutonomyBatch = parsed.Caps?.Split(',').Contains(SimsOnline.Handlers.SnapshotAutonomyBatch.Capability, StringComparer.Ordinal) == true;
         if (!string.IsNullOrWhiteSpace(parsed.Caps))
         {
             Diagnostic?.Invoke($"mod_caps={parsed.Caps}");
@@ -121,7 +135,10 @@ public sealed class HostBridgeServer : IAsyncDisposable
         }
     }
 
-    public async Task<BridgeResponse> SendAsync(BridgeCommand command, CancellationToken cancellationToken)
+    public Task<BridgeResponse> SendAsync(BridgeCommand command, CancellationToken cancellationToken) =>
+        SendAsync(command, cancellationToken, null);
+
+    internal async Task<BridgeResponse> SendAsync(BridgeCommand command, CancellationToken cancellationToken, Action? published)
     {
         if (_memoryBridge == null || !_memoryBridge.IsConnected)
         {
@@ -147,7 +164,11 @@ public sealed class HostBridgeServer : IAsyncDisposable
             await EnterWriteLockAsync(cancellationToken);
             try
             {
-                _memoryBridge.WriteCommand(BridgeLineCodec.EncodeCommand(command), out string? displacedHostLine);
+                // Allocate the slot only after acquiring dispatch ownership. A canceled waiter
+                // never leaves a ready slot without a control frame referring to it.
+                if (command is BridgeCommand.SacsReplayGroup group)
+                    command = PrepareBulkReplay(group) ?? throw new ReplaySlotUnavailableException();
+                _memoryBridge.WriteCommand(BridgeLineCodec.EncodeCommand(command), out string? displacedHostLine, published);
                 if (displacedHostLine != null && !BridgeLineCodec.IsHello(displacedHostLine))
                 {
                     SafeProcessResponseLine(displacedHostLine);
@@ -270,6 +291,24 @@ public sealed class HostBridgeServer : IAsyncDisposable
                 crc32.ToString("X8", CultureInfo.InvariantCulture),
                 BridgeLineCodec.Text(blobId),
             }), cancellationToken);
+    }
+
+    // Raised only before a control request is sent. The host can still apply the original frames individually.
+    internal sealed class ReplaySlotUnavailableException : Exception { }
+
+    private BridgeCommand.Raw? PrepareBulkReplay(BridgeCommand.SacsReplayGroup group)
+    {
+        if (MaxBulkReplayBatches == 0 || _memoryBridge?.IsConnected != true) return null;
+        byte[] payload = SimsOnlineServerHost.ReplayBatchGroup.Encode(group.Batches, MaxBulkReplayBatches);
+        Guid id = group.CorrelationId;
+        if (!_memoryBridge.TryWriteCtlBulkPayload(id, payload, out int slot, out uint crc)) return null;
+        return new BridgeCommand.Raw(id, "BULK_REF", new[]
+        {
+            "sacs-replay",
+            slot.ToString(CultureInfo.InvariantCulture),
+            payload.Length.ToString(CultureInfo.InvariantCulture),
+            crc.ToString("X8", CultureInfo.InvariantCulture),
+        });
     }
 
     public HostBulkReadResult ReadHostBulkPayload(

@@ -1,0 +1,34 @@
+{
+  "name": "stairs-sit",
+  "summary": "W3 stairs: Jennifer walks up a staircase to a free seat above the ground floor and sits. The server picks the seat (scenarios/probes/StairsTargetProbe.cs: her home lot first, else the nearest community lot with stairs). Both clients must show her seated on the same kind of seat and standing above the ground floor (scenarios/probes/StairsLevelProbe.cs); the motion watch's events say how each copy climbed. Never run when written (2026-12-05, route replay): stairs are a portal path, which keeps the client's own plan to the goal, and the live-parity branch recorded copy walks failing on a stair approach (1ea5f94c, 51327c64, dca9429f)",
+  "clients": [
+    1,
+    2
+  ],
+  "steps": [
+    "probe:server:scenarios/probes/StairsTargetProbe.cs",
+    "act:Jennifer id:{up} Sit --name Sit --clear --wait 60",
+    "until:server:Jennifer:^(?:[^|]*\\|){7}{up}\\|:240",
+    "until:client1:Jennifer:^(?:[^|]*\\|){6}{server:6}\\|[^|]*\\|{server:8}\\|:30",
+    "until:client2:Jennifer:^(?:[^|]*\\|){6}{server:6}\\|[^|]*\\|{server:8}\\|:30",
+    "probe:server:scenarios/probes/StairsLevelProbe.cs",
+    "probe:1:scenarios/probes/StairsLevelProbe.cs",
+    "probe:2:scenarios/probes/StairsLevelProbe.cs",
+    "sleep:4"
+  ],
+  "watch": {
+    "sims": [
+      "Jennifer"
+    ],
+    "seconds": 300,
+    "events": true,
+    "capture": true
+  },
+  "after": [
+    "sims:Jennifer --machines",
+    "capture:Jennifer:2",
+    "nonotice:1:Can't do",
+    "nonotice:2:Can't do"
+  ],
+  "expect": "pass"
+}

@@ -159,6 +159,7 @@ Commands:
   stackctl launch-server             detached launch only
   stackctl launch-client            detached launch only
   stackctl launch-client2           detached launch only
+  stackctl release-client2-checkpoint  release one held checkpoint by its receipt token
   stackctl launch-client3           detached launch only
   stackctl launch-client-restart    detached launch only
   stackctl launch-reattach-server   detached launch only
@@ -175,6 +176,8 @@ Flags (after the verb):
   --probe            status: probe the bridge even when another session holds the stack claim
   --timeout N        wait-ready/boot timeout in seconds (default 600)
   --require-client   wait-ready: require client listener too
+  --keep-server-quality  server launches: leave Options.ini as is (default: simquality and texturequality set to 1
+                     before the server game starts; the game rewrites the file at exit)
 
 Exit codes:
   wait-ready/boot-*: 0=ready, 1=timeout, 2=boot failed
@@ -183,6 +186,7 @@ Exit codes:
   all others: 0=success, 1=failure
 """
 import argparse
+import copy
 import json
 import ntpath
 import os
@@ -195,6 +199,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
 
 # ─── Paths ──────────────────────────────────────────────────────────────────
 
@@ -594,22 +599,53 @@ def new_role_env(role: str):
 
 
 def _pid_alive(pid: int) -> bool:
-    """Check if a process is alive. Uses os.kill(pid, 0) on Unix, tasklist on Windows."""
-    if sys.platform.startswith("linux"):
+    """Check if a process is alive. Uses Win32 OpenProcess/GetExitCodeProcess on Windows, os.kill elsewhere."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if sys.platform != "win32":
         try:
-            os.kill(pid, 0)
+            os.kill(pid_int, 0)
             return True
         except (ProcessLookupError, PermissionError):
             return False
-    else:
-        result = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=15
-        )
-        if result.returncode:
-            raise OSError(f"tasklist {pid}: {result.stderr.strip()}")
-        return any(len(fields := line.split('","')) >= 2 and fields[1].strip('"') == str(pid)
-                   for line in result.stdout.splitlines())
+
+    import ctypes
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        try:
+            os.kill(pid_int, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+
+    kernel32 = windll.kernel32
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    ERROR_ACCESS_DENIED = 5
+    ERROR_INVALID_PARAMETER = 87
+
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+    if not handle:
+        err = kernel32.GetLastError()
+        if err == ERROR_ACCESS_DENIED:
+            return True
+        if err == ERROR_INVALID_PARAMETER:
+            return False
+        raise OSError(f"OpenProcess({pid_int}) failed with Win32 error {err}")
+
+    try:
+        exit_code = ctypes.c_ulong(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            err = kernel32.GetLastError()
+            raise OSError(f"GetExitCodeProcess({pid_int}) failed with Win32 error {err}")
+        return exit_code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def get_ts3_pids():
@@ -853,7 +889,298 @@ def stop_for_reattach(pid: int):
     return stop_controller(pid, graceful=False)
 
 
-def launch_controller(args, role: str, log_path: str, working_dir: str, extra_env: dict = None):
+DEFAULT_WINDOWS_DESKTOP = r"WinSta0\Default"
+WINDOWS_DESKTOP_ENV = "SIMSONLINE_WINDOWS_DESKTOP"
+
+
+def current_windows_desktop() -> str | None:
+    """Return the current thread's Windows desktop name (e.g. 'Default' or 'exebox-...'), else None."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+        user32.GetThreadDesktop.restype = wintypes.HANDLE
+        user32.GetUserObjectInformationW.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetUserObjectInformationW.restype = wintypes.BOOL
+
+        hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        if not hdesk:
+            return None
+        needed = wintypes.DWORD(0)
+        buf = ctypes.create_unicode_buffer(256)
+        if not user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+            if needed.value == 0 or needed.value > 65536:
+                return None
+            buf = ctypes.create_unicode_buffer(needed.value // 2 + 1)
+            if not user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+                return None
+        return buf.value or None
+    except OSError:
+        return None
+
+
+def resolve_windows_desktop(explicit: str | None = None, current_desktop: str | None = None) -> str | None:
+    """Resolve target lpDesktop for Windows CreateProcessW, or None to inherit normally."""
+    override = explicit if explicit is not None else os.environ.get(WINDOWS_DESKTOP_ENV)
+    if override is not None and override.strip():
+        value = override.strip()
+        if value.lower() in ("0", "inherit"):
+            return None
+        return value if "\\" in value else f"WinSta0\\{value}"
+    desktop = current_desktop if current_desktop is not None else current_windows_desktop()
+    if desktop and desktop.strip().lower() != "default":
+        return DEFAULT_WINDOWS_DESKTOP
+    return None
+
+
+def _build_windows_env_block(env: dict) -> bytes:
+    """Build a UTF-16LE NUL-terminated Windows CreateProcessW environment block."""
+    items = sorted(((str(k), str(v)) for k, v in env.items() if k and v is not None), key=lambda kv: kv[0].lower())
+    text = "".join(f"{k}={v}\0" for k, v in items) + "\0"
+    return text.encode("utf-16-le")
+
+
+class _DesktopProcess:
+    """Minimal subprocess.Popen-compatible wrapper around a Windows CreateProcessW handle."""
+
+    def __init__(self, pid: int, h_process: int):
+        self.pid = pid
+        self._h_process = h_process
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        wait = kernel32.WaitForSingleObject(wintypes.HANDLE(self._h_process), 0)
+        if wait == 0:  # WAIT_OBJECT_0
+            code = wintypes.DWORD(0)
+            if kernel32.GetExitCodeProcess(wintypes.HANDLE(self._h_process), ctypes.byref(code)):
+                self.returncode = int(code.value)
+            else:
+                self.returncode = 0
+            kernel32.CloseHandle(wintypes.HANDLE(self._h_process))
+            self._h_process = 0
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is not None:
+            return self.returncode
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ms = 0xFFFFFFFF if timeout is None else max(0, int(timeout * 1000))
+        wait = kernel32.WaitForSingleObject(wintypes.HANDLE(self._h_process), ms)
+        if wait == 0x00000102:  # WAIT_TIMEOUT
+            raise subprocess.TimeoutExpired(str(self.pid), timeout or 0)
+        code = wintypes.DWORD(0)
+        kernel32.GetExitCodeProcess(wintypes.HANDLE(self._h_process), ctypes.byref(code))
+        self.returncode = int(code.value)
+        kernel32.CloseHandle(wintypes.HANDLE(self._h_process))
+        self._h_process = 0
+        return self.returncode
+
+    def terminate(self) -> None:
+        if self.returncode is None and self._h_process:
+            import ctypes
+            from ctypes import wintypes
+
+            ctypes.WinDLL("kernel32", use_last_error=True).TerminateProcess(wintypes.HANDLE(self._h_process), 1)
+
+    kill = terminate
+
+
+def _resolve_windows_redirect_handle(stream):
+    """Return the OS handle for a redirected stream, or None when unredirected."""
+    import msvcrt
+
+    if stream is None:
+        return None
+    fd = stream if isinstance(stream, int) else stream.fileno()
+    if fd < 0:
+        return None
+    return msvcrt.get_osfhandle(fd)
+
+
+def spawn_on_windows_desktop(
+    args,
+    *,
+    stdout,
+    stderr,
+    cwd: str,
+    env: dict,
+    creationflags: int,
+    startupinfo,
+    desktop: str,
+):
+    """Spawn a Windows child process with STARTUPINFOEXW.lpDesktop and strict handle inheritance."""
+    import ctypes
+    from ctypes import wintypes
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR),
+            ("dwX", wintypes.DWORD),
+            ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD),
+            ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD),
+            ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+            ("hStdInput", wintypes.HANDLE),
+            ("hStdOutput", wintypes.HANDLE),
+            ("hStdError", wintypes.HANDLE),
+        ]
+
+    class STARTUPINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("StartupInfo", STARTUPINFOW),
+            ("lpAttributeList", ctypes.c_void_p),
+        ]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE),
+            ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD),
+            ("dwThreadId", wintypes.DWORD),
+        ]
+
+    EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+    CREATE_UNICODE_ENVIRONMENT = 0x00000400
+    STARTF_USESTDHANDLES = 0x00000100
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+    ERROR_INSUFFICIENT_BUFFER = 122
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.InitializeProcThreadAttributeList.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+    kernel32.UpdateProcThreadAttribute.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    kernel32.UpdateProcThreadAttribute.restype = wintypes.BOOL
+    kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    kernel32.DeleteProcThreadAttributeList.restype = None
+    kernel32.CreateProcessW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+        wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+        ctypes.POINTER(STARTUPINFOEXW), ctypes.POINTER(PROCESS_INFORMATION),
+    ]
+    kernel32.CreateProcessW.restype = wintypes.BOOL
+
+    out_handle = _resolve_windows_redirect_handle(stdout)
+    err_handle = _resolve_windows_redirect_handle(stderr)
+    handle_list: list[int] = []
+    for handle in (out_handle, err_handle):
+        if handle is not None and handle not in handle_list:
+            handle_list.append(handle)
+
+    si_ex = STARTUPINFOEXW()
+    si = si_ex.StartupInfo
+    si.cb = ctypes.sizeof(STARTUPINFOEXW)
+    si.lpDesktop = desktop
+    si.dwFlags = getattr(startupinfo, "dwFlags", 0) or 0
+    si.wShowWindow = getattr(startupinfo, "wShowWindow", 0) or 0
+
+    attr_buf = None
+    handle_array = None
+    attr_initialized = False
+    prev_inheritable: list[tuple[int, bool]] = []
+    inherit_handles = bool(handle_list)
+
+    try:
+        if handle_list:
+            for handle in handle_list:
+                prev_inheritable.append((handle, os.get_handle_inheritable(handle)))
+                os.set_handle_inheritable(handle, True)
+            si.dwFlags |= STARTF_USESTDHANDLES
+            si.hStdInput = None
+            si.hStdOutput = wintypes.HANDLE(out_handle) if out_handle is not None else None
+            si.hStdError = wintypes.HANDLE(err_handle) if err_handle is not None else None
+
+            attr_size = ctypes.c_size_t(0)
+            ok = kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+            if not ok:
+                err = ctypes.get_last_error()
+                if err != ERROR_INSUFFICIENT_BUFFER or attr_size.value == 0:
+                    raise ctypes.WinError(err)
+            attr_buf = (ctypes.c_byte * attr_size.value)()
+            if not kernel32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            attr_initialized = True
+
+            handle_array = (wintypes.HANDLE * len(handle_list))(*(wintypes.HANDLE(h) for h in handle_list))
+            if not kernel32.UpdateProcThreadAttribute(
+                attr_buf,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handle_array,
+                ctypes.sizeof(handle_array),
+                None,
+                None,
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            si_ex.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
+
+        cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(args))
+        env_bytes = _build_windows_env_block(env)
+        env_buf = ctypes.create_string_buffer(env_bytes)
+        pi = PROCESS_INFORMATION()
+        flags = creationflags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
+
+        if not kernel32.CreateProcessW(
+            None,
+            cmdline,
+            None,
+            None,
+            inherit_handles,
+            flags,
+            env_buf,
+            cwd,
+            ctypes.byref(si_ex),
+            ctypes.byref(pi),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        kernel32.CloseHandle(pi.hThread)
+        return _DesktopProcess(int(pi.dwProcessId), int(pi.hProcess))
+    finally:
+        if attr_initialized:
+            kernel32.DeleteProcThreadAttributeList(attr_buf)
+        si_ex.lpAttributeList = None
+        handle_array = None
+        attr_buf = None
+        for handle, was_inheritable in prev_inheritable:
+            try:
+                os.set_handle_inheritable(handle, was_inheritable)
+            except OSError:
+                pass
+
+
+def launch_controller(
+    args, role: str, log_path: str, working_dir: str, extra_env: dict = None, windows_desktop: str | None = None
+):
     """Launch a dotnet run process with role env tags + stdout redirect."""
     result = launch_fork_census(args)
     fork_census.write_evidence(result, Path(RUN_DIR) / f"{role}-fork-census.state.json")
@@ -867,24 +1194,40 @@ def launch_controller(args, role: str, log_path: str, working_dir: str, extra_en
     log_f = open(log_path, "w")
     err_f = open(log_path + ".err", "w")
     windows_console = {}
+    target_desktop = None
     if os.name == "nt":
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = subprocess.SW_HIDE
         windows_console = {"creationflags": subprocess.CREATE_NEW_CONSOLE, "startupinfo": startup}
+        target_desktop = resolve_windows_desktop(windows_desktop)
 
-    proc = subprocess.Popen(
-        args,
-        stdout=log_f,
-        stderr=err_f,
-        cwd=working_dir,
-        env=env,
-        # The .NET CLI needs a console, but it must not share the short-lived launcher's.
-        start_new_session=os.name != "nt",
-        **windows_console,
-    )
-    log_f.close()
-    err_f.close()
+    try:
+        if target_desktop:
+            proc = spawn_on_windows_desktop(
+                args,
+                stdout=log_f,
+                stderr=err_f,
+                cwd=working_dir,
+                env=env,
+                creationflags=windows_console["creationflags"],
+                startupinfo=windows_console["startupinfo"],
+                desktop=target_desktop,
+            )
+        else:
+            proc = subprocess.Popen(
+                args,
+                stdout=log_f,
+                stderr=err_f,
+                cwd=working_dir,
+                env=env,
+                # The .NET CLI needs a console, but it must not share the short-lived launcher's.
+                start_new_session=os.name != "nt",
+                **windows_console,
+            )
+    finally:
+        log_f.close()
+        err_f.close()
     return proc
 
 
@@ -1299,6 +1642,7 @@ def quote_args(items):
 class Args:
     """Holds parsed args globally for verb functions."""
     save = DEFAULT_SAVE
+    save_explicit = False
     endpoint = PUBLIC_ENDPOINT
     claim_sim = DEFAULT_CLAIM_SIM
     claim_sim2 = 0
@@ -1309,6 +1653,7 @@ class Args:
     player_command_timeout = 0
     bridge_trace = False
     minimize_server_ts3 = False
+    keep_server_quality = False
     build = False
     front_door = False
     front_door_bin = None
@@ -1326,12 +1671,15 @@ class Args:
     require_client = False
     client_wineprefix = None  # set in main()
     client2_wineprefix = None  # set in main()
+    client2_checkpoint_gate_dir = None
+    client2_checkpoint_gate_timeout_s = 120
     sandboxie_box = DEFAULT_SANDBOXIE_BOX
     sandboxie_box2 = DEFAULT_SANDBOXIE_BOX2
     sandboxie_box3 = DEFAULT_SANDBOXIE_BOX3
     claim_sim3 = 0
     client3_wineprefix = None
     sandboxie_start = r"C:\Program Files\Sandboxie-Plus\Start.exe"
+    windows_desktop = None
     follow_logs = False
     # logs-specific
     log_server_only = False
@@ -1370,7 +1718,7 @@ def main():
                               help="permit a stock launch only when the physical fork census is empty")
     global_flags.add_argument("--no-auto-up", action="store_true",
                               help="reload-mod: don't auto-up afterwards")
-    global_flags.add_argument("--save", default=DEFAULT_SAVE, help="save name")
+    global_flags.add_argument("--save", help="boot save name (otherwise use the selected controller's default)")
     global_flags.add_argument("--endpoint", default=PUBLIC_ENDPOINT, help="public listener endpoint")
     global_flags.add_argument("--claim-sim", type=str, default=str(DEFAULT_CLAIM_SIM),
                               help="auto-claimed Sim objectId")
@@ -1388,6 +1736,9 @@ def main():
                               help="player-paced command timeout (0=default 10s)")
     global_flags.add_argument("--minimize-server-ts3", action="store_true",
                               help="minimize the server TS3 window once ready")
+    global_flags.add_argument("--keep-server-quality", action="store_true",
+                              help="leave the server's Options.ini as is (default: simquality and texturequality "
+                                   "set to 1 before the server game starts)")
     global_flags.add_argument("--client-wineprefix", default=None,
                               help="client Wine prefix path (Linux)")
     global_flags.add_argument("--client2-wineprefix", default=None,
@@ -1399,6 +1750,8 @@ def main():
     global_flags.add_argument("--client3-wineprefix", default=None,
                               help="client3 Wine prefix path (Linux; default ~/.sims3-client3)")
     global_flags.add_argument("--sandboxie-start", default=r"C:\Program Files\Sandboxie-Plus\Start.exe")
+    global_flags.add_argument("--windows-desktop", default=None,
+                              help="Windows target desktop for spawned controllers/TS3W (e.g. WinSta0\\Default, or 'inherit')")
 
     # Operator verbs
     for verb in ["up", "server", "client", "client2", "client3", "client-restart", "client2-down", "client3-down",
@@ -1429,16 +1782,30 @@ def main():
             sp.add_argument("--lines", type=int, default=40, help="number of lines to tail")
 
     # Agent verbs
+    def checkpoint_gate_options(sp):
+        sp.add_argument("--client2-checkpoint-gate-dir", type=Path,
+                        help="hold after client2 loads its downloaded checkpoint (new absolute directory)")
+        sp.add_argument("--client2-checkpoint-gate-timeout-s", type=int, metavar="SECONDS",
+                        help="hold deadline in seconds, 1..600 (default 120)")
+
     for verb in ["boot-full", "boot-server", "boot-client", "boot-client2", "boot-client3",
                  "boot-client-restart", "reattach-server"]:
         sp = sub.add_parser(verb, parents=[global_flags])
         sp.add_argument("--timeout", type=int, default=600, help="poll timeout in seconds")
         sp.add_argument("--interval", type=int, default=0, help="poll interval in seconds")
         sp.add_argument("--require-client", action="store_true")
+        if verb == "boot-client2":
+            checkpoint_gate_options(sp)
 
     for verb in ["launch-full", "launch-server", "launch-client", "launch-client2", "launch-client3",
                  "launch-client-restart", "launch-reattach-server"]:
-        sub.add_parser(verb, parents=[global_flags])
+        sp = sub.add_parser(verb, parents=[global_flags])
+        if verb == "launch-client2":
+            checkpoint_gate_options(sp)
+
+    sp = sub.add_parser("release-client2-checkpoint", help="request release of a held client2 checkpoint")
+    sp.add_argument("--client2-checkpoint-gate-dir", type=Path, required=True)
+    sp.add_argument("--gate-token", required=True, help="exact token from this run's held.json")
 
     sp = sub.add_parser("wait-ready", parents=[global_flags])
     sp.add_argument("--timeout", type=int, default=600, help="poll timeout in seconds")
@@ -1453,11 +1820,14 @@ def main():
         return 0
     if args.verb == "archive":  # files only: no game, no pid sync
         return cmd_archive(args.prune, args.yes)
+    if args.verb == "release-client2-checkpoint":
+        return cmd_release_client2_checkpoint(args.client2_checkpoint_gate_dir, args.gate_token)
 
     # Populate the global Args struct
     plat = Platform()
     A = Args()
-    A.save = args.save
+    A.save_explicit = args.save is not None
+    A.save = args.save if A.save_explicit else DEFAULT_SAVE
     A.endpoint = args.endpoint
     A.claim_sim = int(args.claim_sim) if args.claim_sim.isdigit() else 0
     A.claim_sim2 = int(args.claim_sim2) if args.claim_sim2.isdigit() else 0
@@ -1469,6 +1839,7 @@ def main():
     A.player_command_timeout = args.player_command_timeout
     A.bridge_trace = args.bridge_trace
     A.minimize_server_ts3 = getattr(args, "minimize_server_ts3", False)
+    A.keep_server_quality = getattr(args, "keep_server_quality", False)
     A.build = args.build
     A.front_door = args.front_door
     A.front_door_bin = args.front_door_bin
@@ -1483,11 +1854,20 @@ def main():
     A.json_mode = args.json_mode
     A.client_wineprefix = args.client_wineprefix or plat.client_prefix
     A.client2_wineprefix = args.client2_wineprefix or plat.client2_prefix
+    A.client2_checkpoint_gate_dir = getattr(args, "client2_checkpoint_gate_dir", None)
+    gate_timeout = getattr(args, "client2_checkpoint_gate_timeout_s", None)
+    if gate_timeout is not None:
+        if not A.client2_checkpoint_gate_dir or not 1 <= gate_timeout <= 600:
+            parser.error("--client2-checkpoint-gate-timeout-s requires the gate directory and 1..600 seconds")
+        A.client2_checkpoint_gate_timeout_s = gate_timeout
     A.sandboxie_box = args.sandboxie_box
     A.sandboxie_box2 = args.sandboxie_box2
     A.sandboxie_box3 = args.sandboxie_box3
     A.client3_wineprefix = args.client3_wineprefix
     A.sandboxie_start = args.sandboxie_start
+    A.windows_desktop = getattr(args, "windows_desktop", None)
+    if A.windows_desktop:
+        os.environ[WINDOWS_DESKTOP_ENV] = A.windows_desktop
     A.timeout = getattr(args, "timeout", 600)
     A.interval = getattr(args, "interval", 0)
     A.probe_timeout = getattr(args, "probe_timeout", 15)
@@ -1498,6 +1878,22 @@ def main():
     A.log_client2_only = getattr(args, "client2", False) if args.verb == "logs" else False
     A.log_client3_only = getattr(args, "client3", False) if args.verb == "logs" else False
     A.log_lines = getattr(args, "lines", 40)
+    gate = A.client2_checkpoint_gate_dir
+    if gate:
+        if not gate.is_absolute() or ".." in gate.parts or os.path.lexists(gate) or not gate.parent.is_dir():
+            parser.error("checkpoint gate requires a new absolute directory path with an existing parent")
+        attach_pid = os.environ.get("SIMSONLINE_CLIENT_ATTACH_PID", "")
+        if attach_pid.isdecimal() and int(attach_pid) > 0:
+            parser.error("checkpoint gate requires a cold client2 launch")
+        if A.build:
+            parser.error("prebuild the checkpoint-capable client before starting a gated launch")
+        client_args = _build_client_args(A, 2, CLIENT2_BRIDGECTL, A.client2_wineprefix)
+        if "--client-world-from-server" not in client_args:
+            parser.error("checkpoint gate requires SIMSONLINE_WORLD_FROM_SERVER=1 and a client2 Saves directory")
+        try:
+            require_checkpoint_gate_controller(client_args)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
     if args.no_fork_ok:
         os.environ["SIMSONLINE_NO_FORK_OK"] = "1"
 
@@ -2163,7 +2559,10 @@ def _build_server_args(args, attach_pid=None):
         pid = attach_pid if attach_pid is not None else resolve_server_ts3_pid_for_reattach()
         if not pid:
             raise SystemExit("--front-door requires an identifiable, already-running server TS3W PID")
-        return [binary, "--pid", str(pid), "--serve", "--public", args.endpoint]
+        command = [binary, "--pid", str(pid), "--serve", "--public", args.endpoint]
+        if args.save_explicit:
+            command += ["--save", args.save]
+        return command
     build_arg = [] if args.build else ["--no-build"]
     exe = slot_binary("server", args)
     cmd_args = ["run", "--project", "DedicatedServer"] + build_arg + ["-c", "Debug", "--",
@@ -2198,6 +2597,10 @@ def _build_client_args(args, player_id=1, bridgectl=CLIENT_BRIDGECTL, wineprefix
         cmd_args += ["--claim-sim", str(args.claim_sim)]
     elif player_id > 1 and getattr(args, f"claim_sim{player_id}", 0):
         cmd_args += ["--claim-sim", str(getattr(args, f"claim_sim{player_id}"))]
+    if player_id == 2 and getattr(args, "client2_checkpoint_gate_dir", None):
+        cmd_args += ["--client2-checkpoint-gate-dir", str(args.client2_checkpoint_gate_dir)]
+        if args.client2_checkpoint_gate_timeout_s != 120:
+            cmd_args += ["--client2-checkpoint-gate-timeout-s", str(args.client2_checkpoint_gate_timeout_s)]
     cmd_args += ["--client-save", args.save,
         "--client-host-timeout", str(args.host_timeout),
         "--client-bridgectl-listen", bridgectl,
@@ -2210,6 +2613,9 @@ def _build_client_args(args, player_id=1, bridgectl=CLIENT_BRIDGECTL, wineprefix
     cmd_args += ["--client-ts3", args.ts3_path]
     if plat.is_linux and wineprefix:
         cmd_args += ["--client-ts3-wineprefix", wineprefix]
+        if (player_id == 2 and getattr(args, "client2_checkpoint_gate_dir", None)
+                and os.environ.get("SIMSONLINE_WORLD_FROM_SERVER") == "1" and os.environ.get("SIMSONLINE_CLIENT_SAVES_DIR")):
+            cmd_args += ["--client-world-from-server", "--client-saves-dir", os.environ["SIMSONLINE_CLIENT_SAVES_DIR"]]
     else:
         box = client_box(args, player_id)
         if box:
@@ -2232,6 +2638,78 @@ def _build_client_args(args, player_id=1, bridgectl=CLIENT_BRIDGECTL, wineprefix
     if args.bridge_trace:
         cmd_args += ["--bridge-trace", "--bridge-record", files["bridge_log"]]
     return [exe] + cmd_args[cmd_args.index("--") + 1:] if exe else ["dotnet"] + cmd_args
+
+
+# The server game's render quality, pinned low before every launch (2026-11-18). Nobody watches the server's window,
+# and the game writes Options.ini back at exit, so a value set from inside the game or by hand does not stay: the file
+# is rewritten here before the game starts. --keep-server-quality leaves the file alone.
+SERVER_QUALITY_OPTIONS = (("simquality", "1"), ("texturequality", "1"))
+
+
+def server_options_ini(plat=None):
+    """The server profile's Options.ini. The server game runs unboxed: on Windows it uses this user's Documents (the
+    same folder quick_loop.py's REAL names; SIMSONLINE_REAL_PROFILE overrides it); under Wine its prefix (~/.sims3)
+    has Documents linked to ~/Documents, so the same relative path from $HOME."""
+    plat = plat or Platform()
+    profile = os.environ.get("SIMSONLINE_REAL_PROFILE") or os.path.join(
+        getattr(plat, "home_dir", None) or "", "Documents", "Electronic Arts", "The Sims 3")
+    return os.path.join(profile, "Options.ini")
+
+
+def pin_options(text, pins=SERVER_QUALITY_OPTIONS):
+    """(new text, changed keys) with each `key = value` line of pins set. A key the file lacks is added at the end in
+    the file's own style (the game writes `key = value`, a blank line after each, CRLF)."""
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(newline)
+    changed = []
+    for key, value in pins:
+        pattern = re.compile(r"^\s*" + re.escape(key) + r"\s*=\s*(.*?)\s*$", re.IGNORECASE)
+        found = False
+        for i, line in enumerate(lines):
+            m = pattern.match(line)
+            if m:
+                found = True
+                if m.group(1) != value:
+                    lines[i] = f"{key} = {value}"
+                    changed.append(key)
+        if not found:
+            while lines and lines[-1] == "":
+                lines.pop()
+            lines += ["", f"{key} = {value}", "", ""]
+            changed.append(key)
+    if not changed:
+        return text, []
+    out = newline.join(lines)
+    if not out.endswith(newline):
+        out += newline
+    return out, changed
+
+
+def pin_server_quality(args, plat=None):
+    """Set SERVER_QUALITY_OPTIONS in the server's Options.ini before its game starts. A missing file is left missing
+    (the game writes its defaults on the first run; the next launch pins them). Returns a one-line status."""
+    if getattr(args, "keep_server_quality", False):
+        return "server quality: left as is (--keep-server-quality)"
+    path = server_options_ini(plat)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return f"server quality: no Options.ini at {path} (the game writes one on its first run)"
+    except OSError as e:
+        return f"server quality: cannot read {path}: {e}"
+    text = raw.decode("utf-8", errors="surrogateescape")
+    new, changed = pin_options(text)
+    if not changed:
+        return "server quality: already " + ", ".join(f"{k}={v}" for k, v in SERVER_QUALITY_OPTIONS)
+    tmp = path + ".stackctl-tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(new.encode("utf-8", errors="surrogateescape"))
+        os.replace(tmp, path)
+    except OSError as e:
+        return f"server quality: cannot write {path}: {e}"
+    return "server quality: set " + ", ".join(f"{k}={v}" for k, v in SERVER_QUALITY_OPTIONS if k in changed)
 
 
 def launch_server(args):
@@ -2260,6 +2738,7 @@ def launch_server(args):
             pass
     if cmd_args is None:
         cmd_args = _build_server_args(args)
+    cprint(pin_server_quality(args, plat))  # before the controller starts the game, which rewrites the file at exit
     _launch_procs["server"] = launch_controller(cmd_args, "server", SERVER_LOG, REPO)
     if args.json_mode:
         _emit_event("launched", "launching", "server", None)
@@ -2292,6 +2771,8 @@ def launch_client(args, player_id=1, skip_orphan_kill=False):
     # its bridgectl isn't accepting, it's a zombie — kill it before launching.
     stop_zombie_client_controller(plat, player_id)
     if test_listener(bridgectl):
+        if player_id == 2 and getattr(args, "client2_checkpoint_gate_dir", None):
+            raise SystemExit("checkpoint gate requires a fresh client2 launch; its bridge is already listening")
         cprint(f"{files['role']} already running")
         return
     warn_client_env(player_id)
@@ -2791,6 +3272,81 @@ def minimize_server_ts3():
 
 # ─── Wave 3: Agent Verbs + JSON Output ───────────────────────────────────────
 
+def require_checkpoint_gate_controller(client_args):
+    """An older controller ignores unknown switches and would join without holding."""
+    dll = (Path(REPO) / "SimsOnline.Client/bin/Debug/net8.0/SimsOnline.Client.dll"
+           if client_args[0] == "dotnet" else Path(client_args[0]).with_name("SimsOnline.Client.dll"))
+    if "checkpoint-join-held".encode("utf-16-le") not in dll.read_bytes():
+        raise ValueError(f"client lacks checkpoint hold support: rebuild or refresh the selected slot ({dll})")
+
+
+def read_checkpoint_hold(directory):
+    held = json.loads((directory / "held.json").read_text(encoding="utf-8"))
+    if (not isinstance(held, dict) or held.get("playerId") != 2
+            or not re.fullmatch("[0-9a-f]{32}", str(held.get("token")))
+            or any(type(held.get(key)) is not int or held[key] <= 0 for key in ("pid", "gamePid"))
+            or not isinstance(held.get("checkpoint"), str) or not held["checkpoint"].strip()
+            or type(held.get("timeoutSeconds")) is not int or not 1 <= held["timeoutSeconds"] <= 600):
+        raise ValueError("invalid client2 held.json")
+    if not UUID(str(held.get("requestWorldId"))).int:
+        raise ValueError("invalid checkpoint requestWorldId")
+    return held
+
+
+def cmd_release_client2_checkpoint(directory, token):
+    """Publish only the exact receipt's single-use marker. The client records the outcome."""
+    try:
+        if not directory.is_absolute() or ".." in directory.parts or not re.fullmatch("[0-9a-f]{32}", token):
+            raise ValueError("an absolute gate path and a 32-character lowercase hexadecimal token are required")
+        held = read_checkpoint_hold(directory)
+        if held["token"] != token:
+            raise ValueError("token does not match held.json")
+        if os.path.lexists(directory / "outcome.json"):
+            raise ValueError("the hold already finished; see outcome.json")
+        # .NET emits up to seven fractional digits. Python 3.10 accepts exactly three or six.
+        stamp = re.sub(r"\.(\d{1,7})(?=[+-])", lambda m: "." + m[1][:6].ljust(6, "0"),
+                       str(held.get("heldAtUtc")).replace("Z", "+00:00"))
+        held_at = datetime.fromisoformat(stamp)
+        if held_at.utcoffset() is None:
+            raise ValueError("missing timezone in heldAtUtc")
+        age = (datetime.now(timezone.utc) - held_at).total_seconds()
+        if age < 0 or age >= held["timeoutSeconds"]:
+            raise ValueError("hold is outside its release window")
+        if not _pid_alive(held["pid"]):
+            raise ValueError("the controller that published held.json has exited")
+        if not _pid_alive(held["gamePid"]):
+            raise ValueError("the native game recorded in held.json has exited")
+        (directory / ("release-" + token)).touch(exist_ok=False)
+    except (ValueError, OSError, OverflowError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    print(json.dumps({"ok": True, "releaseRequested": token, "pid": held["pid"]}))
+    return 0
+
+
+def wait_client2_checkpoint_release(directory, deadline, process):
+    """Gate boot readiness on the controller's correlated, atomic receipts for both transports."""
+    while time.monotonic() < deadline:
+        try:
+            outcome = json.loads((directory / "outcome.json").read_text(encoding="utf-8"))
+            held = read_checkpoint_hold(directory)
+            if (not isinstance(outcome, dict) or outcome.get("token") != held["token"]
+                    or outcome.get("outcome") != "released"):
+                raise ValueError(f"client2 checkpoint hold did not release: {outcome}")
+            return 0
+        except FileNotFoundError:
+            pass  # The cold boot may still be fetching/loading its save or waiting for release.
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return 2
+        if process is not None and process.poll() is not None:
+            print(json.dumps({"ok": False, "error": "client2 exited before checkpoint release"}))
+            return 2
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    print(json.dumps({"ok": False, "error": "no released client2 checkpoint receipt within the boot timeout"}))
+    return 1
+
+
 def cmd_launch(verb, args, plat):
     """Detached launch only — returns immediately with pid + log info."""
     # Map launch-* verbs to their operator-verb equivalents (all --detached)
@@ -2915,6 +3471,14 @@ def cmd_boot(verb, args, plat):
     boot_files = client_files(int(verb[-1]) if verb in ("boot-client2", "boot-client3") else 1)
     args.require_client = require_client or args.require_client
 
+    if verb == "boot-client2" and getattr(args, "client2_checkpoint_gate_dir", None):
+        deadline = time.monotonic() + args.timeout
+        result = wait_client2_checkpoint_release(args.client2_checkpoint_gate_dir, deadline,
+                                                 _launch_procs.get("client2"))
+        if result:
+            return result
+        args = copy.copy(args)
+        args.timeout = max(0, deadline - time.monotonic())
     if _front_door_enabled(args):
         return _wait_front_door_ready(args, boot_files["bridgectl"])
     # Wait for server first (it must be ready before client matters)
@@ -3195,6 +3759,28 @@ def run_script_tests():
             assert_true(launch.call_args.args[1].front_door)
             assert_eq("cli.exe", launch.call_args.args[1].front_door_bin)
     test("FrontDoor.EnvRequiresExactOptInAndCliWins", front_door_env)
+
+    def front_door_explicit_boot_save():
+        import tempfile
+        from unittest.mock import patch
+        checkpoint = "Separate checkpoint.sims3"
+        for name in ("Disposable town.sims3", DEFAULT_SAVE):
+            with patch.dict(os.environ, {"SIMSONLINE_CHECKPOINT_SAVE": checkpoint}), \
+                 patch.object(sys, "argv", ["stackctl.py", "launch-server", "--front-door", "--save", name,
+                                           "--front-door-bin", "front-door.exe"]), \
+                 patch(__name__ + ".launch_fork_census", return_value={"state": "fork"}), \
+                 patch.object(fork_census, "write_evidence"), patch(__name__ + ".sync_ts3_pid_files"), \
+                 patch(__name__ + ".cmd_launch", return_value=0) as launch:
+                assert_eq(0, main())
+                with patch(__name__ + ".os.path.isfile", return_value=True):
+                    command = _build_server_args(launch.call_args.args[1], 123)
+                assert_eq(name, command[command.index("--save") + 1])
+                with tempfile.TemporaryDirectory() as tmp, patch("subprocess.Popen") as create, \
+                     patch(__name__ + ".resolve_windows_desktop", return_value=None):
+                    launch_controller(command, "server", os.path.join(tmp, "server.log"), tmp)
+                    assert_eq(checkpoint, create.call_args.kwargs["env"]["SIMSONLINE_CHECKPOINT_SAVE"])
+                    assert_false("--checkpoint-save" in command)
+    test("FrontDoor.ExplicitBootSaveAndIndependentCheckpoint", front_door_explicit_boot_save)
 
     def front_door_process_isolation():
         from types import SimpleNamespace
@@ -3747,6 +4333,15 @@ def run_script_tests():
                     "--client-save without --client-ts3 makes the client refuse to start, even at the default path.")
         assert_eq(CONTROLLER_DEFAULT_TS3_PATH, command[command.index("--client-ts3") + 1])
     test("ClientArgs.AlwaysForwardTs3PathWithSave", t14)
+
+    def t15():
+        from unittest.mock import patch
+        with patch.dict(os.environ, {}, clear=True):
+            assert_eq(DEFAULT_WINDOWS_DESKTOP, resolve_windows_desktop(None, "exebox-QIOSG6H3XW3ED5ONJOIESGC3KJ"))
+            assert_eq(None, resolve_windows_desktop(None, "Default"))
+            assert_eq(None, resolve_windows_desktop("inherit", "exebox-ABC"))
+            assert_eq(r"WinSta0\Default", resolve_windows_desktop("Default", "Default"))
+    test("WindowsDesktop.ResolvesNonDefaultAndExplicitOverride", t15)
 
     print(f"RESULT total={total} failed={failed}")
     return total, failed

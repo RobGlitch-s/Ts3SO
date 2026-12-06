@@ -48,6 +48,7 @@ is a literal "-" (BridgeAdminListener.HandleRequestAsync). No other token is esc
 argument is a null or an empty id list (`SET_SIM_SCOPE|<id>|-|-`) crosses as `SET_SIM_SCOPE \\- \\-`.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -76,6 +77,8 @@ def _powershell_argv(script: str, *script_args: str) -> list[str]:
     """Resolve pwsh (Linux/macOS) or powershell (Windows) for make-*.ps1 helpers."""
     exe = shutil.which("pwsh") or shutil.which("powershell")
     if not exe:
+        if script == MAKE_PROBE and sys.platform.startswith("linux"):
+            sys.exit("Linux probe compile requires Mono mcs, Wine with Wine Mono, or pwsh on PATH")
         sys.exit("probe compile requires pwsh or powershell on PATH")
     return [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", script, *script_args]
@@ -241,53 +244,96 @@ def derive_type_name(source_path: str) -> str | None:
 PROBE_CACHE = Path(__file__).resolve().parent.parent / ".omo" / "cache" / "probe-dlls.json"
 
 
+def _probe_stamp(source: str) -> str:
+    from check_mod_runtime import ENGINE, RUNTIME
+    import probe_compiler
+    refs = probe_compiler.reference_dir(Path(REPO_ROOT))
+    digest = hashlib.sha256()
+    require_game_runtime = bool(os.environ.get("SIMSONLINE_GAME_ASSEMBLIES")) or any(
+        (refs / (name + ".dll")).is_file() for name in RUNTIME)
+    digest.update(b"game-runtime" if require_game_runtime else b"legacy-desktop")
+    inputs = [Path(source), Path(MAKE_PROBE), Path(MAKE_PROBE).with_name("find-csc.ps1")]
+    if compiler := probe_compiler.linux_compiler():
+        digest.update(os.fsencode("\0".join(compiler)))
+        inputs.extend([Path(probe_compiler.__file__), Path(MAKE_PROBE).with_name("check_mod_runtime.py"),
+                       Path(compiler[-1])])
+    for path in inputs:
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    # Contents distinguish desktop-only caches from builds checked against this exact game runtime.
+    for name in RUNTIME + ENGINE:
+        path = refs / (name + ".dll")
+        digest.update(hashlib.sha256(path.read_bytes()).digest() if path.is_file() else b"missing\0")
+    return digest.hexdigest()[:16]
+
+
+def _read_probe_cache() -> dict:
+    try:
+        cache = json.loads(PROBE_CACHE.read_text(encoding="utf-8"))
+        return cache if isinstance(cache, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def cached_probe(source: str) -> str:
-    """The probe built from this exact source (and make-probe.ps1): stamped with their hash, compiled once, reused.
+    """The probe built from this exact source, compiler scripts and runtime references.
     The same source then gives the same bytes and assembly name, so the mod loads it into the game once and reruns it
     (LoadAndRun reuses a loaded probe; .NET 2 never unloads one). A random stamp per call loaded about 100 new
     assemblies a scenario suite into the server's game, which twice crashed in its interpreter on long runs
     (2026-10-14/15)."""
-    import hashlib
-    digest = hashlib.sha1(Path(source).read_bytes() + Path(MAKE_PROBE).read_bytes()).hexdigest()[:8]
-    try:
-        cache = json.loads(PROBE_CACHE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        cache = {}
-    dll = cache.get(digest)
+    digest = _probe_stamp(source)
+    dll = _read_probe_cache().get(digest)
     if dll and os.path.exists(dll):
         return dll
-    dll = compile_probe(source, digest)
-    cache[digest] = dll
-    try:
-        PROBE_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        PROBE_CACHE.write_text(json.dumps(cache, indent=0), encoding="utf-8")
-    except OSError:
-        pass
-    return dll
+    # All game roles can request the same new probe together. Recheck after the first build
+    # finishes and publish the index atomically so unlocked readers can continue using old DLLs.
+    with _file_lock(PROBE_CACHE.with_suffix(".lock"), "probe compile cache"):
+        cache = _read_probe_cache()
+        dll = cache.get(digest)
+        if dll and os.path.exists(dll):
+            return dll
+        dll = compile_probe(source, digest)
+        if _probe_stamp(source) != digest:
+            sys.exit("probe source or build references changed during compilation; retry the probe")
+        cache[digest] = dll
+        temp = PROBE_CACHE.with_suffix(".tmp")
+        try:
+            temp.write_text(json.dumps(cache, indent=0), encoding="utf-8")
+            temp.replace(PROBE_CACHE)
+        except OSError:
+            pass  # The DLL was compiled successfully even if the optional index could not be refreshed.
+        return dll
 
 
 def compile_probe(source: str, stamp: str) -> str:
-    """Run make-probe.ps1; return the built DLL path (its final .dll stdout line)."""
+    """Build a scratch probe and return the compiled DLL path."""
     if not os.path.exists(source):
         sys.exit(f"probe source not found: {source}")
     import stack_claim
     refusal = stack_claim.quiet_refusal()  # another session's quiet window: SIMSONLINE_QUIET_OK=1 compiles anyway
     if refusal:
         sys.exit(refusal)
+    import probe_compiler
+    compiler = probe_compiler.linux_compiler()
+    if compiler:
+        args, dll = probe_compiler.compile_args(compiler, Path(source), stamp, Path(REPO_ROOT))
+    else:
+        args, dll = _powershell_argv(MAKE_PROBE, source, "-Stamp", stamp), None
     # -NonInteractive: a parameter-binding failure must ERROR, never prompt on stdin (a dead
     # pipe under capture_output) and hang. timeout: a compile should be seconds — fail fast.
     try:
-        proc = subprocess.run(
-            _powershell_argv(MAKE_PROBE, source, "-Stamp", stamp),
-            capture_output=True, text=True, timeout=120)
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
-        sys.exit("probe compile timed out after 120s (make-probe.ps1 hung — check it manually)")
-    out = (proc.stdout or "").strip().splitlines()
-    dll = next((ln.strip() for ln in reversed(out) if ln.strip().lower().endswith(".dll")), None)
+        sys.exit(f"probe compile timed out after 120s ({args[0]})")
+    if dll is None:
+        out = (proc.stdout or "").strip().splitlines()
+        dll = next((ln.strip() for ln in reversed(out) if ln.strip().lower().endswith(".dll")), None)
     if proc.returncode != 0 or not dll or not os.path.exists(dll):
         sys.stderr.write(proc.stdout or "")
         sys.stderr.write(proc.stderr or "")
         sys.exit(f"probe compile failed (exit {proc.returncode})")
+    for line in (proc.stderr or "").splitlines():
+        if line.startswith("Probe runtime unchecked:"):
+            print(line, file=sys.stderr)
     return dll
 
 
@@ -342,17 +388,12 @@ def chunk_upload(sock: socket.socket, dll_path: str, label: str) -> "str | None"
     return blob_id
 
 
-class blob_lock:
-    """One upload-and-use of the mod's blob slot at a time per game, across processes. The mod keeps one last-uploaded
-    blob and DIAG_RUN runs that one, so two probes uploading at once ran each other's assembly ("type not found:
-    SimActProbe [asm=CameraFocusSimProbe_...]", a scenario's step racing the motion watch's camera focus, 2026-10-15)."""
+class _file_lock:
+    """Bounded process lock. The OS releases it if its owner exits, including during a restart."""
 
-    def __init__(self, sock: socket.socket, wait_s: float = 180.0):
-        try:
-            port = sock.getpeername()[1]
-        except OSError:
-            port = 0
-        self.path = Path(__file__).resolve().parent.parent / ".omo" / "run" / f"blob-{port}.lock"
+    def __init__(self, path: Path, label: str, wait_s: float = 180.0):
+        self.path = path
+        self.label = label
         self.wait_s = wait_s
         self.fd = None
 
@@ -372,7 +413,8 @@ class blob_lock:
                 return self
             except OSError:
                 if time.monotonic() > deadline:
-                    raise SystemExit(f"blob slot busy for {self.wait_s:.0f}s ({self.path})") from None
+                    os.close(self.fd)
+                    raise SystemExit(f"{self.label} busy for {self.wait_s:.0f}s ({self.path})") from None
                 time.sleep(0.1)
 
     def __exit__(self, *exc):
@@ -387,6 +429,15 @@ class blob_lock:
         finally:
             os.close(self.fd)
         return False
+
+
+def blob_lock(sock: socket.socket, wait_s: float = 180.0):
+    """One upload-and-use of the mod's shared blob slot at a time per game."""
+    try:
+        port = sock.getpeername()[1]
+    except OSError:
+        port = 0
+    return _file_lock(Path(REPO_ROOT) / ".omo" / "run" / f"blob-{port}.lock", "blob slot", wait_s)
 
 
 def upload_and_run(sock: socket.socket, source: str, type_name: str,

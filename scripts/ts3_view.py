@@ -172,6 +172,7 @@ import argparse
 import ctypes
 import ctypes.wintypes as wt
 import json
+import os
 import subprocess
 import sys
 import time
@@ -340,13 +341,33 @@ def label_windows(found: list[tuple[int, int, str]], games: dict[str, dict], sid
     return labelled
 
 
+_DESKTOP_ENUMERATE_ACCESS = 0x0041  # DESKTOP_READOBJECTS | DESKTOP_ENUMERATE
+
+
+def _candidate_desktops(explicit: str | None = None) -> list[str]:
+    """Desktop names on WinSta0 to search beyond the caller's own desktop (e.g. exebox-* -> Default)."""
+    raw = explicit if explicit is not None else os.environ.get("SIMSONLINE_WINDOWS_DESKTOP")
+    names: list[str] = []
+    if raw and raw.strip() and raw.strip().lower() not in ("0", "inherit"):
+        leaf = raw.strip().split("\\")[-1]
+        if leaf and leaf not in names:
+            names.append(leaf)
+    if "Default" not in names:
+        names.append("Default")
+    return names
+
+
 def windows() -> dict[str, int]:
     """{'server': hwnd, 'client': hwnd}: the visible TS3 windows of the server and the paired client game."""
     user32 = _user32()
     found: list[tuple[int, int, str]] = []
+    seen_hwnds: set[int] = set()
+    cb_type = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(ctypes.c_bool, wt.HWND, wt.LPARAM)
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+    @cb_type
     def collect(hwnd, _):
+        if hwnd in seen_hwnds:
+            return True
         n = user32.GetWindowTextLengthW(hwnd)
         if n and user32.IsWindowVisible(hwnd):
             buf = ctypes.create_unicode_buffer(n + 1)
@@ -354,20 +375,46 @@ def windows() -> dict[str, int]:
             if "The Sims" in buf.value and "3" in buf.value:
                 pid = wt.DWORD()
                 user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                seen_hwnds.add(hwnd)
                 found.append((hwnd, pid.value, buf.value))
         return True
 
     user32.EnumWindows(collect, 0)
-    sys.path.insert(0, str(ROOT / "scripts"))
+    open_desktop = getattr(user32, "OpenDesktopW", None)
+    enum_desktop = getattr(user32, "EnumDesktopWindows", None)
+    close_desktop = getattr(user32, "CloseDesktop", None)
+    if not found and open_desktop and enum_desktop and close_desktop:
+        if hasattr(ctypes, "_FuncPtr") and isinstance(open_desktop, ctypes._FuncPtr):
+            open_desktop.argtypes = [wt.LPCWSTR, wt.DWORD, wt.BOOL, wt.DWORD]
+            open_desktop.restype = wt.HANDLE
+            enum_desktop.argtypes = [wt.HANDLE, cb_type, wt.LPARAM]
+            enum_desktop.restype = wt.BOOL
+            close_desktop.argtypes = [wt.HANDLE]
+            close_desktop.restype = wt.BOOL
+        # stackctl spawns TS3 on WinSta0\Default when callers run on an isolated desktop (e.g. exebox-*).
+        for desktop in _candidate_desktops():
+            hdesk = open_desktop(desktop, 0, False, _DESKTOP_ENUMERATE_ACCESS)
+            if not hdesk:
+                continue
+            try:
+                enum_desktop(hdesk, collect, 0)
+            finally:
+                close_desktop(hdesk)
+    return label_windows(found, _live_games(), client_side())
+
+
+def _live_games() -> dict[str, dict]:
+    """Best-effort running game PIDs from crash_catch, returning {} when excluded (public mirror) or unreadable."""
     try:
-        import crash_catch
-    except ImportError:
-        crash_catch = _MirrorProcFallback
-    try:
-        games = crash_catch.live_games()
-    except Exception:  # no run folder, an unreadable state file: the title rule
-        games = {}
-    return label_windows(found, games, client_side())
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import crash_catch
+        except ImportError:
+            crash_catch = _MirrorProcFallback
+
+        return crash_catch.live_games()
+    except Exception:
+        return {}
 
 
 class _BMI(ctypes.Structure):

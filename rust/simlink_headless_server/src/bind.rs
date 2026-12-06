@@ -211,7 +211,7 @@ pub fn unrecognized_args(args: &[String]) -> Vec<String> {
             }
             continue;
         }
-        if ["--serve", "--resident", "--fake-driver", "--bind-only", "--attach-ts3w", "--codec-stdio", "--enable-admin", "--trace-stdio"].contains(&arg.as_str()) {
+        if ["--serve", "--resident", "--fake-driver", "--static-bootstrap", "--bind-only", "--attach-ts3w", "--codec-stdio", "--enable-admin", "--trace-stdio", "--entity-baseline"].contains(&arg.as_str()) {
             continue;
         }
         if ["--pid", "--connections", "--scorecard-dir", "--admin", "--resync-warn-ticks",

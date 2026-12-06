@@ -135,6 +135,13 @@ Write-Host "  dll sha256=$dllSha"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "  presentation module built"
 
+# The game's Mono is a TRIMMED 2.0 profile; the host's csc compiles against the full one. Everything the built DLLs take
+# from the framework must exist in the game's own runtime, or the interpreter dies natively on the first call (0.2.9:
+# System.Diagnostics.Stopwatch took both games down on entering build mode).
+Write-Host "  checking framework references against the game's runtime..."
+& pwsh -NoProfile -File (Join-Path $PSScriptRoot "check-mod-runtime-api.ps1") -Quiet
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 Write-Host "step 2/4: package..."
 & (Join-Path $ModRoot "package-server-host-mod.ps1")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

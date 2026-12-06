@@ -78,9 +78,13 @@ namespace SimsOnlineServerHost
         /// <summary> Phase 2a inbound: mod consumes a ctl-published bulk slot after BULK_REF probe-upload.</summary>
         public static bool TryConsumeCtlBulk(int slotIndex, int expectedLength, uint expectedCrc32, out byte[] payload)
         {
+            return TryConsumeCtlBulk(slotIndex, expectedLength, expectedCrc32, null, out payload);
+        }
+
+        public static bool TryConsumeCtlBulk(int slotIndex, int expectedLength, uint expectedCrc32, string expectedCorrelation, out byte[] payload)
+        {
             payload = null;
-            if (!BridgeMemoryBuffer.MultiSlotEnabled || slotIndex < 0 || slotIndex >= BridgeSharedRegionLayout.BulkSlotCount
-                || expectedLength <= 0 || expectedLength > BridgeSharedRegionLayout.BulkSlotPayloadMax)
+            if (!BridgeMemoryBuffer.MultiSlotEnabled || slotIndex < 0 || slotIndex >= BridgeSharedRegionLayout.BulkSlotCount)
             {
                 return false;
             }
@@ -92,10 +96,29 @@ namespace SimsOnlineServerHost
                 return false;
             }
 
+            if (expectedCorrelation != null)
+            {
+                // Replay refs use the controller's 32-digit "N" representation. Validate
+                // before conversion: the legacy probe writer tolerates missing hex digits.
+                if (expectedCorrelation.Length != 32) return false;
+                for (int i = 0; i < expectedCorrelation.Length; i++)
+                {
+                    char c = expectedCorrelation[i];
+                    if (!(c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f')) return false;
+                }
+                byte[] expected = CorrelationIdToBytes(expectedCorrelation);
+                for (int i = 0; i < expected.Length; i++)
+                {
+                    if (BridgeMemoryBuffer.Region[byteOffset + CorrelationIdOffset + i] != expected[i]) return false;
+                }
+            }
+
             int totalLength = ReadInt32(byteOffset + TotalLengthOffset);
             uint crc32 = ReadUInt32(byteOffset + CrcOffset);
-            if (totalLength != expectedLength || crc32 != expectedCrc32)
+            int maxLength = expectedCorrelation == null ? BridgeSharedRegionLayout.BulkSlotPayloadMax : ReplayBatchGroup.ExtendedMaxPayloadBytes;
+            if (expectedLength <= 0 || expectedLength > maxLength || totalLength != expectedLength || crc32 != expectedCrc32)
             {
+                if (expectedCorrelation != null) WriteUInt64(byteOffset + StateOffset, BridgeSharedRegionLayout.BulkStateEmpty);
                 return false;
             }
 
@@ -104,10 +127,13 @@ namespace SimsOnlineServerHost
             if (BridgeCrc32.Compute(payload) != expectedCrc32)
             {
                 payload = null;
+                if (expectedCorrelation != null) WriteUInt64(byteOffset + StateOffset, BridgeSharedRegionLayout.BulkStateEmpty);
                 return false;
             }
 
-            WriteUInt64(byteOffset + StateOffset, BridgeSharedRegionLayout.BulkStateCtlConsumed);
+            // A replay publisher returns the slot to the shared pool for host snapshots as well.
+            WriteUInt64(byteOffset + StateOffset, expectedCorrelation == null
+                ? BridgeSharedRegionLayout.BulkStateCtlConsumed : BridgeSharedRegionLayout.BulkStateEmpty);
             return true;
         }
 

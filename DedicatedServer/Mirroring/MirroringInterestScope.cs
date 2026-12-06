@@ -11,6 +11,9 @@ namespace SimsOnline.DedicatedServer.Mirroring;
 /// </summary>
 public static class MirroringInterestScope
 {
+    // TS3 assigns the same lot id to roads and uncontained terrain across town.
+    internal const ulong WorldLotId = ulong.MaxValue;
+
     /// <summary>
     /// Tier-2 (on interest lot, unclaimed) Sims mirror only while
     /// <c>InteractionQueue.Count &gt; 0</c> — the same signal as the dormancy probe

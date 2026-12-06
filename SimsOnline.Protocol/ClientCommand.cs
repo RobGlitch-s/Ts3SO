@@ -24,6 +24,7 @@ namespace SimsOnline.DedicatedServer.Protocol;
 [JsonDerivedType(typeof(SaveGame), "save_game")]
 [JsonDerivedType(typeof(AckSnapshot), "ack_snapshot")]
 [JsonDerivedType(typeof(SubmitLotExport), "submit_lot_export")]
+[JsonDerivedType(typeof(RequestEntityBaseline), "request_entity_baseline")]
 public abstract record ClientCommand(Guid CommandId, int PlayerId)
 {
     public string? SentryTrace { get; set; }
@@ -113,6 +114,13 @@ public abstract record ClientCommand(Guid CommandId, int PlayerId)
     /// Carries the snapshot's simulation tick (monotonic per player; stale acks are ignored).
     /// </summary>
     public sealed record AckSnapshot(Guid CommandId, int PlayerId, long Tick)
+        : ClientCommand(CommandId, PlayerId);
+
+    /// <summary>
+    /// Public wire v2: ask the front door to resend one entity's baseline (its current full state). Encodes as
+    /// CMD|corr|RequestEntityBaseline|cmd|player|entity. The C# server rejects it (entity_baseline_unsupported).
+    /// </summary>
+    public sealed record RequestEntityBaseline(Guid CommandId, int PlayerId, ulong EntityObjectId)
         : ClientCommand(CommandId, PlayerId);
 
     /// <summary>

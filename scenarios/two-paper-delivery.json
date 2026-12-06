@@ -5,10 +5,10 @@
     2
   ],
   "steps": [
-    "probe:server:scratch/PaperboyTriggerProbe.cs",
-    "probe:2:scratch/PaperboyTriggerProbe.cs",
+    "probe:server:scenarios/probes/PaperboyTriggerProbe.cs",
+    "probe:2:scenarios/probes/PaperboyTriggerProbe.cs",
     "objectdiff:2:--types Newspaper --radius 40 --wait-new Newspaper:300 --settle 30",
-    "probe:2:scratch/PaperboyTriggerHeldProbe.cs"
+    "probe:2:scenarios/probes/PaperboyTriggerHeldProbe.cs"
   ],
   "after": [
     "sims:Jennifer Pablo"

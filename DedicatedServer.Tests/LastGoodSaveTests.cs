@@ -90,6 +90,90 @@ internal static partial class Program
         Assert(LastGoodSave.DbpfProblem("plain text"u8) == null, "A file that is not DBPF is not checked.");
     }
 
+    // A DBPF file the game wrote over an earlier one: the index in the middle, records before and after it.
+    private static byte[] FakeDbpfWithIndexInTheMiddle(int recordsBefore, int recordsAfter, int recordBytes)
+    {
+        int records = recordsBefore + recordsAfter;
+        int indexSize = 4 + 32 * records;
+        int indexStart = 0x60 + recordsBefore * recordBytes;
+        byte[] data = new byte[indexStart + indexSize + recordsAfter * recordBytes];
+        "DBPF"u8.CopyTo(data);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(4), 2);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(0x24), (uint)records);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(0x2C), (uint)indexSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(0x40), (uint)indexStart);
+        for (int i = 0; i < records; i++)
+        {
+            int offset = i < recordsBefore
+                ? 0x60 + i * recordBytes
+                : indexStart + indexSize + (i - recordsBefore) * recordBytes;
+            Span<byte> entry = data.AsSpan(indexStart + 4 + 32 * i, 32);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry[16..], (uint)offset);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry[20..], (uint)recordBytes | 0x80000000);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry[24..], (uint)recordBytes);
+            data.AsSpan(offset, recordBytes).Fill(9);
+        }
+
+        return data;
+    }
+
+    [Test("LastGoodSave.ADbpfFileWithRecordsAfterItsIndexIsWhole")]
+    private static void LastGoodSaveADbpfFileWithRecordsAfterItsIndexIsWhole()
+    {
+        // run 20261205-074503: TravelDB.package, 17 records before the index and 36 after, called not whole
+        byte[] rewritten = FakeDbpfWithIndexInTheMiddle(17, 36, 512);
+        Assert(LastGoodSave.DbpfProblem(rewritten) == null,
+            "A file whose records all lie inside it is whole wherever its index is: " + LastGoodSave.DbpfProblem(rewritten));
+
+        List<WorldSaveFile> save = FakeSaveFiles();
+        save[3] = save[3] with { Data = rewritten };
+        Assert(LastGoodSave.Problem(save) == null, "A save with such a TravelDB.package is whole.");
+
+        string? cut = LastGoodSave.DbpfProblem(rewritten.AsSpan(0, rewritten.Length - 100));
+        Assert(cut != null && cut.StartsWith("DBPF record 52 ends at", StringComparison.Ordinal),
+            "The same file cut short loses the end of its last record and is not whole: " + cut);
+
+        string? cutInIndex = LastGoodSave.DbpfProblem(rewritten.AsSpan(0, 0x60 + 17 * 512 + 40));
+        Assert(cutInIndex != null && cutInIndex.StartsWith("DBPF index ends at", StringComparison.Ordinal),
+            "Cut inside its index it is not whole: " + cutInIndex);
+    }
+
+    [Test("HostRollback.AClientChecksItsOwnSavesFolderNotTheServers")]
+    private static void HostRollbackAClientChecksItsOwnSavesFolderNotTheServers()
+    {
+        string serverSaves = NewSavesDirectory();
+        string clientSaves = NewSavesDirectory();
+        try
+        {
+            Assert(HeadlessSims3Host.BootSaveRoots(clientSaves).SequenceEqual(new[] { clientSaves }),
+                "A host with a client saves folder looks for its save there only.");
+            Assert(!HeadlessSims3Host.BootSaveRoots(null).Contains(clientSaves) && HeadlessSims3Host.BootSaveRoots(" ").Count > 0,
+                "A host without one uses the server's roots.");
+
+            // The server's checkpoint is not whole and has a good last good copy: what a boot check restores.
+            string serverCheckpoint = Path.Combine(serverSaves, "Town-checkpoint.sims3");
+            List<WorldSaveFile> good = FakeSaveFiles();
+            WriteSaveFolder(serverCheckpoint, good);
+            LastGoodSave.Keep(serverCheckpoint, new WorldSave("Town-checkpoint.sims3", good), DateTimeOffset.UtcNow);
+            List<WorldSaveFile> cut = FakeSaveFiles(8);
+            cut[2] = cut[2] with { Data = cut[2].Data[..^100] };
+            Directory.Delete(serverCheckpoint, recursive: true);
+            WriteSaveFolder(serverCheckpoint, cut);
+            WriteSaveFolder(Path.Combine(clientSaves, "Town-checkpoint.sims3"), FakeSaveFiles(8));
+
+            HeadlessSims3Host.CheckBootSaveIn("Town-checkpoint.sims3", HeadlessSims3Host.BootSaveRoots(clientSaves));
+
+            Assert(Directory.GetDirectories(serverSaves, "*.broken-*").Length == 0
+                && File.ReadAllBytes(Path.Combine(serverCheckpoint, "Sunset Valley_0x0859db3c.nhd")).SequenceEqual(cut[2].Data),
+                "A client's boot check must leave the server's checkpoint of the same name as it is.");
+        }
+        finally
+        {
+            Directory.Delete(serverSaves, recursive: true);
+            Directory.Delete(clientSaves, recursive: true);
+        }
+    }
+
     [Test("LastGoodSave.KeepWritesManifestAndReplacesTheCopy")]
     private static void LastGoodSaveKeepWritesManifestAndReplacesTheCopy()
     {

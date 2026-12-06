@@ -14,7 +14,7 @@ client_pick, object_diff, persist_cycle, ts3_view and others), read from the sou
 a new one is checked without being registered. Each placeholder gets a sample by its context: inside a string literal
 a name, before a numeric suffix (__RADIUS__f, __ID__uL) a number, as a bool, int or float constant false, 0 or 1;
 SAMPLES gives the few with no such context (a Vector3, an expression). The compile goes through bridgectl.compile_probe
-(make-probe.ps1: csc 2.0 against refs/sims3, as a live probe builds) and the DLL is deleted after. An error line names
+(the live probe's compiler and references) and the DLL is deleted after. An error line names
 the module line it came from. A compile is a build: another session's quiet window refuses it (scripts/stack_claim.py;
 --force overrides). Exit 0 when everything compiled, 1 when one failed or a placeholder has no sample, 3 in a quiet
 window. The mod_edit_check hook runs the same checks on an edited module: every template filled, a changed one
@@ -104,7 +104,7 @@ def fill(template: Template) -> tuple[str, list[str]]:
 
 
 def compile_source(path: Path) -> tuple[bool, list[tuple[int, int, str]], str]:
-    """(compiled, csc errors as (line, column, text), other failure text) through bridgectl.compile_probe."""
+    """(compiled, csc errors as (line, column, text), other diagnostics) through bridgectl.compile_probe."""
     sys.path.insert(0, str(SCRIPTS))
     import bridgectl
     err = io.StringIO()
@@ -117,7 +117,7 @@ def compile_source(path: Path) -> tuple[bool, list[tuple[int, int, str]], str]:
                   if (m := CSC_ERROR.search(line))]
         return False, errors, "" if errors else (str(stop.code or "") + " " + err.getvalue().strip()[-300:]).strip()
     Path(dll).unlink(missing_ok=True)
-    return True, [], ""
+    return True, [], err.getvalue().strip()
 
 
 def check_template(template: Template, render_only: bool = False, out: Path = OUT) -> tuple[bool, str]:
@@ -131,7 +131,7 @@ def check_template(template: Template, render_only: bool = False, out: Path = OU
     path.write_text(text, encoding="utf-8")
     ok, errors, other = compile_source(path)
     if ok:
-        return True, "compiled"
+        return True, other or "compiled"
     if errors:
         return False, "; ".join(f"{template.module}.py:{template.line + line - 1} (probe {line},{col}): {text}"
                                 for line, col, text in errors[:3])
@@ -141,7 +141,7 @@ def check_template(template: Template, render_only: bool = False, out: Path = OU
 def check_file(path: Path) -> tuple[bool, str]:
     ok, errors, other = compile_source(path)
     if ok:
-        return True, "compiled"
+        return True, other or "compiled"
     return False, "; ".join(f"{path.name}({line},{col}): {text}" for line, col, text in errors[:3]) or other
 
 

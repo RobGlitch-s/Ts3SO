@@ -12,21 +12,23 @@ namespace SimsOnlineServerHost
     // ride in series m that stalled and then moved 26.6 m in half a second (motion 162506) had no long frame on
     // either side.
     //
-    // Server: ahead of the first line it rings after the clock has moved on (stamp.every-ms, 0 = off by default;
-    // when > 0, e.g. 5 ms: once a tick that has lines), the recorder rings a clock line, Ck|<utc ms>|<SimClock ticks>.
-    // Every line up to the next Ck happened at that time, to within the tick.
+    // Server: ahead of the first line it rings after the clock has moved on (stamp.every-ms, 5 ms: once a tick that
+    // has lines), the recorder rings a clock line, Ck|<utc ms>|<SimClock ticks>. Every line up to the next Ck happened
+    // at that time, to within the tick.
     //
     // Client: each Ck gives one sample of (arrival time - stamp), which is the clocks' offset plus that line's
     // transit. The smallest sample over the last 20 to 30 s is taken as the offset (the fastest transit seen), so a
     // line's effective arrival is stamp + offset: when it would have arrived had nothing delayed it. With
     // playout.stamped 1 the line delay and the playout buffer use that time instead of the real arrival, so what a
-    // client shows is the server's own spacing a hold later. With playout.stamped 0 (the default) nothing a client
-    // shows changes and only the numbers are kept: how late lines arrive beyond the fastest transit.
+    // client shows is the server's own spacing a hold later (the default since 2026-11-16). With playout.stamped 0
+    // nothing a client shows changes and only the numbers are kept: how late lines arrive beyond the fastest transit.
     //
     // One machine or two: only differences between this client's own clock readings and the stamps are used, never
     // the two clocks compared directly.
     //
-    // The hold (playout.adapt, 0 by default, only with playout.stamped 1). A pose shown a fixed hold after its stamp
+    // The hold (playout.adapt, 0 by default since 2026-11-16: with the game-tick clock below the hold is fixed, at
+    // playout.hold-ms, because the adaptive hold climbed during a bunched spell and the delay then moved inside one
+    // ride; 1 turns the adaptive hold on, only with playout.stamped 1). A pose shown a fixed hold after its stamp
     // has to have arrived by then. With the hold at 120 ms a pose more than 120 ms late was shown as a stall and then
     // a jump (the A/B on boot claude-stage0c: equal to arrival-time playout on a quiet machine, worse under load, car
     // delay band 154 / 118 ms against 56 / 57 ms). So the hold follows what is measured: the lateness 98 of 100 stamps
@@ -34,7 +36,8 @@ namespace SimsOnlineServerHost
     // under playout.hold-ms and never more than playout.adapt-max-ms over it (200). It rises at 250 ms a second and
     // falls at 20 ms a second, so what is shown slows or quickens a little instead of jumping.
     //
-    // The server's game ticks (playout.sim-ticks, 0 by default). The stamp is the server's
+    // The server's game ticks (playout.sim-ticks, 1 by default since 2026-11-16: 16 passes of 16 valid
+    // two-lots-travel-stability rides on two boots, series g and h, with it and a fixed hold of 200 ms). The stamp is the server's
     // wall clock, and the server's game does not run its ticks evenly on it: a frame runs none, one, two or three.
     // On boot claude-series1 a tick ran a median of 25 to 38 ms and up to 97 ms after its place on an even clock, in
     // every ride (the relay's history, 33.3 ms a tick). A car at 1 m a tick then stood still for a frame and moved
@@ -48,8 +51,9 @@ namespace SimsOnlineServerHost
     // stamps are used as they are. The lateness the hold follows then includes how late the server ran the tick, so
     // the hold covers it. Whole milliseconds, in integers (a double in this game keeps single precision).
     //
-    // stamp.per-tick (server, 0 by default): two ticks run within 5 ms shared one clock line, so the second tick's
-    // poses carried the first tick's time. With the tunable at 1 a clock line is also rung whenever the tick changed.
+    // stamp.per-tick (server, 1 by default since 2026-11-16): two ticks run within 5 ms shared one clock line, so the
+    // second tick's poses carried the first tick's time. With the tunable at 1 a clock line is also rung whenever the
+    // tick changed.
     internal static class LineClock
     {
         private const long BucketMs = 10000;
@@ -204,7 +208,24 @@ namespace SimsOnlineServerHost
             get { return DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond; }
         }
 
-        // Server: the clock line to ring before the next line, or null when off or the last one is recent enough.
+        // Server: a clock line by itself when none was rung for HeartbeatMs, so the stream's time moves on while
+        // nothing else is recorded. A client can then tell "nothing happened on the server" (stamps keep coming) from
+        // "the stream is late or stalled" (they do not), which a gap in arrivals alone cannot say.
+        internal const long HeartbeatMs = 250;
+
+        internal static string ServerHeartbeat()
+        {
+            long since = NowMs - sServerLastMs;
+            return since >= 0 && since < HeartbeatMs ? null : ServerStamp();
+        }
+
+        // Client: the newest clock line read, in the server's milliseconds (0: none yet). The stream's own time.
+        internal static long StreamMs
+        {
+            get { return sCurrentStampMs; }
+        }
+
+        // Server: the clock line to ring before the next line, or null when the last one is recent enough.
         internal static string ServerStamp()
         {
             long now = NowMs;
@@ -229,8 +250,8 @@ namespace SimsOnlineServerHost
                 return null;
             }
 
-            sPerTick = Tunables.Get("stamp.per-tick", 0.0) >= 1.0;
-            double every = Tunables.Get("stamp.every-ms", 0.0);
+            sPerTick = Tunables.Get("stamp.per-tick", 1.0) >= 1.0;
+            double every = Tunables.Get("stamp.every-ms", 5.0);
             if (every <= 0.0)
             {
                 return null;
@@ -261,6 +282,7 @@ namespace SimsOnlineServerHost
             }
             catch (Exception)
             {
+                SwallowedErrors.Note();
                 return 0L;
             }
         }
@@ -312,7 +334,7 @@ namespace SimsOnlineServerHost
             sTickPullSumMs += pull;
             if (pull > sTickPullMaxMs) sTickPullMaxMs = pull;
             if (pull > 33) sTickPullOver33++;
-            if (Tunables.Get("playout.sim-ticks", 0.0) < 1.0)
+            if (Tunables.Get("playout.sim-ticks", 1.0) < 1.0)
             {
                 return stamp;
             }
@@ -324,7 +346,7 @@ namespace SimsOnlineServerHost
         // True when the lines' own times are used for playout (playout.stamped 1 and an offset is known).
         internal static bool Stamped
         {
-            get { return sHasOffset && Tunables.Get("playout.stamped", 0.0) >= 1.0; }
+            get { return sHasOffset && Tunables.Get("playout.stamped", 1.0) >= 1.0; }
         }
 
         // Client: a clock line was read at nowMs. A stamp met a second time, or an older one, is ignored.
@@ -371,6 +393,7 @@ namespace SimsOnlineServerHost
             }
             catch (Exception)
             {
+                SwallowedErrors.Note();
                 gcCount = -1;
             }
 
