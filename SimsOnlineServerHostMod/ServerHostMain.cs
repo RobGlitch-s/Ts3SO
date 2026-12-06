@@ -616,6 +616,8 @@ namespace SimsOnlineServerHost
             d["MP_DRAG_APPLY"] = HandleMpDragApply;          // dragging objects: move / clone the object another game's player dropped
             d["MP_DRAG_TEST"] = HandleMpDragTest;            // test: move an object like a drop and journal it
             d["MP_DRAG_STATE"] = HandleMpDragState;          // dragging objects: hooks and counters
+            d["MP_LOT_NEAR"] = HandleMpLotNear;              // lot reconcile: the objects around a Sim of mine (props first), as drag entries
+            d["MP_RECONCILE"] = HandleMpReconcile;           // lot reconcile: move/clone one of those entries here (move only for furniture)
             d["MP_BURGLAR"] = HandleMpBurglar;               // random events: 1 = this game rolls burglaries for its family, 0 = it does not                   // family funds online: a household's funds
             d["MP_FUNDS_ADD"] = HandleMpFundsAdd;            // family funds online: apply another game's difference
             d["MP_BUILD_DIAG"] = HandleMpBuildDiag;          // diagnosis: why a mode switch does not happen
@@ -20093,6 +20095,135 @@ namespace SimsOnlineServerHost
                 + ";seq=" + sDragSeq.ToString(c) + ";applied=" + sDragApplied.ToString(c) + ";cloned=" + sDragCloned.ToString(c) + ";missed=" + sDragMissed.ToString(c)));
         }
 
+        // --- Lot reconcile (incremental) ---------------------------------------------------------------------------------
+        // A full lot import (build/buy mode) fixes plates, trays and moved things because it re-creates every object, but
+        // it freezes the game for seconds. This asks only for what is around a Sim of mine while it acts (MP_LOT_NEAR:
+        // props first - what sits on a slot of another object, or is a cooking/food object - then the rest, as the same
+        // entries the hand-tool drag uses) and the other games make theirs match (MP_RECONCILE: move the nearest object
+        // of that type, clone a missing prop from its catalog key; furniture is only moved, never cloned).
+        private static bool LotNearSkips(string type)
+        {
+            return type.IndexOf("Door", StringComparison.Ordinal) >= 0 || type.IndexOf("Window", StringComparison.Ordinal) >= 0
+                || type.IndexOf("Stair", StringComparison.Ordinal) >= 0 || type.IndexOf("Fence", StringComparison.Ordinal) >= 0
+                || type.IndexOf("Ladder", StringComparison.Ordinal) >= 0 || type.IndexOf("Marker", StringComparison.Ordinal) >= 0
+                || type.IndexOf("Terrain", StringComparison.Ordinal) >= 0 || type.IndexOf("Shell", StringComparison.Ordinal) >= 0
+                || type.IndexOf("Plant", StringComparison.Ordinal) >= 0 || type.IndexOf("Vehicle", StringComparison.Ordinal) >= 0;
+        }
+
+        private static string LotNearEntry(GameObject obj, string place, bool prop)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            ResourceKey key = obj.GetResourceKey();
+            Vector3 pos = obj.Position;
+            Vector3 fwd = obj.ForwardVector;
+            string p = pos.x.ToString("0.###", c) + "," + pos.y.ToString("0.###", c) + "," + pos.z.ToString("0.###", c);
+            return BridgeCodec.EncodeText(obj.GetType().FullName) + "," + key.InstanceId.ToString(c) + "," + key.TypeId.ToString(c) + "," + key.GroupId.ToString(c)
+                + ",1," + p + "," + p
+                + "," + fwd.x.ToString("0.###", c) + "," + fwd.y.ToString("0.###", c) + "," + fwd.z.ToString("0.###", c)
+                + "," + place + "," + (prop ? "c" : "m");
+        }
+
+        // MP_LOT_NEAR|corr|descId|radius -> "n=N|entry;entry;..." (about 3 KB at most; props are listed first)
+        private static void HandleMpLotNear(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            try
+            {
+                SimDescription sd = SimDescription.Find(ulong.Parse(command.Parts[2], c));
+                Sim sim = sd == null ? null : sd.CreatedSim;
+                if (sim == null || sim.HasBeenDestroyed || !sim.InWorld)
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "n=0|"));
+                    return;
+                }
+
+                float radius = command.Parts.Length > 3 ? float.Parse(command.Parts[3], c) : 5f;
+                List<string> props = new List<string>();
+                List<string> rest = new List<string>();
+                foreach (GameObject obj in Sims3.Gameplay.Queries.GetObjects<GameObject>(sim.Position, radius))
+                {
+                    if (obj == null || obj.HasBeenDestroyed || obj is Sim || obj is Lot || !obj.InWorld)
+                    {
+                        continue;
+                    }
+
+                    string type = obj.GetType().FullName;
+                    if (LotNearSkips(type))
+                    {
+                        continue;
+                    }
+
+                    string place = DragPlace(obj);
+                    bool parented = !place.StartsWith("-,", StringComparison.Ordinal);
+                    bool prop = parented || type.IndexOf("CookingObjects", StringComparison.Ordinal) >= 0 || type.IndexOf("Food", StringComparison.Ordinal) >= 0;
+                    (prop ? props : rest).Add(LotNearEntry(obj, place, prop));
+                }
+
+                StringBuilder text = new StringBuilder();
+                int n = 0;
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    List<string> list = pass == 0 ? props : rest;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        if (text.Length + list[i].Length + 1 > 3000)
+                        {
+                            break;
+                        }
+
+                        text.Append(list[i]).Append(';');
+                        n++;
+                    }
+                }
+
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "n=" + n.ToString(c) + "|" + text.ToString()));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_LOT_NEAR: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
+
+        private static int sReconcileMoved, sReconcileCloned, sReconcileSkipped;
+
+        // MP_RECONCILE|corr|entry (a MP_LOT_NEAR entry: the drag entry plus "c"/"m") -> done=already|moved|cloned|skipped|missed
+        private static void HandleMpReconcile(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            try
+            {
+                string[] f = command.Parts[2].Split(',');
+                if (f.Length < 20)
+                {
+                    SendLine(BridgeCodec.Error(command.CorrelationId, "MP_RECONCILE: entry too short"));
+                    return;
+                }
+
+                string type = BridgeCodec.DecodeText(f[0]);
+                Vector3 pos = new Vector3(float.Parse(f[8], c), float.Parse(f[9], c), float.Parse(f[10], c));
+                bool mayClone = f[19] == "c";
+                if (!mayClone && DragFind(type, pos, 0.6f, true) == null)
+                {
+                    sReconcileSkipped++;
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=skipped;why=furniture-not-here"));
+                    return;
+                }
+
+                BridgeCommand apply = new BridgeCommand();
+                apply.Name = "MP_DRAG_APPLY";
+                apply.CorrelationId = command.CorrelationId;
+                apply.Parts = new string[] { "MP_DRAG_APPLY", command.CorrelationId, string.Join(",", f, 0, 19) };
+                int movedBefore = sDragApplied, clonedBefore = sDragCloned;
+                HandleMpDragApply(apply);
+                sReconcileMoved += sDragApplied - movedBefore;
+                sReconcileCloned += sDragCloned - clonedBefore;
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_RECONCILE: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
+
         // --- Random events: one roller per household, and the lot is re-sent after a burglary ----------------------------
         // The game rolls a burglary only for the lot of the SELECTED Sim's household (Burglar.CheckForBurglarSpawn), so a
         // family played by one player already rolls in one game. A family shared by two players rolled in both: the app
@@ -22227,6 +22358,28 @@ namespace SimsOnlineServerHost
             public InteractionInstance Instance;
             public string Type;
             public bool Started;
+            public string Target;      // "TypeName@objectId" of what the interaction is on ("-" = none)
+            public int StartTick;      // when it began to run (ms), for the duration in the journal
+        }
+
+        // The target of an interaction as one token without ':' or ';' (the journal is split on them).
+        private static string LifeTargetText(InteractionInstance instance)
+        {
+            try
+            {
+                if (instance == null || instance.Target == null)
+                {
+                    return "-";
+                }
+
+                GameObject go = instance.Target as GameObject;
+                return instance.Target.GetType().Name + "@" + (go == null ? "0" : go.ObjectId.Value.ToString(CultureInfo.InvariantCulture));
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return "?";
+            }
         }
 
         private static readonly Dictionary<ulong, Dictionary<ulong, LifeTrack>> sLifeTracks = new Dictionary<ulong, Dictionary<ulong, LifeTrack>>();
@@ -22234,10 +22387,12 @@ namespace SimsOnlineServerHost
         private static int sLifeFirstSeq = 1;
         private static int sLifeNextTick;
 
-        private static void LifeNote(ulong desc, string kind, ulong interactionId, string type, bool cancelled)
+        // seq:desc:Q|S|E:id:type:cancelled:target:ms  (target and ms were added after the first six; readers keep the six first)
+        private static void LifeNote(ulong desc, string kind, ulong interactionId, string type, bool cancelled, string target, int ms)
         {
             sLifeJournal.Add((sLifeFirstSeq + sLifeJournal.Count).ToString(CultureInfo.InvariantCulture) + ":" + desc.ToString(CultureInfo.InvariantCulture)
-                + ":" + kind + ":" + interactionId.ToString(CultureInfo.InvariantCulture) + ":" + type + ":" + (cancelled ? "1" : "0"));
+                + ":" + kind + ":" + interactionId.ToString(CultureInfo.InvariantCulture) + ":" + type + ":" + (cancelled ? "1" : "0")
+                + ":" + target + ":" + ms.ToString(CultureInfo.InvariantCulture));
             if (sLifeJournal.Count > 400)
             {
                 sLifeJournal.RemoveRange(0, 100);
@@ -22305,14 +22460,16 @@ namespace SimsOnlineServerHost
                             track = new LifeTrack();
                             track.Instance = instance;
                             track.Type = instance.InteractionDefinition.GetType().FullName;
+                            track.Target = LifeTargetText(instance);
                             tracks[id] = track;
-                            LifeNote(desc, "Q", id, track.Type, false);
+                            LifeNote(desc, "Q", id, track.Type, false, track.Target, 0);
                         }
 
                         if (!track.Started && current != null && current.Id == id)
                         {
                             track.Started = true;
-                            LifeNote(desc, "S", id, track.Type, false);
+                            track.StartTick = System.Environment.TickCount;
+                            LifeNote(desc, "S", id, track.Type, false, track.Target, 0);
                         }
                     }
 
@@ -22345,7 +22502,7 @@ namespace SimsOnlineServerHost
                                 SwallowedErrors.Note();
                             }
 
-                            LifeNote(desc, "E", gone[i], track.Type, cancelled);
+                            LifeNote(desc, "E", gone[i], track.Type, cancelled, track.Target ?? "-", track.Started ? System.Environment.TickCount - track.StartTick : 0);
                             tracks.Remove(gone[i]);
                         }
                     }

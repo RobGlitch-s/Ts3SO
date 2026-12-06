@@ -397,6 +397,9 @@ public sealed class RelayServer : IDisposable
                     case "baby":
                     case "babyname":
                     case "life":
+                    case "tp":
+                    case "recon":
+                    case "reconreq":
                     case "needs":
                     case "skills":
                     case "weather":
