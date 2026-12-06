@@ -400,6 +400,7 @@ public sealed class RelayServer : IDisposable
                     case "needs":
                     case "skills":
                     case "weather":
+                    case "drag":
                     case "fire":
                     case "fireout":
                     case "chat":

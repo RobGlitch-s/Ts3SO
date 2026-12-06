@@ -612,6 +612,10 @@ namespace SimsOnlineServerHost
             d["MP_FUNDS"] = HandleMpFunds; 
             d["MP_WEATHER"] = HandleMpWeather;               // weather online: season, weather, intensity, temperature of this game
             d["MP_WEATHER_SET"] = HandleMpWeatherSet;        // weather online: force the leader's weather here
+            d["MP_DRAGS"] = HandleMpDrags;                   // dragging objects: the journal of drops after a number
+            d["MP_DRAG_APPLY"] = HandleMpDragApply;          // dragging objects: move / clone the object another game's player dropped
+            d["MP_DRAG_TEST"] = HandleMpDragTest;            // test: move an object like a drop and journal it
+            d["MP_DRAG_STATE"] = HandleMpDragState;          // dragging objects: hooks and counters
             d["MP_BURGLAR"] = HandleMpBurglar;               // random events: 1 = this game rolls burglaries for its family, 0 = it does not                   // family funds online: a household's funds
             d["MP_FUNDS_ADD"] = HandleMpFundsAdd;            // family funds online: apply another game's difference
             d["MP_BUILD_DIAG"] = HandleMpBuildDiag;          // diagnosis: why a mode switch does not happen
@@ -19826,6 +19830,269 @@ namespace SimsOnlineServerHost
             }
         }
 
+        // --- Dragging objects in live mode ---------------------------------------------------------------------------------
+        // The player grabs an object with the hand tool (live mode) and drops it somewhere else. The game tells us
+        // (World.OnHandToolPickupCallback / OnHandToolEditCallback): the pick-up gives the old place, the drop the new one.
+        // Each drop goes into a journal the app reads (MP_DRAGS); the other games take it with MP_DRAG_APPLY: the object
+        // of the same type at the OLD place is moved to the new one (ids differ between games, so type + place pairs
+        // them), and an object this game does not have is cloned from its catalog key.
+        private static bool sDragHooked;
+        private static long sDragSeq;
+        private static int sDragEvents, sDragPickups, sDragApplied, sDragCloned, sDragMissed;
+        private static readonly Dictionary<ulong, Vector3> sDragFrom = new Dictionary<ulong, Vector3>();
+        private static readonly List<string> sDragJournal = new List<string>();
+
+        private static void HookDragEvents()
+        {
+            if (sDragHooked)
+            {
+                return;
+            }
+
+            sDragHooked = true;
+            World.OnHandToolPickupCallback = (World.HandToolEventHandler)Delegate.Combine(World.OnHandToolPickupCallback, new World.HandToolEventHandler(MpOnHandToolPickup));
+            World.OnHandToolEditCallback = (World.HandToolEventHandler)Delegate.Combine(World.OnHandToolEditCallback, new World.HandToolEventHandler(MpOnHandToolEdit));
+        }
+
+        private static void MpOnHandToolPickup(object sender, World.HandToolEventArgs args)
+        {
+            try
+            {
+                GameObject obj = args.ObjectId.ObjectFromId<GameObject>();
+                if (obj == null || obj is Sim)
+                {
+                    return;
+                }
+
+                sDragPickups++;
+                sDragFrom[args.ObjectId.Value] = obj.Position;
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        private static void MpOnHandToolEdit(object sender, World.HandToolEventArgs args)
+        {
+            try
+            {
+                World.HandToolEditEventArgs edit = args as World.HandToolEditEventArgs;
+                ulong id = args.ObjectId.Value;
+                Vector3 old;
+                bool hasOld = sDragFrom.TryGetValue(id, out old);
+                sDragFrom.Remove(id);
+                if (edit == null || (int)edit.EditType != 0)
+                {
+                    return; // cancelled or sold
+                }
+
+                GameObject obj = args.ObjectId.ObjectFromId<GameObject>();
+                if (obj != null && !(obj is Sim) && !(obj is Lot))
+                {
+                    sDragEvents++;
+                    RecordDrag(obj, hasOld, old);
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        private static string DragPlace(GameObject obj)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            string parentType = "-";
+            Vector3 pp = new Vector3(0f, 0f, 0f);
+            uint slot = 0;
+            ObjectGuid parent = Slots.GetParentId(obj.ObjectId);
+            GameObject parentObj = parent.IsValid ? parent.ObjectFromId<GameObject>() : null;
+            if (parentObj != null && !(parentObj is Sim))
+            {
+                bool bone = false;
+                slot = (uint)Slots.GetParentSlot(obj.ObjectId, ref bone);
+                parentType = BridgeCodec.EncodeText(parentObj.GetType().FullName);
+                pp = parentObj.Position;
+            }
+
+            return parentType + "," + pp.x.ToString("0.###", c) + "," + pp.y.ToString("0.###", c) + "," + pp.z.ToString("0.###", c) + "," + slot.ToString(c);
+        }
+
+        // Entry: type,ki,kt,kg,hasOld,ox,oy,oz,nx,ny,nz,fx,fy,fz,ptype,px,py,pz,slot
+        private static void RecordDrag(GameObject obj, bool hasOld, Vector3 old)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            ResourceKey key = obj.GetResourceKey();
+            Vector3 pos = obj.Position;
+            Vector3 fwd = obj.ForwardVector;
+            string entry = BridgeCodec.EncodeText(obj.GetType().FullName) + "," + key.InstanceId.ToString(c) + "," + key.TypeId.ToString(c) + "," + key.GroupId.ToString(c)
+                + "," + (hasOld ? "1" : "0") + "," + old.x.ToString("0.###", c) + "," + old.y.ToString("0.###", c) + "," + old.z.ToString("0.###", c)
+                + "," + pos.x.ToString("0.###", c) + "," + pos.y.ToString("0.###", c) + "," + pos.z.ToString("0.###", c)
+                + "," + fwd.x.ToString("0.###", c) + "," + fwd.y.ToString("0.###", c) + "," + fwd.z.ToString("0.###", c)
+                + "," + DragPlace(obj);
+            sDragSeq++;
+            sDragJournal.Add(sDragSeq.ToString(c) + "," + entry);
+            if (sDragJournal.Count > 200)
+            {
+                sDragJournal.RemoveAt(0);
+            }
+        }
+
+        // MP_DRAGS|corr|afterSeq -> "seq,entry;seq,entry;..." (the journal after that number)
+        private static void HandleMpDrags(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            HookDragEvents();
+            long after = command.Parts.Length > 2 ? long.Parse(command.Parts[2], c) : 0;
+            StringBuilder text = new StringBuilder();
+            for (int i = 0; i < sDragJournal.Count; i++)
+            {
+                string e = sDragJournal[i];
+                if (long.Parse(e.Substring(0, e.IndexOf(',')), c) > after)
+                {
+                    text.Append(e).Append(';');
+                }
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "seq=" + sDragSeq.ToString(c) + "|" + text.ToString()));
+        }
+
+        private static GameObject DragFind(string type, Vector3 at, float radius, bool needMovable)
+        {
+            GameObject best = null;
+            float bestDistance = radius * radius;
+            foreach (GameObject obj in Sims3.Gameplay.Queries.GetObjects<GameObject>(at, radius))
+            {
+                if (obj == null || obj.HasBeenDestroyed || obj is Sim || obj.GetType().FullName != type)
+                {
+                    continue;
+                }
+
+                Vector3 d = obj.Position - at;
+                float distance = d.x * d.x + d.y * d.y + d.z * d.z;
+                if (distance < bestDistance)
+                {
+                    bestDistance = distance;
+                    best = obj;
+                }
+            }
+
+            return best;
+        }
+
+        // MP_DRAG_APPLY|corr|entry (without the sequence number) -> moved / cloned / already / missed
+        private static void HandleMpDragApply(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            try
+            {
+                string[] f = command.Parts[2].Split(',');
+                if (f.Length < 19)
+                {
+                    SendLine(BridgeCodec.Error(command.CorrelationId, "MP_DRAG_APPLY: entry too short"));
+                    return;
+                }
+
+                string type = BridgeCodec.DecodeText(f[0]);
+                ResourceKey key = new ResourceKey(ulong.Parse(f[1], c), uint.Parse(f[2], c), uint.Parse(f[3], c));
+                bool hasOld = f[4] == "1";
+                Vector3 old = new Vector3(float.Parse(f[5], c), float.Parse(f[6], c), float.Parse(f[7], c));
+                Vector3 pos = new Vector3(float.Parse(f[8], c), float.Parse(f[9], c), float.Parse(f[10], c));
+                Vector3 fwd = new Vector3(float.Parse(f[11], c), float.Parse(f[12], c), float.Parse(f[13], c));
+                string parentType = f[14] == "-" ? string.Empty : BridgeCodec.DecodeText(f[14]);
+                Vector3 pp = new Vector3(float.Parse(f[15], c), float.Parse(f[16], c), float.Parse(f[17], c));
+                uint slot = uint.Parse(f[18], c);
+
+                // Already where the player dropped it (a repeat, or this game's own drag)?
+                GameObject there = DragFind(type, pos, 0.05f, false);
+                GameObject obj = hasOld ? DragFind(type, old, 0.6f, true) : null;
+                if (there != null && (obj == null || there.ObjectId.Value == obj.ObjectId.Value))
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=already"));
+                    return;
+                }
+
+                string how = "moved";
+                if (obj == null)
+                {
+                    GameObject copy = GlobalFunctions.CreateObjectOutOfWorld(key) as GameObject;
+                    if (copy == null)
+                    {
+                        sDragMissed++;
+                        SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=missed;why=create-failed"));
+                        return;
+                    }
+
+                    copy.SetPosition(pos);
+                    copy.SetForward(fwd);
+                    copy.AddToWorld();
+                    obj = copy;
+                    how = "cloned";
+                    sDragCloned++;
+                }
+
+                bool attached = false;
+                if (parentType.Length > 0)
+                {
+                    GameObject parent = DragFind(parentType, pp, 0.6f, false);
+                    if (parent != null)
+                    {
+                        attached = ApplyPlacement(obj.ObjectId, parent.ObjectId, slot);
+                    }
+                }
+
+                if (!attached)
+                {
+                    ObjectGuid current = Slots.GetParentId(obj.ObjectId);
+                    if (current.IsValid && current.ObjectFromId<Sim>() == null)
+                    {
+                        Slots.DetachFromSlot(obj.ObjectId);
+                    }
+
+                    obj.SetPosition(pos);
+                    obj.SetForward(fwd);
+                }
+
+                if (how == "moved")
+                {
+                    sDragApplied++;
+                }
+
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=" + how + (parentType.Length > 0 ? (attached ? ";slot=1" : ";slot=0") : string.Empty)));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_DRAG_APPLY: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
+
+        // Test: MP_DRAG_TEST|corr|objectId|dx|dz  moves an object like a drop would and journals it (the real events need a mouse).
+        private static void HandleMpDragTest(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            GameObject obj = new ObjectGuid(ulong.Parse(command.Parts[2], c)).ObjectFromId<GameObject>();
+            if (obj == null)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_DRAG_TEST: object not found"));
+                return;
+            }
+
+            Vector3 old = obj.Position;
+            obj.SetPosition(new Vector3(old.x + float.Parse(command.Parts[3], c), old.y, old.z + float.Parse(command.Parts[4], c)));
+            RecordDrag(obj, true, old);
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "ok=1;seq=" + sDragSeq.ToString(c)));
+        }
+
+        // MP_DRAG_STATE -> hooks and counters
+        private static void HandleMpDragState(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            HookDragEvents();
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "hooked=" + (sDragHooked ? "1" : "0") + ";pickups=" + sDragPickups.ToString(c) + ";drops=" + sDragEvents.ToString(c)
+                + ";seq=" + sDragSeq.ToString(c) + ";applied=" + sDragApplied.ToString(c) + ";cloned=" + sDragCloned.ToString(c) + ";missed=" + sDragMissed.ToString(c)));
+        }
+
         // --- Random events: one roller per household, and the lot is re-sent after a burglary ----------------------------
         // The game rolls a burglary only for the lot of the SELECTED Sim's household (Burglar.CheckForBurglarSpawn), so a
         // family played by one player already rolls in one game. A family shared by two players rolled in both: the app
@@ -19863,6 +20130,7 @@ namespace SimsOnlineServerHost
 
         private static void PollMpRandomEvents()
         {
+            HookDragEvents();
             if (!sPlayerMode)
             {
                 return;

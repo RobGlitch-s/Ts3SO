@@ -849,6 +849,43 @@ public sealed class PlayerLink : IDisposable
         if (ok) { _burglarWanted = want; Trace($"ladrão: {(on ? "este jogo sorteia assaltos da família" : "outro jogador já sorteia os assaltos desta família")} ({rep})"); }
     }
 
+    // ---------------------------------------------------------------- dragging objects (live mode)
+    // The mod journals every object the player drops with the hand tool (old place, new place, catalog key). The app
+    // sends each drop; the other games move the object of the same type at the old place, or clone it if they have none.
+    long _dragSeen;
+    DateTime _lastDragCheck = DateTime.MinValue;
+    int _dragSentCount, _dragAppliedCount, _dragClonedCount, _dragFailedCount;
+
+    async Task SyncDragsAsync()
+    {
+        if (DateTime.UtcNow - _lastDragCheck < TimeSpan.FromMilliseconds(300)) return;
+        _lastDragCheck = DateTime.UtcNow;
+        (bool ok, string rep) = await _admin!.SendAsync("MP_DRAGS " + _dragSeen.ToString(C));
+        if (!ok) return;
+        int bar = rep.IndexOf('|');
+        if (bar < 0 || !rep.StartsWith("seq=") || !long.TryParse(rep[4..bar], out long top)) return;
+        foreach (string item in rep[(bar + 1)..].Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int comma = item.IndexOf(',');
+            if (comma < 0 || !long.TryParse(item[..comma], out long seq) || seq <= _dragSeen) continue;
+            _dragSeen = seq;
+            SendRelay(new JsonObject { ["t"] = "drag", ["e"] = item[(comma + 1)..] });
+            _dragSentCount++;
+            Trace($"objeto arrastado aqui (nº {seq}) → enviado aos outros jogos");
+        }
+        _dragSeen = Math.Max(_dragSeen, top);
+    }
+
+    async Task ApplyDragAsync(JsonObject msg)
+    {
+        string entry = msg["e"]?.GetValue<string>() ?? "";
+        if (entry.Length == 0) return;
+        (bool ok, string rep) = await _admin!.SendAsync("MP_DRAG_APPLY " + entry);
+        if (!ok) { _dragFailedCount++; Trace("objeto arrastado por outro jogador: FALHOU ao aplicar: " + rep); return; }
+        if (rep.Contains("cloned")) _dragClonedCount++; else if (rep.Contains("moved")) _dragAppliedCount++;
+        Trace($"objeto arrastado por outro jogador → {rep}");
+    }
+
     // What the game's save keeps of a Sim's clothes is only a list of KEYS of outfit resources that the game built while
     // the Sim was made (a baby from Genetics.MakeBaby: SimBuilder → cached SimOutfit). In another game those keys point to
     // nothing: the imported baby has no model (not drawn, empty portrait). The outfits travel as recipes like a CAS change.
@@ -907,6 +944,7 @@ public sealed class PlayerLink : IDisposable
             try { SendOwnStatus(); } catch (Exception e) { Trace("erro ao enviar a família: " + e); }
             try { await SyncLifeAsync(); } catch (Exception e) { Trace("erro ao ler o fim das ações: " + e); }
             try { await SyncNeedsAsync(); } catch (Exception e) { Trace("erro ao sincronizar as necessidades: " + e); }
+            try { await SyncDragsAsync(); } catch (Exception e) { Trace("erro ao ler objetos arrastados: " + e); }
             try { await SyncWorldAsync(); } catch (Exception e) { Trace("erro ao sincronizar habilidades/clima/ladrão: " + e); }
             try { await CorrectPuppetsAsync(); } catch (Exception e) { Trace("erro ao corrigir os outros Sims: " + e); }
             if (++round % 4 == 0)
@@ -1849,6 +1887,9 @@ public sealed class PlayerLink : IDisposable
                 break;
             case "life":
                 if (msg["cancel"] is JsonArray lifeCancel) await ApplyCancelAsync(lifeCancel);
+                break;
+            case "drag":
+                await ApplyDragAsync(msg);
                 break;
             case "skills":
                 ReceiveSkills(msg);
