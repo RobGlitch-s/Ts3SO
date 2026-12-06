@@ -586,6 +586,7 @@ pub struct AuthorityWorld {
     pub socials: PairedSocialRegistry,
     pub social_members: BTreeMap<SocialPairId, (SimId, SimId)>,
     pub reservations: Vec<SlotReservation>,
+    pub walk_coordinator: crate::walk_coordination::WalkCoordinator,
     bill_worth: Option<i32>,
     bill_next_tick: Option<u64>,
     /// Card 49 operator telemetry; `DIAG_STATE` reads it, the pump writes it.
@@ -651,6 +652,7 @@ impl AuthorityWorld {
                 socials: PairedSocialRegistry::default(),
                 social_members: BTreeMap::new(),
                 reservations: Vec::new(),
+                walk_coordinator: crate::walk_coordination::WalkCoordinator::new(),
                 bill_worth: None,
                 bill_next_tick: None,
                 diag: DiagTelemetry::default(),
@@ -667,6 +669,7 @@ impl AuthorityWorld {
         -> Result<(), crate::live_navigation::InputError> {
         self.navigation.install(bytes, bindings)?;
         self.private_navigation.cancel_all(crate::private_navigation::Status::Cancelled);
+        self.walk_coordinator.cancel_all(&mut self.slots, self.clock.native_tick_cnt);
         self.recent_cmds.clear();
         self.routes.clear();
         Ok(())
@@ -674,6 +677,7 @@ impl AuthorityWorld {
 
     pub fn invalidate_navigation(&mut self, epoch: u64, live: bool) {
         self.private_navigation.cancel_all(crate::private_navigation::Status::Cancelled);
+        self.walk_coordinator.cancel_all(&mut self.slots, self.clock.native_tick_cnt);
         self.navigation.invalidate(epoch, live);
         self.recent_cmds.clear();
         self.routes.clear();
@@ -682,6 +686,57 @@ impl AuthorityWorld {
     pub fn plan_navigation(&self, request: crate::live_navigation::Request)
         -> Result<crate::live_navigation::PinnedPlan, crate::live_navigation::InputError> {
         self.navigation.plan(request)
+    }
+
+    /// Plan and register a coordinated multi-Sim walk against `self.slots`.
+    pub fn start_coordinated_walk(
+        &mut self,
+        request: crate::live_navigation::Request,
+        current_xyz_mm: [i32; 3],
+    ) -> Result<(crate::live_navigation::PinnedPlan, Vec<crate::walk_coordination::WalkStepEvent>), crate::live_navigation::InputError> {
+        let pinned = self.navigation.plan(request)?;
+        let events = self.walk_coordinator.start_walk(
+            &pinned,
+            current_xyz_mm,
+            &mut self.slots,
+            self.clock.native_tick_cnt,
+        )?;
+        Ok((pinned, events))
+    }
+
+    /// Advance all active coordinated walks by one tick against `self.slots`.
+    pub fn step_coordinated_walks(&mut self) -> Vec<crate::walk_coordination::WalkStepEvent> {
+        self.clock.native_tick_cnt = self.clock.native_tick_cnt.saturating_add(1);
+        self.walk_coordinator
+            .step_tick(&mut self.slots, self.clock.native_tick_cnt)
+    }
+
+    /// Advance coordinated walks until all complete or are blocked by an external slot holder.
+    pub fn step_coordinated_walks_until_idle(
+        &mut self,
+        max_steps: usize,
+    ) -> Vec<crate::walk_coordination::WalkStepEvent> {
+        let (tick, events) = self.walk_coordinator.step_until_idle(
+            &mut self.slots,
+            self.clock.native_tick_cnt,
+            max_steps,
+        );
+        self.clock.native_tick_cnt = tick;
+        events
+    }
+
+    /// Cancel an active coordinated walk for `sim`, freeing any held portal slots.
+    pub fn cancel_coordinated_walk(
+        &mut self,
+        sim: SimId,
+    ) -> Option<Vec<crate::walk_coordination::WalkStepEvent>> {
+        self.walk_coordinator
+            .cancel_walk(sim, &mut self.slots, self.clock.native_tick_cnt)
+    }
+
+    pub fn current_navigation(&self)
+        -> Result<std::sync::Arc<crate::live_navigation::Snapshot>, crate::live_navigation::InputError> {
+        self.navigation.current()
     }
 
     pub fn validate_navigation_offer(&self, plan: &crate::live_navigation::PinnedPlan)
@@ -845,7 +900,7 @@ impl AuthorityWorld {
             self.jazz);
         let pairs: Vec<_> = self.social_members.keys()
             .map(|id| (self.socials.peek(*id), self.socials.is_released(*id))).collect();
-        let text = format!("{}|{:?}|{:?}|{:?}", text, pairs, self.socials.teardowns, self.socials.abort_reason());
+        let text = format!("{}|{:?}|{:?}|{:?}|{:?}", text, pairs, self.socials.teardowns, self.socials.abort_reason(), self.walk_coordinator);
         text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b|
             (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
     }

@@ -14,26 +14,55 @@ namespace SimsOnline.Probes
     {
         private const string TargetIds = "";
 
-        private static Dictionary<uint, bool> Owners(Sim sim, MethodInfo driverOf)
+        // Each owned machine's driver handle, with the layer that owns it (posture name and depth, standing, carry, or the
+        // interaction's type), so a missing owner names its layer (suite 12, run 20261206-092025: "Thornton Wolff:541553423"
+        // gave no layer to look at).
+        private static Dictionary<uint, string> Owners(Sim sim, MethodInfo driverOf)
         {
-            Dictionary<uint, bool> owners = new Dictionary<uint, bool>();
+            Dictionary<uint, string> owners = new Dictionary<uint, string>();
             Posture posture = sim.Posture;
             for (int depth = 0; posture != null && depth < 6; depth++)
             {
                 if (posture.CurrentStateMachine != null && posture.CurrentStateMachine.IsValid)
-                    owners[(uint)driverOf.Invoke(null, new object[] { posture.CurrentStateMachine })] = true;
+                    owners[(uint)driverOf.Invoke(null, new object[] { posture.CurrentStateMachine })] = "posture" + depth + ":" + posture.GetType().Name;
                 posture = posture.PreviousPosture;
             }
             if (sim.Standing != null && sim.Standing.CurrentStateMachine != null && sim.Standing.CurrentStateMachine.IsValid)
-                owners[(uint)driverOf.Invoke(null, new object[] { sim.Standing.CurrentStateMachine })] = true;
+                owners[(uint)driverOf.Invoke(null, new object[] { sim.Standing.CurrentStateMachine })] = "standing";
+            // The recorder keeps a carry machine while the Sim holds it (SacsRecorder.FinishedForHistory, d82014de):
+            // the same owner here, or an idle carry layer reads as a finished driver kept by mistake.
+            if (sim.CarryStateMachine != null && sim.CarryStateMachine.IsValid)
+                owners[(uint)driverOf.Invoke(null, new object[] { sim.CarryStateMachine })] = "carry";
             if (sim.InteractionQueue != null)
                 foreach (InteractionInstance interaction in sim.InteractionQueue.InteractionList)
                     if (interaction != null && interaction.mCurrentStateMachine != null && interaction.mCurrentStateMachine.IsValid)
-                        owners[(uint)driverOf.Invoke(null, new object[] { interaction.mCurrentStateMachine })] = true;
+                        owners[(uint)driverOf.Invoke(null, new object[] { interaction.mCurrentStateMachine })] = "interaction:" + interaction.GetType().Name;
             return owners;
         }
 
+        // The recorder's own reading of a handle, for an example (no '|' or ',' so the probe line stays one field each).
+        private static string Evidence(MethodInfo evidence, uint handle)
+        {
+            string text = (string)evidence.Invoke(null, new object[] { handle });
+            return text.Replace(";", "/").Replace(",", "/").Replace("|", "/");
+        }
+
+        // A reflection miss or a throw reports itself: an exception left the probe's output empty and the run read only
+        // "exit 1" (suite 8, run 20261206-035458: GetMethod("ActorMachines") turned ambiguous with PR 372's overload).
         public static string Run()
+        {
+            try
+            {
+                return Check();
+            }
+            catch (Exception ex)
+            {
+                Exception inner = ex is TargetInvocationException && ex.InnerException != null ? ex.InnerException : ex;
+                return "ok=false;error=" + inner.GetType().Name + ":" + inner.Message;
+            }
+        }
+
+        private static string Check()
         {
             Type recorder = null;
             Type shadow = null;
@@ -51,10 +80,16 @@ namespace SimsOnline.Probes
             int version = (int)shadow.GetProperty("NativeVersion", flags).GetValue(null, null);
             if (version < 16) return "ok=false;native=" + version;
             MethodInfo finished = shadow.GetMethod("HasNoPendingWork", flags);
-            MethodInfo machines = recorder.GetMethod("ActorMachines", flags);
+            // ActorMachines(ulong): the server's rows (PR 372 added an overload for a client's exited copies).
+            MethodInfo machines = recorder.GetMethod("ActorMachines", flags, null, new Type[] { typeof(ulong) }, null);
+            // The recorder's own ownership (owned=1), which also counts a machine whose acquiring interaction still runs
+            // (PR 370: a DJ turntable or a shower loops with nothing pending and is in no posture chain).
+            MethodInfo evidence = recorder.GetMethod("DriverEvidence", flags);
             MethodInfo snapshot = recorder.GetMethod("SnapshotDrivers", flags);
             MethodInfo adopt = host.GetMethod("AdoptTargetDrivers", flags);
             MethodInfo driverOf = host.GetMethod("DriverHandleOf", flags);
+            if (machines == null || evidence == null || finished == null || snapshot == null || adopt == null || driverOf == null)
+                return "ok=false;error=a recorder member is missing";
             int active = 0, owned = 0, excluded = 0, unknown = 0, violations = 0;
             int missingOwned = 0, missingActive = 0, retainedFinished = 0;
             string examples = "";
@@ -75,13 +110,14 @@ namespace SimsOnline.Probes
                 adopt.Invoke(null, new object[] { targets, true });
                 List<uint> selected = (List<uint>)snapshot.Invoke(null, new object[] { targets });
                 List<string> rows = (List<string>)machines.Invoke(null, new object[] { sim.ObjectId.Value });
-                Dictionary<uint, bool> owners = Owners(sim, driverOf);
-                foreach (uint owner in owners.Keys)
-                    if (owner != 0u && !selected.Contains(owner))
+                Dictionary<uint, string> owners = Owners(sim, driverOf);
+                foreach (KeyValuePair<uint, string> owner in owners)
+                    if (owner.Key != 0u && !selected.Contains(owner.Key))
                     {
                         violations++;
                         missingOwned++;
-                        if (missingOwned <= 6) examples += sim.FullName + ":" + owner + ",";
+                        if (missingOwned <= 6)
+                            examples += sim.FullName + ":" + owner.Key + ":" + owner.Value + ":" + Evidence(evidence, owner.Key) + ",";
                     }
                 foreach (string row in rows)
                 {
@@ -90,15 +126,27 @@ namespace SimsOnline.Probes
                     uint handle = uint.Parse(f[0], CultureInfo.InvariantCulture);
                     int state = (int)finished.Invoke(null, new object[] { handle });
                     bool kept = selected.Contains(handle);
-                    if (allOwners.ContainsKey(handle))
+                    bool recorderOwned = ((string)evidence.Invoke(null, new object[] { handle })).Contains(";owned=1;");
+                    if (allOwners.ContainsKey(handle) || recorderOwned)
                     {
                         owned++;
-                        if (!kept) { violations++; missingOwned++; }
+                        if (!kept)
+                        {
+                            violations++;
+                            missingOwned++;
+                            if (missingOwned <= 6)
+                                examples += sim.FullName + ":" + handle + ":row " + f[1] + ":" + Evidence(evidence, handle) + ",";
+                        }
                     }
                     else if (state == 1)
                     {
                         excluded++;
-                        if (kept) { violations++; retainedFinished++; }
+                        if (kept)
+                        {
+                            violations++;
+                            retainedFinished++;
+                            if (retainedFinished <= 6) examples += sim.FullName + ":kept-finished:" + handle + ":" + f[1] + ",";
+                        }
                     }
                     else if (state == 0)
                     {

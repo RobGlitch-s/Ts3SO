@@ -6,10 +6,11 @@
 
 | Archive | Included controller output | Additional files |
 |---|---|---|
-| Windows x64 ZIP | Dedicated server and client | `LICENSE`, `README.md` |
+| Windows x64 ZIP | Dedicated server, client, and Rust headless server | `sims3online_launcher.exe`, `LICENSE`, `README.md` |
+| Standalone Rust headless server ZIP | Rust headless server for Windows x64 | Server documentation, `LICENSE`, `README.md` |
 | Linux x64 tarball | Dedicated server | `LICENSE`, `README.md` |
 
-All three publish steps use `--self-contained false`; the target machine needs the .NET runtime. The workflow hashes each generated archive and writes the checksums in `SHA256SUMS.txt`. It does not package the script mod, game installation, save files, or native sidecar as part of these managed archives.
+Extract the full Windows ZIP and open `sims3online_launcher.exe` from its root. Keep the two controller directories alongside it. The controller builds require the .NET 8 runtime. The workflow hashes each archive into `SHA256SUMS.txt`. The game installation, script mod, and native sidecar remain separate prerequisites.
 
 ## Reproduce the build boundary
 

@@ -16,7 +16,7 @@ namespace SimsOnlineServerHost
     // The menu also reads when the pair last greeted and talked: an acquaintance never greeted gets only the greetings
     // (Sim.NeedsToBeGreeted reads Relationship.WhenLastGreeted, which SocialComponent.StartSocializingWith sets), and one
     // that has not talked for 24 h only the new-conversation socials (SocialComponent.GetAllInteractionsForPieMenu reads
-    // WhenLastTalked). The server sends, from its prop poll, on change and every 10 s:
+    // WhenLastTalked). The server sends, from its prop poll, on change and in a join's resend:
     //   Rl|simA|simB|liking|stc|commodity|commodityValue|perceivedSim|ltr|bits|stateStartedTicks|highestLiking|lastGreetedTicks|lastTalkedTicks[|traitsA|traitsB]
     // The first nine fields are the 2026-10-14 line; a line with only those still reads (HasLtr false). The client sets
     // the long-term fields the engine's own CopyLtr copies, without UpdateLTR (no re-derivation, no state-change effects),

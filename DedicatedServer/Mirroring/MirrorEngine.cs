@@ -49,6 +49,9 @@ public sealed class MirrorEngine
     // _lastMirroredSnapshotSpeed. Self-owned Sims never reach here — MirrorEventFilter.FilterSnapshotSims
     // strips them upstream — so every Sim in a snapshot the engine builds commands for is mirrored.
     private readonly MirrorAutonomyController _autonomy = new();
+    private readonly Dictionary<ulong, ulong> _guardDescriptions = new();
+    private (string World, string Save)? _guardWorld;
+    private long _guardTick;
     private readonly SimAliasTracker _aliases = new();
     private readonly TimeSpan _posturePollInterval;
     // W2: false once the client authority gate enforces on the local TS3 (forked AuthorityHook):
@@ -114,13 +117,53 @@ public sealed class MirrorEngine
         int succeeded = 0;
         int failed = 0;
         List<Exception> errors = new();
+        HashSet<ulong> failedAliases = new();
+        bool requireGuard = serverEvent is (ServerEvent.FullSnapshot or ServerEvent.SnapshotDelta)
+            && _host.SupportsAutonomyBatch && _autonomySuppressionEnabled;
 
         foreach (BridgeCommand command in commands)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (command is BridgeCommand.SuppressAutonomyBatch batch)
+            {
+                int before = errors.Count;
+                var eligible = batch.SimObjectIds.Where(id => !failedAliases.Contains(id)).ToArray();
+                if (eligible.Length == 0) continue;
+                await DispatchSnapshotAutonomyBatchAsync(eligible, errors, cancellationToken);
+                int batchFailures = errors.Count - before;
+                failed += batchFailures;
+                succeeded += eligible.Length - batchFailures;
+                continue;
+            }
+
+            BridgeCommand next = command;
+            if (requireGuard && command is BridgeCommand.ApplyPositions positions)
+            {
+                // A deferred native baseline can outlive its batch. Only submit positions whose
+                // actor has an acknowledged guard so a missing or failed row cannot bypass it.
+                if (positions.Positions.Any(p => failedAliases.Contains(p.SimObjectId) || !_autonomy.BaselineAllowed(p.SimObjectId)))
+                {
+                    var deferred = positions.Positions.Where(p => !failedAliases.Contains(p.SimObjectId) && _autonomy.IsUnavailable(p.SimObjectId)).ToArray();
+                    if (deferred.Length > 0)
+                    {
+                        try { await _host.ApplyGuardedPositionsAsync(deferred, cancellationToken); }
+                        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            errors.Add(ex);
+                            failed++;
+                        }
+                    }
+                    var confirmed = positions.Positions.Where(p => !failedAliases.Contains(p.SimObjectId) && _autonomy.BaselineAllowed(p.SimObjectId)).ToArray();
+                    if (confirmed.Length == 0) continue;
+                    next = positions with { Positions = confirmed };
+                }
+            }
+
             try
             {
-                await DispatchOneAsync(command, cancellationToken);
+                await DispatchOneAsync(next, cancellationToken);
+                if (_host.SupportsAutonomyBatch && serverEvent is ServerEvent.SimAutonomyChanged explicitPolicy)
+                    _autonomy.MarkExplicit(explicitPolicy.SimObjectId);
                 if (command is BridgeCommand.SetGameSpeed setSpeed)
                 {
                     _lastMirroredSnapshotSpeed = setSpeed.Speed;
@@ -132,11 +175,19 @@ public sealed class MirrorEngine
             {
                 throw;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not ReplayAcknowledgementException)
             {
                 failed++;
                 errors.Add(ex);
                 _log?.Invoke($"MirrorEngine: {command.GetType().Name} failed: {ex.Message}");
+                if (requireGuard && command is BridgeCommand.SetSimAliases alias)
+                {
+                    foreach (var item in alias.Aliases)
+                    {
+                        failedAliases.Add(item.ServerObjectId);
+                        _aliases.Forget(item.ServerObjectId);
+                    }
+                }
                 if (command is BridgeCommand.ApplyAutonomy aa
                     && ex.Message.Contains("Sim not found", StringComparison.OrdinalIgnoreCase))
                 {
@@ -155,7 +206,59 @@ public sealed class MirrorEngine
             }
         }
 
-        return new DispatchResult(commands.Count, succeeded, failed, errors);
+        return new DispatchResult(succeeded + failed, succeeded, failed, errors);
+    }
+
+    private async Task DispatchDespawnAsync(BridgeCommand.DespawnSim command, CancellationToken token)
+    {
+        string? result = await _host.DespawnSimAsync(command.SimObjectId, command.SimDescriptionId, token);
+        if (_host.SupportsAutonomyBatch && result?.StartsWith("result=", StringComparison.Ordinal) == true
+            && !result.StartsWith("result=superseded", StringComparison.Ordinal)
+            && (!_guardDescriptions.TryGetValue(command.SimObjectId, out ulong description) || description == command.SimDescriptionId))
+        {
+            _guardDescriptions.Remove(command.SimObjectId);
+            _autonomy.ForgetIncarnation(command.SimObjectId);
+            _aliases.Forget(command.SimObjectId);
+        }
+    }
+
+    private async Task DispatchSnapshotAutonomyBatchAsync(IReadOnlyList<ulong> ids, List<Exception> errors, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<AutonomySuppressionOutcome> outcomes;
+        try
+        {
+            outcomes = await _host.SuppressAutonomyBatchAsync(ids, cancellationToken);
+            if (outcomes.Count != ids.Count) throw new AutonomyBatchUnacknowledgedException("APPLY_AUTONOMY batch reply has the wrong number of results.");
+        }
+        catch (Exception ex) when (ex is not ReplayAcknowledgementException)
+        {
+            if (ex is AutonomyBatchUnacknowledgedException) _autonomy.MarkUnacknowledged(ids);
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (ulong id in ids) RecordFailure(id, ex.Message, ex);
+            return;
+        }
+
+        for (int i = 0; i < ids.Count; i++)
+        {
+            if (outcomes[i] == AutonomySuppressionOutcome.Applied)
+            {
+                _autonomy.MarkConfirmed(ids[i]);
+                continue;
+            }
+            if (outcomes[i] == AutonomySuppressionOutcome.Missing)
+            {
+                _autonomy.MarkAutonomyUnavailable(ids[i]);
+                RecordFailure(ids[i], "Sim not found");
+            }
+            else RecordFailure(ids[i], "native suppression failed");
+        }
+
+        void RecordFailure(ulong id, string reason, Exception? cause = null)
+        {
+            var error = new InvalidOperationException($"APPLY_AUTONOMY rejected for {id}: {reason}", cause);
+            errors.Add(error);
+            _log?.Invoke($"MirrorEngine: ApplyAutonomy failed: {error.Message}");
+        }
     }
 
     /// <summary>
@@ -536,15 +639,41 @@ public sealed class MirrorEngine
 
             if (serverEvent is ServerEvent.SimDespawned despawned)
             {
+                // A requested description can arrive after this instance has left the world.
+                // A replacement instance can share the description and still need the reply.
+                if (_spawnsAwaitingDescription.TryGetValue(despawned.SimDescriptionId, out var pending)
+                    && pending.SimObjectId == despawned.SimObjectId)
+                {
+                    _spawnsAwaitingDescription.Remove(despawned.SimDescriptionId);
+                    _descriptionRequestedAt.Remove(despawned.SimDescriptionId);
+                }
                 // The mod drops the alias with the Sim; a later reuse of the id is sent again.
-                _aliases.Forget(despawned.SimObjectId);
+                if (!_host.SupportsAutonomyBatch) _aliases.Forget(despawned.SimObjectId);
             }
 
-            return EventToBridgeCommandTranslator.Translate(serverEvent);
+            return EventToBridgeCommandTranslator.Translate(serverEvent, _host.MaxBulkReplayBatches);
         }
 
         // W2 Sim identity: aliases go first so every later command in this batch (and the next)
         // resolves Sims the client instantiated under a different ObjectId.
+        if (_host.SupportsAutonomyBatch)
+        {
+            var world = (snapshot.WorldName, snapshot.SaveName);
+            if (_guardWorld != null && (_guardWorld != world || (serverEvent is ServerEvent.FullSnapshot && snapshot.Tick < _guardTick)))
+            {
+                _autonomy.ResetNegotiatedSession();
+                _guardDescriptions.Clear();
+            }
+            _guardWorld = world;
+            _guardTick = snapshot.Tick;
+            foreach (SimSnapshot sim in snapshot.Sims)
+            {
+                if (sim.SimDescriptionId is not ulong description || description == 0) continue;
+                if (_guardDescriptions.TryGetValue(sim.ObjectId, out ulong old) && old != description)
+                    _autonomy.ForgetIncarnation(sim.ObjectId);
+                _guardDescriptions[sim.ObjectId] = description;
+            }
+        }
         List<BridgeCommand> commands = new(_aliases.OnSnapshot(snapshot.Sims, serverEvent is ServerEvent.FullSnapshot));
         if (_lastMirroredSnapshotSpeed != snapshot.Speed
             && (serverEvent is ServerEvent.FullSnapshot || DateTime.UtcNow - _lastSpeedEventUtc > SnapshotSpeedFallbackAfter))
@@ -552,24 +681,14 @@ public sealed class MirrorEngine
             commands.Add(new BridgeCommand.SetGameSpeed(Guid.NewGuid(), snapshot.Speed));
         }
 
-        IReadOnlyList<BridgeCommand> translated = EventToBridgeCommandTranslator.Translate(serverEvent);
-        if (translated.Count > 0)
-        {
-            commands.AddRange(translated);
-        }
-
-        // every Sim in this snapshot is a mirrored Sim (self-owned ones were stripped by
-        // MirrorEventFilter.FilterSnapshotSims before dispatch). Suppress the client's local autonomy
-        // for each on first sight so its local AI stops fighting the authoritative position stream;
-        // first-sight dedupe keeps the per-snapshot cost flat (the mod's APPLY_AUTONOMY is idempotent).
-        if (_autonomySuppressionEnabled)
-        {
-            IReadOnlyList<BridgeCommand> suppress = _autonomy.OnMirroredSnapshotSims(snapshot.Sims);
-            if (suppress.Count > 0)
-            {
-                commands.AddRange(suppress);
-            }
-        }
+        // Aliases and speed are ready. Batched guards acknowledge individual actors before
+        // their position baselines. Older hosts keep the original position-first sequence.
+        bool batch = _host.SupportsAutonomyBatch;
+        IReadOnlyList<BridgeCommand> suppress = _autonomySuppressionEnabled
+            ? _autonomy.OnMirroredSnapshotSims(snapshot.Sims, batch) : Array.Empty<BridgeCommand>();
+        if (batch) commands.AddRange(suppress);
+        commands.AddRange(EventToBridgeCommandTranslator.Translate(serverEvent));
+        if (!batch) commands.AddRange(suppress);
 
         return commands;
     }
@@ -607,7 +726,7 @@ public sealed class MirrorEngine
         }
 
         int failed = 0;
-        foreach (BridgeCommand command in _autonomy.ReleaseAll())
+        foreach (BridgeCommand command in _autonomy.ReleaseAll(_host.SupportsAutonomyBatch))
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
@@ -637,7 +756,7 @@ public sealed class MirrorEngine
     /// </summary>
     public async Task UnsuppressMirroredSimAsync(ulong simObjectId, CancellationToken cancellationToken)
     {
-        BridgeCommand? command = _autonomy.OnSimNoLongerMirrored(simObjectId);
+        BridgeCommand? command = _autonomy.OnSimNoLongerMirrored(simObjectId, _host.SupportsAutonomyBatch);
         if (command == null)
         {
             return;
@@ -692,7 +811,15 @@ public sealed class MirrorEngine
             return;
         }
 
-        if (report != null && !report.Contains("result=spawned", StringComparison.Ordinal) && !report.Contains("result=existed", StringComparison.Ordinal))
+        string result = report?.Split(';', 2)[0].Trim() ?? string.Empty;
+        if (result is "result=spawned" or "result=existed")
+        {
+            // A previous snapshot may have reached the client before this instance existed.
+            // Clear only that failed-lookup marker; preserve successful suppression dedupe and ownership policy.
+            if (_host.SupportsAutonomyBatch && result == "result=spawned") _autonomy.ForgetIncarnation(spawn.SimObjectId);
+            else _autonomy.MarkAutonomyAvailable(spawn.SimObjectId);
+        }
+        else if (report != null)
         {
             _log?.Invoke($"MirrorEngine: SPAWN_SIM {spawn.SimObjectId} description={spawn.SimDescriptionId}: {report}");
         }
@@ -744,23 +871,24 @@ public sealed class MirrorEngine
     /// <summary>SACS_REPLAY batches sent to the client TS3.</summary>
     public long SacsReplayBatches { get; private set; }
 
-    private async Task SacsReplayAsync(BridgeCommand.SacsReplay replay, CancellationToken cancellationToken)
+    private async Task SacsReplayAsync(IEnumerable<string> lines, int frameCount, Func<Task<string?>> apply)
     {
         // the client bridge round trip is a distinct latency stage.
         bool trace = Environment.GetEnvironmentVariable("SIMSONLINE_TRANSPORT_TRACE") == "1";
         long started = trace ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
-        string? report = await _host.SacsReplayAsync(replay.Lines, cancellationToken);
+        string? report = await apply();
         if (trace)
         {
             long finished = System.Diagnostics.Stopwatch.GetTimestamp();
             double elapsedMs = System.Diagnostics.Stopwatch.GetElapsedTime(started, finished).TotalMilliseconds;
-            var span = PresentationStream.EventSequenceBounds(replay.Lines);
+            var traceLines = lines as IReadOnlyList<string> ?? lines.ToArray();
+            var span = PresentationStream.EventSequenceBounds(traceLines);
             _log?.Invoke(
                 $"[transport-latency] stage=client_bridge_replay at_ms={Environment.TickCount64} " +
                 $"start_qpc={started} at_qpc={finished} qpc_freq={System.Diagnostics.Stopwatch.Frequency} " +
                 $"at_utc_ticks={DateTime.UtcNow.Ticks} " +
                 $"first_seq={span.First} last_seq={span.Last} elapsed_ms={elapsedMs:F3} " +
-                $"lines={replay.Lines.Count} bytes={System.Text.Encoding.UTF8.GetByteCount(string.Join("\n", replay.Lines))}");
+                $"lines={traceLines.Count} bytes={System.Text.Encoding.UTF8.GetByteCount(string.Join("\n", traceLines))}");
             // The game-side report is stamped AFTER HandleSacsReplay executes,
             // before the engine's next animation frame. Older mods omit this field.
             Match appliedStamp = Regex.Match(report ?? string.Empty, @"(?:^|;)applyUtcTicks=(\d+)");
@@ -773,7 +901,7 @@ public sealed class MirrorEngine
                     $"qpc_freq={System.Diagnostics.Stopwatch.Frequency}");
             }
         }
-        SacsReplayBatches++;
+        SacsReplayBatches += frameCount;
         Match errors = report == null ? Match.Empty : Regex.Match(report, @"errors=(\d+)");
         if (errors.Success && long.Parse(errors.Groups[1].Value, CultureInfo.InvariantCulture) > _replayErrors)
         {
@@ -792,8 +920,12 @@ public sealed class MirrorEngine
         BridgeCommand.SpawnSim spawn => SpawnSimAsync(spawn, cancellationToken),
         BridgeCommand.ImportSimDescription import => ImportSimDescriptionAsync(import, cancellationToken),
         BridgeCommand.ApplySimDetails details => ApplySimDetailsAsync(details, cancellationToken),
-        BridgeCommand.DespawnSim despawn => _host.DespawnSimAsync(despawn.SimObjectId, despawn.SimDescriptionId, cancellationToken),
-        BridgeCommand.SacsReplay replay => SacsReplayAsync(replay, cancellationToken),
+        BridgeCommand.DespawnSim despawn => DispatchDespawnAsync(despawn, cancellationToken),
+        BridgeCommand.ReleaseSnapshotGuard release => _host.ReleaseSnapshotGuardAsync(release.SimObjectId, cancellationToken),
+        BridgeCommand.SacsReplay replay => SacsReplayAsync(replay.Lines, 1,
+            () => _host.SacsReplayAsync(replay.Lines, cancellationToken)),
+        BridgeCommand.SacsReplayGroup group => SacsReplayAsync(group.Batches.SelectMany(frame => frame), group.Batches.Length,
+            () => _host.SacsReplayGroupAsync(group.Batches, cancellationToken)),
         BridgeCommand.ApplyCash ac => _host.ApplyCashAsync(ac.HouseholdId, ac.Funds, cancellationToken),
         BridgeCommand.ApplySkill askill => _host.ApplySkillAsync(askill.SimObjectId, askill.SkillName, askill.Level, cancellationToken),
         BridgeCommand.ApplyAutonomy aa => _host.ApplyAutonomyAsync(aa.SimObjectId, aa.Disabled, cancellationToken),

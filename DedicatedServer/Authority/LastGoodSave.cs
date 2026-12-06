@@ -1,7 +1,9 @@
 using System.Buffers.Binary;
+using System.Numerics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using SimsOnline.DedicatedServer.Persistence;
 using SimsOnline.DedicatedServer.Protocol;
 
 namespace SimsOnline.DedicatedServer.Authority;
@@ -30,9 +32,8 @@ public static class LastGoodSave
 
     /// <summary>
     /// Why these files are not a whole TS3 save, or null when they are: an .nhd is present, and every DBPF file is
-    /// complete. A DBPF 2.0 file ends with its index (save-load-pipeline.md, "Package record layout"): index start
-    /// (u32 @0x40) plus index size (u32 @0x2C) is the file's length, and the size is 4 + 32 × the record count (u32
-    /// @0x24). A copy cut short fails that; a file not yet copied is missing from the set.
+    /// complete (<see cref="DbpfProblem"/>). A copy cut short fails that; a file not yet copied is missing from the
+    /// set.
     /// </summary>
     public static string? Problem(IReadOnlyList<WorldSaveFile> files)
     {
@@ -63,7 +64,14 @@ public static class LastGoodSave
         return null;
     }
 
-    /// <summary>Null when <paramref name="data"/> is not a DBPF file or is a complete one; otherwise what is wrong.</summary>
+    /// <summary>
+    /// Null when <paramref name="data"/> is not a DBPF file or is a complete one; otherwise what is wrong. A DBPF 2.0
+    /// file is complete when its index (start u32 @0x40, size u32 @0x2C, record count u32 @0x24) and every record the
+    /// index names lie inside the file (save-load-pipeline.md, "Package record layout"). A file the game wrote new
+    /// ends with its index. A file the game wrote over an earlier one does not have to: TravelDB.package after a few
+    /// checkpoints had its index at 445,595 and 36 of its 53 records after it, the last one ending on the file's last
+    /// byte (run 20261205-074503). The old rule, "the index ends the file", called that save not whole.
+    /// </summary>
     public static string? DbpfProblem(ReadOnlySpan<byte> data)
     {
         if (data.Length < 4 || !data[..4].SequenceEqual("DBPF"u8))
@@ -79,14 +87,36 @@ public static class LastGoodSave
         uint count = BinaryPrimitives.ReadUInt32LittleEndian(data[0x24..]);
         uint indexSize = BinaryPrimitives.ReadUInt32LittleEndian(data[0x2C..]);
         uint indexStart = BinaryPrimitives.ReadUInt32LittleEndian(data[0x40..]);
-        if ((long)indexStart + indexSize != data.Length)
+        long indexEnd = (long)indexStart + indexSize;
+        if (indexEnd > data.Length || indexSize < 4)
         {
-            return $"DBPF index ends at {(long)indexStart + indexSize}, the file at {data.Length}";
+            return $"DBPF index ends at {indexEnd}, the file at {data.Length}";
         }
 
-        if (indexSize != 4 + 32L * count)
+        // The index's first word says which of type, group and instance-high are written once for all records.
+        ReadOnlySpan<byte> index = data.Slice((int)indexStart, (int)indexSize);
+        int shared = BitOperations.PopCount(BinaryPrimitives.ReadUInt32LittleEndian(index) & 7);
+        int entrySize = 32 - 4 * shared;
+        if (indexSize != 4 + 4L * shared + (long)entrySize * count)
         {
             return $"DBPF index size {indexSize} does not fit {count} records";
+        }
+
+        if (indexEnd == data.Length)
+        {
+            return null; // the index ends the file: every record lies before it
+        }
+
+        // offset and size on disk are the fifth- and fourth-last words before the entry's last two (memory size, flags)
+        int at = 4 + 4 * shared;
+        for (uint i = 0; i < count; i++, at += entrySize)
+        {
+            uint offset = BinaryPrimitives.ReadUInt32LittleEndian(index[(at + entrySize - 16)..]);
+            uint size = BinaryPrimitives.ReadUInt32LittleEndian(index[(at + entrySize - 12)..]) & 0x7FFFFFFF;
+            if ((long)offset + size > data.Length)
+            {
+                return $"DBPF record {i} ends at {(long)offset + size}, the file at {data.Length}";
+            }
         }
 
         return null;
@@ -97,58 +127,11 @@ public static class LastGoodSave
 
     /// <summary>
     /// Keeps <paramref name="save"/> (the files TS3 just wrote to <paramref name="saveFolder"/>) as its last good copy
-    /// and returns that folder. Throws when the files are not a whole save, or when a written file does not read back
-    /// the same; the previous copy is then left as it was.
+    /// and returns that folder. Delegates to <see cref="SaveRollbackGuard.CommitLastGood"/> for atomic SHA-256
+    /// manifest verification and Window-2 crash recovery.
     /// </summary>
-    public static string Keep(string saveFolder, WorldSave save, DateTimeOffset now)
-    {
-        string? problem = Problem(save.Files);
-        if (problem != null)
-        {
-            throw new InvalidDataException($"not kept: the save is not whole ({problem})");
-        }
-
-        string target = FolderFor(saveFolder);
-        string staging = target + ".incoming";
-        DeleteIfPresent(staging);
-        Directory.CreateDirectory(staging);
-        try
-        {
-            List<ManifestEntry> entries = new();
-            foreach (WorldSaveFile file in save.Files)
-            {
-                if (file.Name == ManifestFileName)
-                {
-                    continue;
-                }
-
-                string path = Path.Combine(staging, file.Name);
-                using (FileStream stream = new(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, FileOptions.WriteThrough))
-                {
-                    stream.Write(file.Data);
-                    stream.Flush(flushToDisk: true);
-                }
-
-                string written = Sha256(File.ReadAllBytes(path));
-                string expected = Sha256(file.Data);
-                if (written != expected)
-                {
-                    throw new IOException($"{file.Name} read back as {written}, written as {expected}");
-                }
-
-                entries.Add(new ManifestEntry(file.Name, file.Data.Length, expected));
-            }
-
-            File.WriteAllText(Path.Combine(staging, ManifestFileName), FormatManifest(Path.GetFileName(saveFolder), now, entries));
-            Swap(staging, target);
-            return target;
-        }
-        catch
-        {
-            DeleteIfPresent(staging);
-            throw;
-        }
-    }
+    public static string Keep(string saveFolder, WorldSave save, DateTimeOffset now) =>
+        SaveRollbackGuard.CommitLastGood(saveFolder, save, now);
 
     /// <summary>What <see cref="EnsureBootable"/> found and did; <see cref="Restored"/> when it put the last good copy
     /// back.</summary>
@@ -187,6 +170,7 @@ public static class LastGoodSave
         if (files != null)
         {
             aside = $"{Path.TrimEndingDirectorySeparator(saveFolder)}.broken-{now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)}";
+            ClearReadOnlyAttributes(saveFolder);
             Directory.Move(saveFolder, aside);
         }
 
@@ -281,25 +265,54 @@ public static class LastGoodSave
     private static List<WorldSaveFile> ReadFiles(string folder) =>
         Directory.GetFiles(folder).Select(p => new WorldSaveFile(Path.GetFileName(p), File.ReadAllBytes(p))).ToList();
 
-    // The new copy replaces the old one: old aside, new in, old removed. A failure between the two moves leaves the
-    // old copy at "<target>.old", which the next Keep clears.
-    private static void Swap(string staging, string target)
+    internal static void ClearReadOnlyAttributes(string path)
     {
-        string old = target + ".old";
-        DeleteIfPresent(old);
-        if (Directory.Exists(target))
+        if (File.Exists(path))
         {
-            Directory.Move(target, old);
+            FileAttributes attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+            {
+                File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+            }
+
+            return;
         }
 
-        Directory.Move(staging, target);
-        DeleteIfPresent(old);
+        if (!Directory.Exists(path))
+        {
+            return;
+        }
+
+        foreach (string file in Directory.GetFiles(path, "*", SearchOption.AllDirectories))
+        {
+            FileAttributes attrs = File.GetAttributes(file);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+            {
+                File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
+            }
+        }
+
+        foreach (string dir in Directory.GetDirectories(path, "*", SearchOption.AllDirectories))
+        {
+            FileAttributes attrs = File.GetAttributes(dir);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+            {
+                File.SetAttributes(dir, attrs & ~FileAttributes.ReadOnly);
+            }
+        }
+
+        FileAttributes rootAttrs = File.GetAttributes(path);
+        if ((rootAttrs & FileAttributes.ReadOnly) != 0)
+        {
+            File.SetAttributes(path, rootAttrs & ~FileAttributes.ReadOnly);
+        }
     }
 
-    private static void DeleteIfPresent(string folder)
+    internal static void DeleteIfPresent(string folder)
     {
         if (Directory.Exists(folder))
         {
+            ClearReadOnlyAttributes(folder);
             Directory.Delete(folder, recursive: true);
         }
     }

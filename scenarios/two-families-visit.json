@@ -20,9 +20,9 @@
   },
   "player2": "Iliana",
   "steps": [
-    "probe:server:scratch/ParkStrangersProbe.cs",
-    "probe:1:scratch/ParkStrangersProbe.cs",
-    "probe:2:scratch/ParkStrangersProbe.cs",
+    "probe:server:scenarios/probes/ParkStrangersProbe.cs",
+    "probe:1:scenarios/probes/ParkStrangersProbe.cs",
+    "probe:2:scenarios/probes/ParkStrangersProbe.cs",
     "cpick:2:sim:Jennifer SocialInteractionA --name Friendly",
     "until:server:Iliana:SocialInteraction:45",
     "until:server:Iliana:^(?:[^|]*\\|){9}(?![^|]*SocialInteraction):60",

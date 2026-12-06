@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Page not found - Sims3Online</title>
+<meta name="robots" content="noindex">
+<link rel="icon" href="/assets/favicon.png">
+<style>
+  :root {
+    --ink: #070b16; --panel: #0d1424; --panel-2: #121b30; --line: #22304a;
+    --text: #e8f1f7; --muted: #9bb0c2; --cyan: #31dce4; --lime: #9df56a; --warn: #ffcf6b;
+    --wrap: 1120px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--ink); color: var(--text);
+    font: 16px/1.6 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--cyan); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  a:focus-visible, .btn:focus-visible { outline: 2px solid var(--lime); outline-offset: 3px; border-radius: 6px; }
+  .wrap { max-width: var(--wrap); margin: 0 auto; padding: 0 24px; }
+
+  header.top { position: sticky; top: 0; z-index: 5; background: rgba(7,11,22,.86); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+  header.top .wrap { display: flex; align-items: center; gap: 28px; height: 64px; }
+  .brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 650; letter-spacing: -.01em; font-size: 18px; }
+  .brand svg { width: 30px; height: 30px; }
+  nav.main { margin-left: auto; display: flex; gap: 22px; align-items: center; font-size: 15px; }
+  nav.main a { color: var(--muted); }
+  nav.main a:hover { color: var(--text); text-decoration: none; }
+
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; border-radius: 10px; font-weight: 600; font-size: 15px; border: 1px solid var(--line); color: var(--text); background: var(--panel-2); }
+  .btn:hover { text-decoration: none; border-color: #3a5173; }
+  .btn.primary { background: linear-gradient(135deg, var(--cyan), var(--lime)); color: #04121a; border-color: transparent; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.small { padding: 8px 14px; font-size: 14px; }
+
+  .hero { position: relative; overflow: hidden; border-bottom: 1px solid var(--line);
+    background:
+      radial-gradient(60% 80% at 12% 20%, rgba(49,220,228,.16), transparent 60%),
+      radial-gradient(55% 75% at 92% 78%, rgba(157,245,106,.12), transparent 60%),
+      linear-gradient(135deg, #17152d, #0a1830 50%, #062128); }
+  .hero .wrap { display: grid; grid-template-columns: 1.15fr .85fr; gap: 48px; align-items: center; padding-top: 88px; padding-bottom: 88px; }
+  .eyebrow { display: inline-flex; gap: 8px; align-items: center; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--lime); border: 1px solid rgba(157,245,106,.35); border-radius: 999px; padding: 4px 12px; }
+  .eyebrow i { width: 7px; height: 7px; border-radius: 50%; background: var(--lime); }
+  h1 { font-size: clamp(2.4rem, 5.4vw, 4.2rem); line-height: 1.04; letter-spacing: -.035em; margin: 18px 0 18px; font-weight: 700; text-wrap: balance; }
+  h1 em { font-style: normal; background: linear-gradient(100deg, var(--cyan), var(--lime)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .lede { font-size: 1.16rem; color: #c6d6e3; max-width: 56ch; margin: 0 0 28px; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; }
+  .hero-note { margin-top: 22px; font-size: 14px; color: var(--muted); }
+
+  .diagram { background: rgba(13,20,36,.72); border: 1px solid var(--line); border-radius: 18px; padding: 22px; }
+  .diagram svg { width: 100%; height: auto; display: block; }
+  .diagram figcaption { font-size: 13px; color: var(--muted); margin-top: 10px; text-align: center; }
+
+  .status { background: #151308; border-bottom: 1px solid #3b3312; color: #f1dfa6; font-size: 15px; }
+  .status .wrap { padding-top: 14px; padding-bottom: 14px; display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; }
+  .status strong { color: var(--warn); }
+  .status a { color: var(--warn); text-decoration: underline; }
+
+  section { padding: 76px 0; border-bottom: 1px solid var(--line); }
+  h2 { font-size: clamp(1.6rem, 3vw, 2.2rem); letter-spacing: -.02em; line-height: 1.15; margin: 0 0 10px; }
+  .sub { color: var(--muted); max-width: 64ch; margin: 0 0 36px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 24px; }
+  .card h3 { margin: 0 0 8px; font-size: 1.1rem; letter-spacing: -.01em; }
+  .card p { margin: 0 0 14px; color: #b9c9d6; font-size: 15px; }
+  .card .more { font-weight: 600; font-size: 15px; }
+  .step { font: 600 13px/1 ui-monospace, "Cascadia Code", Consolas, monospace; color: var(--cyan); display: block; margin-bottom: 12px; }
+  ul.ticks { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 12px 32px; }
+  ul.ticks li { padding-left: 28px; position: relative; color: #c6d6e3; }
+  ul.ticks li::before { content: ""; position: absolute; left: 0; top: .45em; width: 14px; height: 8px; border-left: 2px solid var(--lime); border-bottom: 2px solid var(--lime); transform: rotate(-45deg); }
+  ul.ticks.todo li::before { border: 0; width: 12px; height: 2px; background: var(--muted); transform: none; top: .8em; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; }
+  .release { display: grid; grid-template-columns: 1fr auto; gap: 24px; align-items: center; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px; }
+  .release p { margin: 6px 0 0; color: #b9c9d6; }
+  details { border-top: 1px solid var(--line); padding: 16px 0; }
+  details:last-of-type { border-bottom: 1px solid var(--line); }
+  summary { cursor: pointer; font-weight: 600; font-size: 1.05rem; }
+  details p { color: #b9c9d6; margin: 10px 0 0; max-width: 72ch; }
+  footer { padding: 40px 0 56px; color: var(--muted); font-size: 14px; }
+  footer .cols { display: flex; flex-wrap: wrap; gap: 14px 28px; margin-bottom: 18px; }
+  footer p { max-width: 80ch; margin: 0; }
+
+  @media (max-width: 860px) {
+    .hero .wrap, .two, .release { grid-template-columns: 1fr; }
+    .hero .wrap { padding-top: 56px; padding-bottom: 56px; }
+    .grid3, ul.ticks { grid-template-columns: 1fr; }
+    nav.main a:not(.btn) { display: none; }
+    section { padding: 52px 0; }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+<main>
+  <section style="border:0;min-height:100vh;display:grid;align-items:center">
+    <div class="wrap">
+      <span class="eyebrow"><i></i> 404</span>
+      <h1 style="font-size:clamp(2rem,4.4vw,3.2rem)">That page is not here.</h1>
+      <p class="lede">The project home page and the documentation wiki are the two places to start.</p>
+      <div class="cta">
+        <a class="btn primary" href="/">Sims3Online home</a>
+        <a class="btn" href="https://wiki.sims3online.dev/">Documentation</a>
+      </div>
+    </div>
+  </section>
+</main>
+</body>
+</html>

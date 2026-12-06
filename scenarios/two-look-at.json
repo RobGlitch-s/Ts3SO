@@ -1,6 +1,6 @@
 {
   "name": "two-look-at",
-  "summary": "Player 2 has Pablo chat with Jennifer: on every game the puppets look where the server's Sims look (the server's Jennifer and Pablo at each other; each client's puppet copy has no look-at of its own and the stream's Lk look-at is on its partner: scratch/LookAtCompareProbe.cs; seam-gaps row 2)",
+  "summary": "Player 2 has Pablo chat with Jennifer: on every game the puppets look where the server's Sims look (the server's Jennifer and Pablo at each other; each client's puppet copy has no look-at of its own and the stream's Lk look-at is on its partner: scenarios/probes/LookAtCompareProbe.cs; seam-gaps row 2)",
   "clients": [
     1,
     2
@@ -8,10 +8,9 @@
   "steps": [
     "cpick:2:sim:Jennifer SocialInteractionA --name Chat",
     "until:server:Pablo:SocialInteraction:30",
-    "sleep:3",
-    "probe:server:scratch/LookAtCompareProbe.cs",
-    "probe:1:scratch/LookAtCompareProbe.cs",
-    "probe:2:scratch/LookAtCompareProbe.cs",
+    "probe:server:scenarios/probes/LookAtCompareProbe.cs:20",
+    "probe:1:scenarios/probes/LookAtCompareProbe.cs:10",
+    "probe:2:scenarios/probes/LookAtCompareProbe.cs:10",
     "until:server:Pablo:^(?:[^|]*\\|){9}(?![^|]*SocialInteraction):60",
     "sleep:3"
   ],

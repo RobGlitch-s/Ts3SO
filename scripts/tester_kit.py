@@ -43,7 +43,7 @@ TEMPLATES = ROOT / "tools" / "tester_kit"
 OUT = ROOT / ".omo" / "run" / "tester-kit"
 INSTALLS = ROOT / ".omo" / "run" / "tester-kit-installs"
 MANIFEST = "manifest.json"
-KIT_SCRIPTS = ["README.md", "install.ps1", "join.ps1", "collect-logs.ps1", "uninstall.ps1",
+KIT_SCRIPTS = ["README.md", "install.ps1", "install-record.ps1", "join.ps1", "collect-logs.ps1", "uninstall.ps1",
                "install.cmd", "join.cmd", "collect-logs.cmd", "uninstall.cmd"]
 BUILDER_SCRIPTS = ["build-fork.ps1", "build-fork.cmd"]  # with --fork-builder: the friend builds the fork
 MOD_PACKAGE = "SimsOnlineServerHostMod.package"

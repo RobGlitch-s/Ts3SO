@@ -78,8 +78,9 @@ run options:
                                           actor or target on the two sides fails it too; a last :only=<text> counts
                                           only the entries whose menu text contains it (...:type:Bookshelf:only=Read);
                                           a last :exact also fails on an entry missing on the client or client only
-        probe:<server|1|2|3>:<file>       a probe (public static string Run()) on that game, e.g. a scenario's setup
-                                          (probe:server:scratch/ShelfBooksProbe.cs); a reply without ok=true fails it
+        probe:<server|1|2|3>:<file>[:<s>] a probe (public static string Run()) on that game, e.g. a scenario's setup
+                                          (probe:server:scratch/ShelfBooksProbe.cs); a reply without ok=true fails it;
+                                          with :<s> it runs again every second until ok=true, for up to s seconds
         premise:<1|2|3>:borrowed-idle:<Sim> release a mapped idle driver; leave recovery to the stream
         objectdiff:<1|2|3>[:<options>]      that player's game made no object of its own near the Sims and shows a copy of
                                           every server object there (scripts/object_diff.py options, space separated:
@@ -304,6 +305,12 @@ def run(cmd: list[str], env: dict[str, str] | None = None, cwd: Path = ROOT, tim
     return (out.stdout or "") + (out.stderr or "")
 
 
+def run_code(cmd: list[str], env: dict[str, str] | None = None, cwd: Path = ROOT, timeout: int = 1200) -> tuple[int, str]:
+    """run(), with the exit code: for a launch whose failure must stop the step, not be read past."""
+    out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False, env=env)
+    return out.returncode, (out.stdout or "") + (out.stderr or "")
+
+
 class DownRefused(SystemExit):
     """stackctl down refused (exit 2): another session holds the stack claim; its words, as stackctl gave them."""
 
@@ -384,7 +391,7 @@ def install_mod() -> None:
     say("mod: installed in every profile")
 
 
-RUN = ROOT / ".omo" / "run"
+RUN = Path(os.environ.get("SIMSONLINE_RUN_DIR") or ROOT / ".omo" / "run")
 BOOT_TIMES = RUN / "boot-times.jsonl"
 # build_slot.py install: the controllers run that slot's binaries; where stackctl reads it (its RUN_DIR)
 SLOT_POINTER = Path(os.environ.get("SIMSONLINE_RUN_DIR") or RUN) / "build-slot.json"
@@ -489,6 +496,8 @@ def record_boot(mode: str, marks: dict[str, str], path: Path | None = None, serv
     entry = {"mode": mode, "when": marks.get("server_launch"), "server_env": dict(server_env or {}),
              "client_env": dict(client_env or {}), "quick_loop": marks,
              "server": read_state(RUN / "server.state.json"), "client": read_state(RUN / "client.state.json")}
+    entry["bridge_trace"] = bool(trace_flag())
+    entry["trace_claim"] = trace_claim() if entry["bridge_trace"] and not failed else None
     if failed:
         entry["failed"] = failed
     if load is not None:
@@ -561,6 +570,43 @@ def client_dll() -> Path | None:
 def client_waits_for_server(dll: Path | None) -> bool:
     """Whether a SimsOnline.Client build retries while the server's listener refuses (commit a64d473)."""
     return bool(dll and dll.exists() and CLIENT_WAIT_MARKER.encode("utf-16-le") in dll.read_bytes())
+
+
+CONTROLLER_PROJECTS = ("DedicatedServer/SimsOnline.DedicatedServer.csproj", "SimsOnline.Client/SimsOnline.Client.csproj")
+
+
+def ensure_controllers_built() -> None:
+    """Every boot builds the server and client controllers from this checkout (incremental: seconds when nothing
+    changed). The controllers start with dotnet run --no-build, so without this a boot runs whatever binaries the last
+    build left: on 2026-12-05, suite 20261205-084716 ran a 07:36 client against a later branch and read a client fix
+    as missing. An installed build slot runs its own binaries and is left alone."""
+    if slot_pointer():
+        say("controllers: build slot installed, its own binaries run")
+        return
+    for project in CONTROLLER_PROJECTS:
+        text = run(["dotnet", "build", project, "-c", "Debug", "--nologo", "-v", "q"], timeout=900, budget=True)
+        if "Build succeeded" not in text:
+            raise SystemExit(f"controllers: dotnet build {project} failed, no boot:\n" + text[-1500:])
+    say("controllers: server and client built from this checkout")
+
+
+BOOT_MIN_FREE_GB = 3.0
+
+
+def ensure_disk_space(min_gb: float = BOOT_MIN_FREE_GB) -> None:
+    """No boot when the drive holding the games' documents (and the Sandboxie boxes) or this checkout's run folder is
+    nearly full. TS3 then stops every launch at its own modal 'running low on available disk space ... launch the
+    game?' dialog, the controller times out at host-scanning after 600 s, and a suite dies at boot or at a late join
+    (2026-12-05: C: at 0.4 GB, two suites lost). .omo/run/archive is what fills it; move old archives off the drive."""
+    drives = sorted({Path.home().anchor, ROOT.anchor})
+    low = []
+    for drive in drives:
+        free = shutil.disk_usage(drive).free / 2**30
+        if free < min_gb:
+            low.append(f"{drive} {free:.1f} GB free")
+    if low:
+        raise SystemExit(f"disk: {', '.join(low)} (under {min_gb:g} GB): TS3 would stop at its low-disk dialog; free "
+                         f"space first (old .omo/run/archive folders are the usual cause), no boot")
 
 
 def ensure_client_waits() -> None:
@@ -705,10 +751,47 @@ SERVER_BOOT = ["scripts/stackctl.py", "boot-server", "--save", BOOT_SAVE, "--ski
 BRIDGE_TRACE = False  # run/fork-cycle --bridge-trace (or SIMSONLINE_BRIDGE_TRACE=1): stackctl's bridge record, .omo/run/server-bridge.log
 
 
-def trace_flag() -> list[str]:
+def trace_claim() -> list[str] | None:
+    """Identify the current acquisition, so a later session cannot inherit a traced boot."""
+    claim = stack_claim.current()
+    if not claim or stack_claim.own_session() != claim[0] or stack_claim.ended():
+        return None
+    age = time.time() - claim[1].timestamp()
+    return [claim[0], claim[1].isoformat()] if 0 <= age <= stack_claim.STALE_HOURS * 3600 else None
+
+
+def active_boot_trace() -> bool:
+    """Recover trace intent only from the last successful boot of this exact live server and claim."""
+    owner = trace_claim()
+    if not owner:
+        return False
+    try:
+        with BOOT_TIMES.open(encoding="utf-8") as stream:
+            last = ""
+            for line in stream:
+                last = line
+        boot = json.loads(last)
+    except (OSError, ValueError):
+        return False
+    if (not isinstance(boot, dict) or boot.get("bridge_trace") is not True or boot.get("failed")
+            or boot.get("trace_claim") != owner):
+        return False
+    current = read_state(RUN / "server.state.json")
+    previous = boot.get("server")
+    if not isinstance(current, dict) or not isinstance(previous, dict):
+        return False
+    pid, game, started = (current.get(key) for key in ("pid", "gamePid", "startedUtc"))
+    return (type(pid) is int and pid > 0 and type(game) is int and game > 0 and isinstance(started, str)
+            and bool(started) and (pid, game, started) == (previous.get("pid"), previous.get("gamePid"), previous.get("startedUtc"))
+            and pid_alive(pid) and pid_alive(game))
+
+
+def trace_flag(restart: bool = False) -> list[str]:
     """stackctl's --bridge-trace, appended after the verb's own arguments: its shared flags are parents of each
     subparser, so they parse only after the verb. Nothing unless asked for."""
-    return ["--bridge-trace"] if BRIDGE_TRACE or os.environ.get("SIMSONLINE_BRIDGE_TRACE") == "1" else []
+    setting = os.environ.get("SIMSONLINE_BRIDGE_TRACE")
+    enabled = BRIDGE_TRACE or (setting == "1" if setting is not None else restart and active_boot_trace())
+    return ["--bridge-trace"] if enabled else []
 
 
 def server_boot_args() -> list[str]:
@@ -776,7 +859,7 @@ def hide_client_windows() -> int:
 
 def client_boot_args(restart: bool) -> list[str]:
     return ["scripts/stackctl.py", "boot-client-restart" if restart else "boot-client", "--sandboxie-box", CLIENT_BOX,
-            "--save", "W2ClientCheck.sims3", "--skip-mod-sync", "--timeout", "900", "--json", *trace_flag()]
+            "--save", "W2ClientCheck.sims3", "--skip-mod-sync", "--timeout", "900", "--json", *trace_flag(restart)]
 
 
 def server_in_world() -> bool:
@@ -822,7 +905,9 @@ def boot(server_env: dict[str, str], client_env: dict[str, str], parallel: bool 
         if claimed:
             say(claimed)
         say("stack down: " + stack_down())
+        ensure_disk_space()
         ensure_boot_save()
+        ensure_controllers_built()
         say(gc_watch_start())
         keep_last_boot_output()
         if parallel:
@@ -1056,7 +1141,7 @@ def boot_client2(client_env: dict[str, str], restart: bool, sim: str = "", playe
         say(f"client {player}: booting in {box_name} on {sim}")
     claimed_before = time.time()
     run([sys.executable, "scripts/stackctl.py", f"boot-{role}", f"--sandboxie-box{player}", box_name,
-         f"--claim-sim{player}", claim, "--skip-mod-sync", "--timeout", "900", "--json", *trace_flag()],
+         f"--claim-sim{player}", claim, "--skip-mod-sync", "--timeout", "900", "--json", *trace_flag(restart)],
         env=stack_env({**CLIENT_ENV, **client_env}, CLIENT_UNSET))
 
     def check() -> None:
@@ -1113,8 +1198,12 @@ def rejoin_warm() -> None:
         time.sleep(0.5)
     claimed_before = time.time()
     env = stack_env({**CLIENT_ENV, "SIMSONLINE_CLIENT_ATTACH_PID": pid}, CLIENT_UNSET)
-    run([sys.executable, "scripts/stackctl.py", "client", "--sandboxie-box", CLIENT_BOX, "--save", "W2ClientCheck.sims3", "--skip-mod-sync",
-         "--host-timeout", "120", "--json", *trace_flag()], env=env)
+    code, text = run_code([sys.executable, "scripts/stackctl.py", "client", "--sandboxie-box", CLIENT_BOX, "--save", "W2ClientCheck.sims3",
+                           "--skip-mod-sync", "--host-timeout", "120", "--json", *trace_flag(restart=True)], env=env)
+    if code != 0:
+        # Suite 9: a refused relaunch (the fork census, exit 2) was thrown away and the step waited 80 s for a claim.
+        raise SystemExit(f"rejoin:warm: the client controller did not start (stackctl client exit {code}): "
+                         + " | ".join(text.strip().splitlines()[-3:]))
     log = ROOT / ".omo/run/client.log"
     for _ in range(80):
         if log.exists() and log.stat().st_mtime >= claimed_before and '"$type":"sim_claimed"' in log.read_text(encoding="utf-8", errors="replace"):
@@ -1374,7 +1463,7 @@ def step_hud(rest: str) -> None:
             break
         time.sleep(1)
     if not re.search(pattern, line):
-        raise SystemExit(f"hud: client {client} /{pattern}/ not matched in {seconds:.0f}s: {line[:240]}")
+        raise SystemExit(f"hud: client {client} /{pattern}/ not matched in {seconds:.0f}s: {line[:400]}")
     say(f"hud client {client} /{pattern}/: {line[:200]}")
 
 
@@ -1391,21 +1480,38 @@ def step_cpick(rest: str) -> None:
         raise SystemExit(f"cpick failed: {line[:240]}")
 
 
+PROBE_POLL_S = 1.0  # between tries of a polled probe (probe:<game>:<file>:<seconds>)
+
+
 def step_probe(rest: str) -> None:
-    """probe:<server|1|2|3>:<file>: one probe on that game (bridgectl probe); its reply must hold ok=true. A reply field
-    var_<name>=<value> prints `var <name>=<value>`, which a scenario uses as {name} in its later steps."""
+    """probe:<server|1|2|3>:<file>[:<seconds>]: a probe on that game (bridgectl probe); its reply must hold ok=true. With
+    seconds, the probe runs again every PROBE_POLL_S until it does or the seconds run out: for a state the game reaches
+    on its own clock (two-look-at: the server's Sims turn their heads a few seconds into a chat, 2 to 7 s in passing
+    runs, so one probe after a fixed sleep failed on timing). A reply field var_<name>=<value> prints
+    `var <name>=<value>`, which a scenario uses as {name} in its later steps."""
     import compare_client
     game, _, path = rest.partition(":")
+    head, sep, tail = path.rpartition(":")
+    seconds = float(tail) if sep and head and re.fullmatch(r"\d+(?:\.\d+)?", tail) else 0.0
+    path = head if seconds else path
     if game not in ("server", *compare_client.PLAYERS) or not path:
-        raise SystemExit(f"probe {rest!r}: give probe:<server|1|2|3>:<file>")
+        raise SystemExit(f"probe {rest!r}: give probe:<server|1|2|3>:<file>[:<seconds>]")
     endpoint = SERVER if game == "server" else compare_client.resolve(game)
-    lines = bridge(endpoint, "probe", path, timeout=90)
-    # bridgectl prints the upload, then "loaded=...", then the probe's reply one "  key = value" field per line.
-    loaded = next((i for i, line in enumerate(lines) if line.lstrip().startswith("loaded=")), -1)
-    reply = ";".join(re.sub(r"\s*=\s*", "=", line.strip(), count=1) for line in lines[loaded + 1:] if line.strip())
-    say(f"probe {game} {path}: {reply[:240]}")
-    if not re.search(r"(?:^|;)ok=true(?:;|$)", reply, re.IGNORECASE):  # C#'s bool prints True
-        raise SystemExit(f"probe failed: {reply[:240]}")
+    deadline = time.monotonic() + seconds
+    tries = 0
+    while True:
+        tries += 1
+        lines = bridge(endpoint, "probe", path, timeout=90)
+        # bridgectl prints the upload, then "loaded=...", then the probe's reply one "  key = value" field per line.
+        loaded = next((i for i, line in enumerate(lines) if line.lstrip().startswith("loaded=")), -1)
+        reply = ";".join(re.sub(r"\s*=\s*", "=", line.strip(), count=1) for line in lines[loaded + 1:] if line.strip())
+        ok = re.search(r"(?:^|;)ok=true(?:;|$)", reply, re.IGNORECASE)  # C#'s bool prints True
+        if ok or time.monotonic() + PROBE_POLL_S > deadline:
+            break
+        time.sleep(PROBE_POLL_S)
+    say(f"probe {game} {path}{f' (try {tries})' if seconds else ''}: {reply[:240]}")
+    if not ok:
+        raise SystemExit(f"probe failed{f' after {tries} tries in {seconds:g} s' if seconds else ''}: {reply[:240]}")
     # A reply field var_<name>=<value> is a scenario variable: scenarios.py puts it in later steps' {name}.
     for name, value in re.findall(r"(?:^|;)var_(\w+)=([^;]*)", reply):
         say(f"var {name}={value.strip()}")
@@ -1574,23 +1680,100 @@ def run_steps(steps: list[str], sims: dict[str, str], full: bool = False) -> Non
             raise SystemExit(f"unknown step: {step}")
 
 
+# A fork attempt's name: the folder under .omo/cache/fork and the deploy scripts' -Attempt (their ValidatePattern is the
+# same). A number (cold-test-092) or a word (cold-test-recovered); 2026-12-06 the scripts took only numbers, refused
+# "cold-test-recovered" halfway through a restore and left the server and the boxes on different forks.
+ATTEMPT_NAME = re.compile(r"^cold-test(?:-[0-9A-Za-z][0-9A-Za-z-]*)?$")
+
+
+def attempt_name(text: str) -> str:
+    """argparse type: refuses a name the deploy scripts would refuse, before the stack goes down."""
+    if not ATTEMPT_NAME.match(text):
+        raise argparse.ArgumentTypeError(f"not a fork attempt name: {text!r} (cold-test-<number or word>)")
+    return text
+
+
+def last_line(text: str) -> str:
+    return (text.strip().splitlines() or ["no output"])[-1][:160]
+
+
+def receipt_status(folder: Path) -> str | None:
+    """The deploy receipt's status (installing, installed, restored), or None with no readable receipt."""
+    try:
+        return json.loads((folder / "deployment.json").read_text(encoding="utf-8-sig")).get("status")
+    except (OSError, ValueError):
+        return None
+
+
 def fork_install(attempt: str) -> None:
+    """The attempt on the server profile (deploy-g02-cold.ps1) and every box, or on none of them: any failure undoes
+    what this install did (undo_fork_install) before it stops, so the server and the boxes never run different forks."""
     say("stack down: " + stack_down())
     set_aside_stock_save()
-    game_package = ["-GamePackage", str(Path(TS3).parent / "gameplay.package")] if TS3 else []
-    for script, extra in (("prepare-g02-cold.ps1", ["-Attempt", attempt, "-OverridePackage", *game_package]),
-                          ("deploy-g02-cold.ps1", ["-Action", "Install", "-Attempt", attempt])):
-        text = run(["pwsh", "-NoProfile", "-File", f"scratch/{script}", *extra], cwd=MAIN)
-        say(f"{script}: " + text.strip().splitlines()[-1][:160])
-    receipt = MAIN / f".omo/cache/fork/{attempt}/deployment.json"
-    if '"installed"' not in receipt.read_text(encoding="utf-8-sig"):
-        raise SystemExit("fork install failed: " + str(receipt))
-    for name in BOXES:
-        shutil.copyfile(REAL / "Mods/Packages" / FORK_PACKAGE, box(name) / "Mods/Packages" / FORK_PACKAGE)
-        cache = box(name) / "scriptCache.package"
-        if cache.exists():
-            cache.replace(box(name) / f"scriptCache.{attempt}-aside.package")
+    folder = MAIN / f".omo/cache/fork/{attempt}"
+    placed: list[tuple[str, Path | None, Path | None]] = []  # per box: the package it had before, its cache set aside
+    try:
+        game_package = ["-GamePackage", str(Path(TS3).parent / "gameplay.package")] if TS3 else []
+        for script, extra, done in (
+                ("prepare-g02-cold.ps1", ["-Attempt", attempt, "-OverridePackage", *game_package], ("COLD_PACKAGE_PREPARED",)),
+                ("deploy-g02-cold.ps1", ["-Action", "Install", "-Attempt", attempt],
+                 ("COLD_INSTALLED", "COLD_INSTALL_ALREADY_APPLIED"))):
+            text = run(["pwsh", "-NoProfile", "-File", f"scratch/{script}", *extra], cwd=MAIN)
+            say(f"{script}: " + last_line(text))
+            if not any(word in text for word in done):
+                raise SystemExit(f"{script} did not finish: {last_line(text)}")
+        if receipt_status(folder) != "installed":
+            raise SystemExit("receipt not installed: " + str(folder / "deployment.json"))
+        for name in BOXES:
+            package = box(name) / "Mods/Packages" / FORK_PACKAGE
+            kept = None
+            if package.exists():
+                kept = folder / f"{name}-fork-before-install.package"
+                move_aside(package, kept)
+            placed.append((name, kept, None))
+            shutil.copyfile(REAL / "Mods/Packages" / FORK_PACKAGE, package)
+            cache = box(name) / "scriptCache.package"
+            if cache.exists():
+                aside = box(name) / f"scriptCache.{attempt}-aside.package"
+                cache.replace(aside)
+                placed[-1] = (name, kept, aside)
+    except (Exception, SystemExit) as error:
+        if isinstance(error, DownRefused):
+            raise
+        undone = undo_fork_install(attempt, folder, placed)
+        raise SystemExit(f"fork install {attempt} failed ({error}); {undone}") from error
     say(f"fork {attempt} installed on the server profile and {', '.join(BOXES)}")
+
+
+def undo_fork_install(attempt: str, folder: Path, placed: list[tuple[str, Path | None, Path | None]]) -> str:
+    """Back to the state before fork_install: each box it reached gets its package and script cache back, and the server
+    is restored (deploy-g02-cold.ps1 -Action Restore) when the deploy wrote an installing or installed receipt; a deploy
+    that stopped before its receipt changed no server file. The words say what was undone and what could not be."""
+    words = []
+    for name, kept, aside in reversed(placed):
+        try:
+            package = box(name) / "Mods/Packages" / FORK_PACKAGE
+            if package.exists():
+                package.unlink()  # this install's copy
+            if kept is not None:
+                move_aside(kept, package)
+            if aside is not None:
+                cache = box(name) / "scriptCache.package"
+                if cache.exists():
+                    cache.unlink()
+                aside.replace(cache)
+            words.append(f"{name} undone")
+        except OSError as error:
+            words.append(f"{name} NOT undone ({type(error).__name__}: {error})")
+    status = receipt_status(folder)
+    if status in ("installing", "installed"):
+        text = run(["pwsh", "-NoProfile", "-File", "scratch/deploy-g02-cold.ps1", "-Action", "Restore", "-Attempt", attempt],
+                   cwd=MAIN)
+        restored = "COLD_RESTORED" in text or "COLD_RESTORE_ALREADY_APPLIED" in text
+        words.append("server restored" if restored else "server NOT restored: " + last_line(text))
+    else:
+        words.append(f"server untouched (receipt {status or 'absent'})")
+    return "undone: " + ", ".join(words)
 
 
 class ForkReceiptError(Exception):
@@ -1649,11 +1832,37 @@ def next_attempt(current: str | None) -> str:
     return f"cold-test-{max(numbers + [0]) + 1:03d}"
 
 
+# Optional path to a local fork-tree regeneration README (set SIMSONLINE_FORK_TREE_README or place under .omo/cache/fork).
+def _fork_tree_hint() -> str:
+    configured = os.environ.get("SIMSONLINE_FORK_TREE_README", "").strip()
+    if configured:
+        return configured
+    local_readme = MAIN / ".omo/cache/fork/fork-tree-regen/README.md"
+    if local_readme.is_file():
+        return str(local_readme)
+    return "set SIMSONLINE_FORK_TREE_README or add .omo/cache/fork/fork-tree-regen/README.md"
+
+
+def require_fork_tree(proj: Path) -> None:
+    """Stop with what to do when the decompiled fork tree is missing. Wave 5 writes wave5-journal.json as the last step
+    of the regeneration, so a folder without it (only the hooks fork-cycle copies, say) is not a tree to build."""
+    if not (proj / "wave5-journal.json").is_file():
+        raise SystemExit(f"fork tree missing: regenerate ({_fork_tree_hint()}); expected it at {proj}")
+
+
 def fork_cycle(attempt: str | None) -> None:
     """A gameplay-fork change in one go: the overlay (scratch/g02_overlay.py) onto the main checkout's fork tree, the
-    fork build, the installed attempt restored and the next one installed (on the server profile and every box)."""
+    fork build, the install's live load gate on the running server (fork_load_gate: stops before any change with no
+    server up), the installed attempt restored (one with no manifest retired: retire_unmanifested) and the next one
+    installed (on the server profile and every box)."""
     started = time.time()
     proj = MAIN / ".omo/cache/fork/gameplay_02_cs73"
+    require_fork_tree(proj)
+    # The hook sources are tracked in this checkout (fork/SimsOnlineHooks, ); the fork tree under .omo is a local
+    # decompile, so it gets this commit's hooks before the overlay checks and the build compile them.
+    (proj / "SimsOnlineHooks").mkdir(parents=True, exist_ok=True)
+    for hook in sorted((ROOT / "fork/SimsOnlineHooks").glob("*.cs")):
+        shutil.copy2(hook, proj / "SimsOnlineHooks" / hook.name)
     text = run([sys.executable, "scratch/g02_overlay.py", "apply"], env={**os.environ, "SIMSONLINE_FORK_PROJ": str(proj)})
     say("overlay: " + text.strip().splitlines()[-1][:120])
     # This checkout's build script on the main checkout's fork tree; the game's assemblies from SIMSONLINE_GAME_ASSEMBLIES
@@ -1664,12 +1873,104 @@ def fork_cycle(attempt: str | None) -> None:
     if not built:
         raise SystemExit("fork build failed:\n" + text[-2000:])
     say("fork build: " + built)
+    fork_load_gate()  # before the stack goes down: the install refuses a fork without it, and it needs the server up
     current = installed_attempt_or_none("fork-cycle")  # unreadable: nothing known to restore, go on to install
     if current:
         fork_restore(current)
     attempt = attempt or next_attempt(current)
     fork_install(attempt)
     say(f"fork cycle {current or '-'} -> {attempt} in {time.time() - started:.0f}s (restore at the end: fork-restore {attempt})")
+
+
+# The install's live load gate (deploy-g02-cold.ps1 Install refuses without it): the same fork tree built under a second
+# assembly name (gameplay_02_fork, so it loads beside the game's own), uploaded to the running server and loaded there
+# by scratch/load_g02_fork.py. Its receipt names the DLL and its hash; a new build changes the hash, so every fork-cycle
+# needs a new gate. About 12 to 13 minutes of upload (2026-12-06).
+LOAD_GATE_TIMEOUT_S = 2400
+
+
+def load_gate_problem() -> str | None:
+    """Why the install's load gate would refuse now (the deploy script's own checks), or None when it passes."""
+    path = MAIN / ".omo/cache/fork/gameplay_02-load-result.json"
+    try:
+        load = json.loads(path.read_text(encoding="utf-8-sig"))
+        response = load.get("response") or {}
+        report = response.get("report") or ""
+        if (response.get("reason") or "").startswith("started"):
+            return "the last gate never finished (its receipt says started)"
+        if not (response.get("ok") and response.get("accepted") and "verdict=SIDE-BY-SIDE-LOADED" in report
+                and "loaderErrors=0" in report):
+            return "the last gate did not pass: " + (response.get("reason") or report)[:120]
+        import hashlib
+        if hashlib.sha256(Path(load["dll"]).read_bytes()).hexdigest() != load.get("sha256"):
+            return "the last gate was for an earlier build"
+    except FileNotFoundError:
+        return "no gate result yet"
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return f"gate result unreadable ({type(error).__name__}: {error})"
+    return None
+
+
+def server_answers(endpoint: str) -> bool:
+    """The server's bridge listener takes a connection (no command is sent)."""
+    import socket
+    host, _, port = endpoint.rpartition(":")
+    try:
+        with socket.create_connection((host, int(port)), timeout=3):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def run_staged(cmd: list[str], cwd: Path, timeout: int, head: str) -> tuple[int, str]:
+    """A long step with its stage lines passed on as they come, killed at the timeout (never a silent wait)."""
+    import threading
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    killed = threading.Event()
+
+    def kill() -> None:
+        killed.set()
+        proc.kill()
+    timer = threading.Timer(timeout, kill)
+    timer.start()
+    lines = []
+    try:
+        for line in proc.stdout:
+            lines.append(line)
+            if line.startswith(("GAMEPLAY_", "Traceback", "connect to")):
+                say(f"{head}: {line.strip()[:160]}")
+        code = proc.wait()
+    finally:
+        timer.cancel()
+    if killed.is_set():
+        lines.append(f"killed at the {timeout} s limit\n")
+    return code, "".join(lines)
+
+
+def fork_load_gate() -> None:
+    """The live load gate for this build, run here while the server is still up; stops before anything changes when
+    it cannot run or does not pass."""
+    text = run(["pwsh", "-NoProfile", "-File", str(ROOT / "scratch/build-g02-cs73.ps1"), "-AssemblyName", "gameplay_02_fork",
+                "-Root", str(MAIN)], cwd=MAIN, timeout=1200)
+    built = next((ln for ln in reversed(text.splitlines()) if ln.startswith("out:")), "")
+    if not built:
+        raise SystemExit("fork gate build (gameplay_02_fork) failed:\n" + text[-2000:])
+    say("fork gate build: " + built)
+    problem = load_gate_problem()
+    if problem is None:
+        say("fork load gate: already passed for this build")
+        return
+    if not server_answers(SERVER):
+        raise SystemExit(f"fork load gate: {problem}, and no server answers at {SERVER} to run it on. Nothing was changed. "
+                         "Boot a server (quick_loop.py run --mod --boot), then run fork-cycle again; it runs the gate "
+                         "(about 13 min) and then swaps the fork.")
+    say(f"fork load gate: {problem}; uploading the fork to the server (about 13 min, a stage line every 500 chunks)")
+    code, text = run_staged([sys.executable, str(MAIN / "scratch/load_g02_fork.py")], MAIN, LOAD_GATE_TIMEOUT_S,
+                            "fork load gate")
+    problem = load_gate_problem()
+    if problem is not None:
+        raise SystemExit(f"fork load gate failed (exit {code}): {problem}; {last_line(text)}. Nothing was changed.")
+    say("fork load gate: passed (SIDE-BY-SIDE-LOADED, loaderErrors=0)")
 
 
 def test_setup(extra: list[str] | None = None) -> None:
@@ -1694,19 +1995,65 @@ def move_aside(source: Path, target: Path) -> None:
         shutil.move(str(source), str(target))
 
 
+def free_name(path: Path) -> Path:
+    """path, or path with a UTC stamp when something is there already: an archive never overwrites an earlier one
+    (cold-test-recovered already holds the box packages of an earlier restore)."""
+    if not path.exists():
+        return path
+    return path.with_name(f"{path.stem}.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}{path.suffix}")
+
+
+def retire_unmanifested(attempt: str, folder: Path) -> str:
+    """The server's half of a restore for an attempt with no manifest.json: cold-test-recovered (2026-12-06) is a
+    receipt written by hand over packages that were already in place, and deploy-g02-cold.ps1 reads the manifest first,
+    so its Restore stops with "does not exist". The server profile's fork package and script cache move into the attempt
+    folder (never deleted) and the receipt says restored, so the next attempt's install finds a stock profile. A receipt
+    naming another package is refused. Returns the deploy script's own word for a finished restore."""
+    receipt_path = folder / "deployment.json"
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"fork restore {attempt}: no manifest and no readable receipt ({error}); boxes left as they are") from error
+    package = REAL / "Mods/Packages" / FORK_PACKAGE
+    named = receipt.get("deploymentPackage")
+    if named and os.path.normcase(os.path.abspath(named)) != os.path.normcase(os.path.abspath(package)):
+        raise SystemExit(f"fork restore {attempt}: its receipt names {named}, not {package}; boxes left as they are")
+    moved = []
+    if package.exists():
+        move_aside(package, free_name(folder / "server-fork-override.package"))
+        moved.append("package")
+    cache = REAL / "scriptCache.package"
+    if cache.exists():
+        move_aside(cache, free_name(folder / "server-profile-scriptCache.fork"))
+        moved.append("scriptCache")
+    receipt["status"] = "restored"
+    receipt["retired"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "moved": moved,
+                          "by": "quick_loop fork-restore: no manifest, so the server's fork files were moved aside here"}
+    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    return f"COLD_RESTORED without a manifest (moved {', '.join(moved) or 'nothing'})"
+
+
 def fork_restore(attempt: str) -> None:
     say("stack down: " + stack_down())
     folder = MAIN / f".omo/cache/fork/{attempt}"
-    text = run(["pwsh", "-NoProfile", "-File", "scratch/deploy-g02-cold.ps1", "-Action", "Restore", "-Attempt", attempt], cwd=MAIN)
-    say("deploy-g02-cold.ps1 Restore: " + text.strip().splitlines()[-1][:160])
+    if not (folder / "manifest.json").exists():
+        text = retire_unmanifested(attempt, folder)
+        say("fork restore without a manifest: " + text)
+    else:
+        text = run(["pwsh", "-NoProfile", "-File", "scratch/deploy-g02-cold.ps1", "-Action", "Restore", "-Attempt", attempt],
+                   cwd=MAIN)
+        say("deploy-g02-cold.ps1 Restore: " + last_line(text))
+    if "COLD_RESTORED" not in text and "COLD_RESTORE_ALREADY_APPLIED" not in text:
+        # The boxes keep the fork too: a server restored and boxes not (or the reverse) is the mixed state to avoid.
+        raise SystemExit(f"fork restore {attempt}: the server's restore did not finish ({last_line(text)}); boxes left as they are")
     for name in BOXES:
         profile = box(name)
         override = profile / "Mods/Packages" / FORK_PACKAGE
         if override.exists():
-            move_aside(override, folder / f"{name}-fork-override.package")
+            move_aside(override, free_name(folder / f"{name}-fork-override.package"))
         cache = profile / "scriptCache.package"
         if cache.exists():
-            move_aside(cache, folder / f"{name}-profile-scriptCache.fork")
+            move_aside(cache, free_name(folder / f"{name}-profile-scriptCache.fork"))
         aside = profile / f"scriptCache.{attempt}-aside.package"
         if aside.exists():
             aside.replace(cache)
@@ -1714,25 +2061,25 @@ def fork_restore(attempt: str) -> None:
                                ("Option4BookChain-checkpoint.sims3", f"{name}-world-checkpoint.sims3")):
             world = profile / "Saves" / slot
             if (world / "simsonline-world.txt").exists():
-                move_aside(world, folder / archived)
+                move_aside(world, free_name(folder / archived))
     for slot in ("Option4BookChain.sims3", "Option4BookChain-checkpoint.sims3"):
         backup = REAL / "Saves" / (slot + ".backup")
         if backup.exists():
-            move_aside(backup, folder / ("server-" + slot + ".backup"))
+            move_aside(backup, free_name(folder / ("server-" + slot + ".backup")))
     say(f"fork {attempt} restored (receipt: {json.loads((folder / 'deployment.json').read_text(encoding='utf-8-sig')).get('status')})")
 
 
-BRIDGE_TRACE_HELP = ("with --boot: boot stackctl with --bridge-trace (the controller's bridge record to "
-                     ".omo/run/server-bridge.log); also SIMSONLINE_BRIDGE_TRACE=1")
+BRIDGE_TRACE_HELP = ("record bridge frames for each launched controller, including client rejoins; "
+                     "SIMSONLINE_BRIDGE_TRACE=1 also enables capture")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="verb", required=True)
     for verb in ("fork-install", "fork-restore"):
-        sub.add_parser(verb).add_argument("attempt")
+        sub.add_parser(verb).add_argument("attempt", type=attempt_name)
     cycle = sub.add_parser("fork-cycle")
-    cycle.add_argument("--attempt", default=None, help="the attempt to install (default: the next cold-test number)")
+    cycle.add_argument("--attempt", default=None, type=attempt_name, help="the attempt to install (default: the next cold-test number)")
     cycle.add_argument("--boot", action="store_true", help="then install the mod and boot (run --mod --boot)")
     cycle.add_argument("--parallel", action="store_true", default=None, help="with --boot: both games load at once (default)")
     cycle.add_argument("--sequential", action="store_false", dest="parallel", help="with --boot: the client after the server")
@@ -1769,9 +2116,8 @@ def main() -> None:
                    help="with --boot --clients 3: the Sim player 3's game claims (Client4Box, bridge 34032; ); "
                         "default Gunther (the Goths)")
     args = parser.parse_args()
-    if getattr(args, "bridge_trace", False):
-        global BRIDGE_TRACE
-        BRIDGE_TRACE = True
+    global BRIDGE_TRACE
+    BRIDGE_TRACE = getattr(args, "bridge_trace", False)
     if getattr(args, "clients", None) is not None and not args.boot:
         raise SystemExit("--clients is a boot option: use it with --boot")
     if getattr(args, "no_gc_watch", False):
@@ -1807,6 +2153,8 @@ def main() -> None:
             raise SystemExit("--parallel / --sequential are boot modes: use them with --boot")
         if args.boot:
             fork_guard(args.no_fork_ok)
+        elif args.no_fork_ok:
+            os.environ["SIMSONLINE_NO_FORK_OK"] = "1"  # a step's relaunches (rejoin:warm, boot-client) share the choice
         if args.mod:
             if args.boot:
                 # A running TS3 can hold the package open: down first, then install, then boot.

@@ -258,7 +258,7 @@ internal sealed class ProcessMemoryBridge : IDisposable
         WriteCommandAtOffset(line, commandByteOffset, ctlSlotIndex: 0, advanceCtlCursor: false, out displacedHostLine);
     }
 
-    public void WriteCommand(string line, out string? displacedHostLine)
+    public void WriteCommand(string line, out string? displacedHostLine, Action? published = null)
     {
         displacedHostLine = null;
         if (!IsConnected)
@@ -268,10 +268,10 @@ internal sealed class ProcessMemoryBridge : IDisposable
 
         RefreshLayoutMode();
         int commandByteOffset = ResolveCommandByteOffset(out int ctlSlotIndex);
-        WriteCommandAtOffset(line, commandByteOffset, ctlSlotIndex, advanceCtlCursor: _layoutV11, out displacedHostLine);
+        WriteCommandAtOffset(line, commandByteOffset, ctlSlotIndex, advanceCtlCursor: _layoutV11, out displacedHostLine, published);
     }
 
-    private void WriteCommandAtOffset(string line, int commandByteOffset, int ctlSlotIndex, bool advanceCtlCursor, out string? displacedHostLine)
+    private void WriteCommandAtOffset(string line, int commandByteOffset, int ctlSlotIndex, bool advanceCtlCursor, out string? displacedHostLine, Action? published = null)
     {
         displacedHostLine = null;
         for (int attempt = 0; ; attempt++)
@@ -288,6 +288,7 @@ internal sealed class ProcessMemoryBridge : IDisposable
                     displacedHostLine = TryPeekDisplacedHostLine();
                     int sequence = ++_sequence;
                     WriteFrame(commandByteOffset, sequence, BridgeSharedRegionLayout.ServerSenderId, line);
+                    published?.Invoke();
                     if (advanceCtlCursor)
                     {
                         _ctlWriteCursor = (ctlSlotIndex + 1) % BridgeSharedRegionLayout.CtlSlotCount;
@@ -1373,18 +1374,25 @@ internal sealed class ProcessMemoryBridge : IDisposable
             crc32 = BridgeCrc32.Compute(payload);
             int byteOffset = BridgeSharedRegionLayout.BulkSlotByteOffset(slotIndex);
             byte[] writing = BitConverter.GetBytes(BridgeSharedRegionLayout.BulkStateCtlWriting);
-            WriteProcessMemory(_processHandle, SlotAddress(byteOffset), writing, writing.Length, out _);
+            if (!WriteProcessMemory(_processHandle, SlotAddress(byteOffset), writing, writing.Length, out IntPtr wrote)
+                || wrote.ToInt64() != writing.Length)
+                return false;
 
             byte[] header = new byte[BridgeSharedRegionLayout.BulkSlotHeaderSize];
             Array.Copy(BitConverter.GetBytes(BridgeSharedRegionLayout.BulkStateCtlWriting), 0, header, 0, 8);
             correlationId.ToByteArray().CopyTo(header, 8);
             Array.Copy(BitConverter.GetBytes(payload.Length), 0, header, 24, 4);
             Array.Copy(BitConverter.GetBytes(crc32), 0, header, 28, 4);
-            WriteProcessMemory(_processHandle, SlotAddress(byteOffset), header, header.Length, out _);
-            WriteProcessMemory(_processHandle, SlotAddress(byteOffset + BridgeSharedRegionLayout.BulkSlotHeaderSize), payload, payload.Length, out _);
-
             byte[] ready = BitConverter.GetBytes(BridgeSharedRegionLayout.BulkStateCtlReady);
-            WriteProcessMemory(_processHandle, SlotAddress(byteOffset), ready, ready.Length, out _);
+            if (!WriteProcessMemory(_processHandle, SlotAddress(byteOffset), header, header.Length, out wrote) || wrote.ToInt64() != header.Length
+                || !WriteProcessMemory(_processHandle, SlotAddress(byteOffset + BridgeSharedRegionLayout.BulkSlotHeaderSize), payload, payload.Length, out wrote) || wrote.ToInt64() != payload.Length
+                || !WriteProcessMemory(_processHandle, SlotAddress(byteOffset), ready, ready.Length, out wrote) || wrote.ToInt64() != ready.Length)
+            {
+                // This slot was reserved here and no control reference was issued.
+                byte[] empty = BitConverter.GetBytes(BridgeSharedRegionLayout.BulkStateEmpty);
+                WriteProcessMemory(_processHandle, SlotAddress(byteOffset), empty, empty.Length, out _);
+                return false;
+            }
             Trace?.Invoke($"bulk ctl slot={slotIndex} bytes={payload.Length} crc={crc32:X8}");
             return true;
         }

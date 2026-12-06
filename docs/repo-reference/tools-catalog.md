@@ -1,6 +1,6 @@
 # Tools directory catalog
 
-`git ls-files tools` reports 205 tracked files across test kits, native/managed analysis, interop experiments, research helpers, and local infrastructure. This is not a single installable product; dependencies and side effects vary. This catalog intentionally omits internal agent/coordination harness material. Read each tool's README, module docstring and current help before use.
+`git ls-files tools` reports 224 tracked files across test kits, native/managed analysis, interop experiments, research helpers, and local infrastructure. This is not a single installable product; dependencies and side effects vary. This catalog intentionally omits internal agent/coordination harness material. Read each tool's README, module docstring and current help before use.
 
 ## Main groups
 

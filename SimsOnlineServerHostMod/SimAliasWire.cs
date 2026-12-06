@@ -7,6 +7,17 @@ namespace SimsOnlineServerHost
     // (BridgeLineCodec) and the mod handler (HandleSetSimAliases).
     public static class SimAliasWire
     {
+        // An unaliased Sim from the save can still be despawned by its native description.
+        // A known alias in either direction can prove this command names a superseded instance.
+        public static bool ConflictsWithBinding(ulong objectId, ulong descriptionId,
+            System.Collections.Generic.Dictionary<ulong, ulong> byObject,
+            System.Collections.Generic.Dictionary<ulong, ulong> byDescription)
+        {
+            ulong mapped;
+            return (byObject.TryGetValue(objectId, out mapped) && mapped != descriptionId)
+                || (byDescription.TryGetValue(descriptionId, out mapped) && mapped != objectId);
+        }
+
         public const string Empty = "-";
 
         // Keeps one command line short; the controller splits larger batches.

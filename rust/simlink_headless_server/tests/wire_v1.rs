@@ -271,11 +271,15 @@ fn judge_hello_names_every_refusal_token() {
         w::judge_hello(b"HELLO|1|ring=1\n"),
         Err(w::HelloRefusal::Rejected(w::HelloToken::MissingWorldFromServer))
     );
-    // version not 1.
-    assert_eq!(
-        w::judge_hello(b"HELLO|2|ring=1,wfs=1\n"),
-        Err(w::HelloRefusal::Rejected(w::HelloToken::VersionUnsupported))
-    );
+    // v1 and v2 are welcomed as declared; any other or non-canonical number is not.
+    assert_eq!(w::judge_hello(b"HELLO|1|ring=1,wfs=1\n").map(|h| h.version), Ok(1));
+    assert_eq!(w::judge_hello(b"HELLO|2|ring=1,wfs=1\n").map(|h| h.version), Ok(m::PUBLIC_PROTOCOL_VERSION));
+    for version in ["0", "3", "02", "+2", "x"] {
+        assert_eq!(
+            w::judge_hello(format!("HELLO|{version}|ring=1,wfs=1\n").as_bytes()),
+            Err(w::HelloRefusal::Rejected(w::HelloToken::VersionUnsupported)), "{version}"
+        );
+    }
     // legacy sidecar CONNECT and the 7-field sidecar HELLO.
     assert_eq!(
         w::judge_hello(b"CONNECT|19|abc|1|1|17|15|client"),

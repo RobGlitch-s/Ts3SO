@@ -21,7 +21,7 @@ fn bounded_reader_accepts_exact_cap_and_rejects_overflow_and_partial_eof() {
 fn malformed_lines_are_named_before_close_and_client_bulk_is_refused() {
     let server = common::server();
     for (input, expected) in [
-        (b"HELLO|2|ring=1,wfs=1\n".to_vec(), "ERR|0|hello_rejected|HELLO|76657273696f6e5f756e737570706f72746564"),
+        (b"HELLO|3|ring=1,wfs=1\n".to_vec(), "ERR|0|hello_rejected|HELLO|76657273696f6e5f756e737570706f72746564"),
         ([vec![b'x'; PUBLIC_LINE_MAX_BYTES + 1], b"\n".to_vec()].concat(), "ERR|0|line_too_long|-|"),
         (b"\xff\n".to_vec(), "ERR|0|bad_line|-|"),
     ] {

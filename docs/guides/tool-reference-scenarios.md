@@ -18,7 +18,7 @@ For run options, the parser currently defines:
 |---|---|
 | `--repeat N` | Run the selected set N times; default 1, each sample has its own record. |
 | `--boot`, `--mod`, `--no-fork-ok` | Boot first; `--mod` builds/installs before launch; the last option permits boot without the local gameplay fork. |
-| `--bridge-trace` | Enable bridge tracing during boot. |
+| `--bridge-trace` | Record bridge frames for the suite's controller launches, including client rejoins and retries. |
 | `--clients {1,2,3}`, `--watch-clients 1,2` | Start or compare selected client roles; game profiles must be isolated. |
 | `--tune [SIDE:]NAME=VALUE` | Repeatable scenario-scoped tunable, restored after each scenario where supported. |
 | `--held [SIDE:]NAME=VALUE` | Record a caller-owned tunable; it is checked but not restored. |
@@ -78,6 +78,8 @@ python scripts/quick_loop.py run --help
 ```
 
 `run` can optionally build/install the mod and boot the local stack before running ordered `--step` values. It supports `--clients`, `--parallel` / `--sequential`, repeatable `--server-env` and `--client-env`, `--sims`, `--bridge-trace`, `--live-needs`, and `--no-gc-watch`. `--mod` has an effect only with `--boot`; `--clients` is also a boot option. These options can launch or alter real local game processes, so only use an operator-owned disposable profile.
+
+After a traced `quick_loop run --boot`, a separate scenario run by the same stack claim holder can reuse that trace setting for replacement clients. The harness verifies the current claim and server state against the last boot receipt. Use `scenarios.py run --bridge-trace` to enable capture for a suite that starts on an existing stack. A fresh boot defaults to tracing off. `SIMSONLINE_BRIDGE_TRACE=0` disables inherited tracing, and an explicit `--bridge-trace` takes precedence.
 
 The step runner recognizes the following forms; no maintainer-local probe filenames or paths are documented here:
 

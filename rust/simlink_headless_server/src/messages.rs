@@ -9,8 +9,14 @@
 pub use crate::error::WireError;
 
 /// The public protocol version, belonging to the public socket only (§C.2). It is not the
-/// bridge's `23`/`6` nor the sidecar's `17`/`15`; none is renumbered.
-pub const PUBLIC_PROTOCOL_VERSION: u64 = 1;
+/// bridge's `23`/`6` nor the sidecar's `17`/`15`; none is renumbered. Version 2 adds the
+/// `RequestEntityBaseline` verb and nothing else, so a v1 hello is still welcomed (as v1) and a v1
+/// session keeps the v1 verb set.
+pub const PUBLIC_PROTOCOL_VERSION: u64 = 2;
+/// The oldest public protocol version the front door still welcomes.
+pub const PUBLIC_PROTOCOL_MIN_VERSION: u64 = 1;
+/// The first public protocol version whose sessions may send `RequestEntityBaseline`.
+pub const ENTITY_BASELINE_PROTOCOL_VERSION: u64 = 2;
 /// Longest v1 line in bytes, the LF excluded (§C.1.2). A longer line is refused
 /// `ERR|0|line_too_long|-|` and the connection closes; the reader never buffers past the cap.
 pub const PUBLIC_LINE_MAX_BYTES: usize = 4_194_304;
@@ -362,6 +368,7 @@ pub enum RefusalCode {
     // The front door's own codes (§D.2, §C.1.2, §F.2).
     LineTooLong,
     BulkMalformed,
+    StaticBootstrapUnsupported,
 }
 
 impl RefusalCode {
@@ -396,6 +403,7 @@ impl RefusalCode {
             Self::NotRun => "NotRun",
             Self::LineTooLong => "line_too_long",
             Self::BulkMalformed => "bulk_malformed",
+            Self::StaticBootstrapUnsupported => "StaticBootstrapUnsupported",
         }
     }
 
@@ -406,7 +414,7 @@ impl RefusalCode {
     }
 
     /// Every code in the table, for the gate-3 artifact and its coverage test.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::UnauthorizedClientInsertion,
         Self::ClientWorldServiceSuppressed,
         Self::NativeOracleOwned,
@@ -433,6 +441,7 @@ impl RefusalCode {
         Self::NotRun,
         Self::LineTooLong,
         Self::BulkMalformed,
+        Self::StaticBootstrapUnsupported,
     ];
 }
 
@@ -499,7 +508,7 @@ impl Caps {
 /// A client `HELLO|1|<caps>` (§C.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hello {
-    /// The declared protocol version; the front door accepts only [`PUBLIC_PROTOCOL_VERSION`].
+    /// The declared protocol version, [`PUBLIC_PROTOCOL_MIN_VERSION`]..=[`PUBLIC_PROTOCOL_VERSION`].
     pub version: u64,
     /// The declared client caps.
     pub caps: Caps,
@@ -508,7 +517,7 @@ pub struct Hello {
 /// A server `WELCOME|1|<epoch>|<server caps>` (§C.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Welcome {
-    /// Always [`PUBLIC_PROTOCOL_VERSION`].
+    /// The version the client's hello declared (the front door echoes it).
     pub version: u64,
     /// The u32 stream epoch, new per server process start (§C.2, §E).
     pub epoch: u32,

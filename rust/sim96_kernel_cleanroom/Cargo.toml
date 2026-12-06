@@ -71,6 +71,10 @@ path = "tools/wave7_scenario_probe.rs"
 name = "wave8_alpha_readiness_probe"
 path = "tools/wave8_alpha_readiness_probe.rs"
 
+[[bin]]
+name = "dbpf_inspect"
+path = "tools/dbpf_inspect.rs"
+
 [lints.rust]
 unsafe_code = "forbid"
 

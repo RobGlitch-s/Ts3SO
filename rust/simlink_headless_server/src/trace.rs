@@ -133,16 +133,32 @@ impl Replay {
             }
             "history" => {
                 let mut pages = row.get("pages").and_then(Value::as_array).ok_or_else(|| io::Error::other("missing history pages"))?.iter();
-                let history = crate::presentation::gather_history(&[55], |args| {
+                let mut fixture_error = None;
+                match crate::presentation::gather_history(&[55], |args| {
                     let report = if args[0] == "snapshot" { text(row, "drivers") } else {
                         pages.next().ok_or_else(|| io::Error::other("history page missing")).and_then(|page| text(page, "report"))
-                    }.map_err(|e| crate::DriverError(e.to_string()))?;
-                    Ok(report.to_owned())
-                }).map_err(io::Error::other)?;
-                output.push(json!({"history_trimmed":history.history_trimmed}));
-                for batch in history.batches() {
-                    output.extend(self.route(self.event("SimAnimation", vec![m::enc_list(&batch.iter().map(|s| m::hex_encode(s)).collect::<Vec<_>>())]),
-                        None, Some(ConnId(number(row, "connection")?))));
+                    };
+                    match report {
+                        Ok(report) => Ok(report.to_owned()),
+                        Err(err) => {
+                            let message = err.to_string();
+                            fixture_error = Some(io::Error::other(message.clone()));
+                            Err(crate::DriverError(message))
+                        }
+                    }
+                }) {
+                    Ok(history) => {
+                        output.push(json!({"history_trimmed":history.history_trimmed}));
+                        for batch in history.batches() {
+                            output.extend(self.route(self.event("SimAnimation", vec![m::enc_list(&batch.iter().map(|s| m::hex_encode(s)).collect::<Vec<_>>())]),
+                                None, Some(ConnId(number(row, "connection")?))));
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(err) = fixture_error { return Err(err); }
+                        if !error.0.contains("page limit") { return Err(io::Error::other(error)); }
+                        output.push(json!({"history_trimmed":0,"history_failed":true}));
+                    }
                 }
             }
             "cadence" => {

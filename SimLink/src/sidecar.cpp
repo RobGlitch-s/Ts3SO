@@ -63,9 +63,15 @@
 
 #include "chunk_reserve.h"
 #include "onscreen.h"
+#include "rootmotion.h"
 #include "free_ring.h"
 #include "gc_heap.h"
+#include "initobj_fix.h"
+#include "no_idle.h"
+#include "no_present.h"
+#include "pacing.h"
 #include "sequence_guard.h"
+#include "stall_watch.h"
 #include "gc_gate.h"
 #include "ring.h"
 #include "sacs_patch.h"
@@ -413,7 +419,7 @@ unsigned char* ResolveDriver(uint32_t handle)
     return driver;
 }
 
-// the same read-only predicate used by the engine's finished-machine cleanup
+// The same read-only predicate used by the engine's finished-machine cleanup
 // (RVA 0x54e940/0x54e9c0). It checks pending requests, graph activity and actor state work,
 // not reference lifetime or which other driver most recently animated the host.
 int __cdecl SimLinkSacsHasNoPendingWork(int handle)
@@ -553,6 +559,14 @@ uint32_t RegisterInternalCalls()
         add("SimsOnlineServerHost.SimLinkNative::SacsWalkerCarry", reinterpret_cast<const void*>(&simlink::sacs::WalkerCarry));
         add("SimsOnlineServerHost.SimLinkNative::SacsWalkerCounter", reinterpret_cast<const void*>(&simlink::sacs::WalkerCounter));
         add("SimsOnlineServerHost.SimLinkNative::SacsGcHeap", reinterpret_cast<const void*>(&simlink::gcheap::Counter));
+        add("SimsOnlineServerHost.SimLinkNative::SacsNoIdle", reinterpret_cast<const void*>(&simlink::noidle::Counter));
+        add("SimsOnlineServerHost.SimLinkNative::SacsNoPresent", reinterpret_cast<const void*>(&simlink::nopresent::Counter));
+        add("SimsOnlineServerHost.SimLinkNative::SacsInitobj", reinterpret_cast<const void*>(&simlink::initobj::Counter));
+        add("SimsOnlineServerHost.SimLinkNative::StallBeat", reinterpret_cast<const void*>(&simlink::stallwatch::Beat));
+        add("SimsOnlineServerHost.SimLinkNative::StallCounter", reinterpret_cast<const void*>(&simlink::stallwatch::Counter));
+        add("SimsOnlineServerHost.SimLinkNative::StallWord", reinterpret_cast<const void*>(&simlink::stallwatch::RecordWord));
+        add("SimsOnlineServerHost.SimLinkNative::SacsPacing", reinterpret_cast<const void*>(&simlink::pacing::Counter));
+        add("SimsOnlineServerHost.SimLinkNative::RootMotion", reinterpret_cast<const void*>(&simlink::rootmotion::RootMotion));
         return simlink::ErrorNone;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -684,6 +698,15 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
             simlink::freering::Install(module);  // with SIMLINK_FREERING=1 only; before the game runs
             simlink::chunkreserve::Install(module);  // unless SIMLINK_CHUNKRESERVE=0; before the game runs
             simlink::onscreen::Install(module);      // unless SIMLINK_ONSCREEN=0; before the game routes a Sim
+            simlink::rootmotion::Install(module);    // unless SIMLINK_ROOTMOTION=0; a no-op until an object is switched
+            simlink::rootmotion::StartRegistrar(kRegistrarVa, kIcallTableVa);  // RootMotion in every game, clients too
+            simlink::noidle::Install(module);        // with SIMLINK_NOIDLE=1 only; before the main loop runs
+            simlink::nopresent::Install(module);     // with SIMLINK_NOPRESENT=1 only (server); before the main loop runs
+            simlink::initobj::Install(module);       // with SIMLINK_INITOBJFIX=1 or =w only; before the script host
+                                                     // transforms a method
+            simlink::stallwatch::Install(module);    // with SIMLINK_STALLWATCH=<ms> only; two watch threads, no write
+            simlink::pacing::Install(module);        // with SIMLINK_TIMERQOS=1 or SIMLINK_PACEPROBE=1 only; one
+                                                     // thread, no write to the game's code
             simlink::gcheap::Install(module);        // pins (reads only); rows unless SIMLINK_GCHEAP=0, timer with
                                                      // SIMLINK_GCFORCED=1; before GC_init runs
         }

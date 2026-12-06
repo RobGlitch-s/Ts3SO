@@ -53,6 +53,28 @@ def hello(stream):
 
 
 class LineConnectionTests(unittest.TestCase):
+    def test_json_gohere_without_join_returns_only_its_own_ack(self):
+        received = []
+
+        def server(stream):
+            request = json.loads(stream.readline())
+            received.append(request)
+            self.assertEqual(request["$type"], "queue_interaction")
+            self.assertEqual(request["interaction"]["targetPosition"], {"x": 4, "y": 1, "z": 2})
+            write(stream, json.dumps({"$type": "command_accepted", "commandId": "unrelated"}))
+            write(stream, json.dumps({"$type": "command_accepted", "commandId": request["commandId"]}))
+
+        with peer(server) as endpoint:
+            conn = simctl.Conn(endpoint, 2, wire="json", player_id=2, join=False)
+            try:
+                ok, reason, ack = conn.command("queue_interaction", wait_for="command_accepted", playerId=2,
+                                               interaction=simctl.gohere_request(42, 4, 1, 2))
+            finally:
+                conn.close()
+        self.assertTrue(ok)
+        self.assertIsNone(reason)
+        self.assertEqual(ack, {"$type": "command_accepted", "commandId": received[0]["commandId"]})
+
     def test_default_json_bytes_and_no_join(self):
         def server(stream):
             command = json.loads(stream.readline())

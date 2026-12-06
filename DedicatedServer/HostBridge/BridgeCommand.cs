@@ -163,13 +163,17 @@ public abstract record BridgeCommand(Guid CorrelationId)
     public sealed record ImportSimDescription(Guid CorrelationId, SimDescriptionPayload Payload) : BridgeCommand(CorrelationId);
 
     /// <summary> presentation stream (server role): the animation-call recorder. Args are the
-    /// verb's own fields (ring-on | dump sinceSeq [targets] | snapshot targets | snapshot-driver handle offset).
+    /// verb's own fields (ring-on | dump sinceSeq [targets] | snapshot targets | snapshot-driver handle offset |
+    /// snapshot-drivers handle:offset,... snapshot maxChars).
     /// Wire: SACS_RECORDER|corrId|args...</summary>
     public sealed record SacsRecorder(Guid CorrelationId, IReadOnlyList<string> Args) : BridgeCommand(CorrelationId);
 
     /// <summary> presentation stream (client role): replay recorded animation calls on this
     /// client's instances. Wire: SACS_REPLAY|corrId|hex(UTF-8 lines joined by '\n').</summary>
     public sealed record SacsReplay(Guid CorrelationId, IReadOnlyList<string> Lines) : BridgeCommand(CorrelationId);
+
+    /// <summary>Ordered ordinary replay frames for a mod advertising sacs-replay-bulk. The host materializes the BULK_REF.</summary>
+    internal sealed record SacsReplayGroup(Guid CorrelationId, string[][] Batches) : BridgeCommand(CorrelationId);
 
     /// <summary>
     /// read-only mod-state report for controller re-attach. Returns DIAG_STATE_REPORT
@@ -306,6 +310,11 @@ public abstract record BridgeCommand(Guid CorrelationId)
     public sealed record ProbeSimSkill(Guid CorrelationId, ulong SimObjectId, string SkillName) : BridgeCommand(CorrelationId);
     /// <summary>M4 P4.3: client-role state write for Sim autonomy (idempotent absolute-set semantics). Disabled=true wraps Sim.Autonomy.IncrementAutonomyDisabled when currently enabled; Disabled=false wraps DecrementAutonomyDisabled when currently disabled.</summary>
     public sealed record ApplyAutonomy(Guid CorrelationId, ulong SimObjectId, bool Disabled) : BridgeCommand(CorrelationId);
+
+    internal sealed record GuardedPositions(Guid CorrelationId, IReadOnlyList<(ulong SimObjectId, Vector3Dto Position)> Positions) : BridgeCommand(CorrelationId);
+    internal sealed record ReleaseSnapshotGuard(Guid CorrelationId, ulong SimObjectId) : BridgeCommand(CorrelationId);
+
+    internal sealed record SuppressAutonomyBatch(Guid CorrelationId, IReadOnlyList<ulong> SimObjectIds) : BridgeCommand(CorrelationId);
 
     /// <summary>M4 P4.3: read a Sim's current autonomy state. Returns SIM_AUTONOMY_PROBE with sim=&lt;id&gt;;enabled=&lt;bool&gt;;disabledCount=&lt;int&gt;.</summary>
     public sealed record ProbeSimAutonomy(Guid CorrelationId, ulong SimObjectId) : BridgeCommand(CorrelationId);

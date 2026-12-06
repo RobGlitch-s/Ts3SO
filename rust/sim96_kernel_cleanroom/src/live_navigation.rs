@@ -62,6 +62,20 @@ impl Snapshot {
     pub fn content_hash(&self) -> u64 { self.nav.header.content_hash }
     pub fn graph(&self) -> &NavGraph { &self.graph }
 
+    /// Resolve `(entry_slot, exit_slot)` oriented to `edge`'s traversal direction.
+    pub fn portal_slots_for_edge(&self, edge: &crate::routing_astar::PortalEdge) -> Option<(u32, u32)> {
+        let portal = self.nav.portals.get(edge.portal_id as usize)?;
+        let binding = self.bindings.portals.get(edge.portal_id as usize)?;
+        if binding.object_id == 0 || binding.object_id != edge.door_guid {
+            return None;
+        }
+        if edge.from_cell == portal.cell_b && edge.to_cell == portal.cell_a {
+            Some((binding.exit_slot, binding.entry_slot))
+        } else {
+            Some((binding.entry_slot, binding.exit_slot))
+        }
+    }
+
     /// Millimetres round to centimetres, halves away from zero, including negatives.
     pub fn quantize_mm(position: [i32; 3]) -> [i32; 3] {
         position.map(|v| ((i64::from(v) + if v < 0 { -5 } else { 5 }) / 10) as i32)

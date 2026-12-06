@@ -9,7 +9,7 @@
 use crate::error::WireError;
 use crate::messages::{
     is_identifier, is_legal_field, Ack, BulkChunk, Caps, Command, ErrFrame, Event, Hello,
-    MenuRefusal, RefusalCode, Welcome, PUBLIC_LINE_MAX_BYTES, PUBLIC_PROTOCOL_VERSION,
+    MenuRefusal, RefusalCode, Welcome, PUBLIC_LINE_MAX_BYTES, PUBLIC_PROTOCOL_MIN_VERSION, PUBLIC_PROTOCOL_VERSION,
 };
 
 use sim96_kernel_cleanroom::runtime_bridge::hello_verdict;
@@ -48,6 +48,9 @@ pub const TAG_REQUEST_SNAPSHOT: &str = "RequestSnapshot";
 /// The read-only `RequestSimDescription` request an unjoined connection may send (§E;
 /// `ClientListenerServer.cs:1526`).
 pub const TAG_REQUEST_SIM_DESCRIPTION: &str = "RequestSimDescription";
+/// Public protocol v2: `RequestEntityBaseline <entityWireId>`, a fresh history baseline of one
+/// streamed entity for the requesting connection alone. Answered by the front door; never forwarded.
+pub const TAG_REQUEST_ENTITY_BASELINE: &str = "RequestEntityBaseline";
 /// The commands an unjoined connection may send on the public socket, whatever its address:
 /// `JoinSession` and the three read-only requests the controller's authority gate allows
 /// (`ClientListenerServer.cs:1525-1529`; card 57 §E, §H row 8). One named list, so the gate and
@@ -474,9 +477,15 @@ pub fn judge_hello(raw_first_line: &[u8]) -> Result<Hello, HelloRefusal> {
     if fields.len() == 7 {
         return Err(HelloRefusal::Rejected(HelloToken::LegacySidecarHello));
     }
-    if fields.get(1).copied() != Some("1") {
+    // Canonical decimal only: "01" or "+2" is not a version this front door speaks.
+    let version = match fields.get(1).copied() {
+        Some(v) if !v.starts_with(['0', '+']) => v.parse::<u64>().ok()
+            .filter(|v| (PUBLIC_PROTOCOL_MIN_VERSION..=PUBLIC_PROTOCOL_VERSION).contains(v)),
+        _ => None,
+    };
+    let Some(version) = version else {
         return Err(HelloRefusal::Rejected(HelloToken::VersionUnsupported));
-    }
+    };
     if fields.len() != 3 { return Err(HelloRefusal::BadLine); }
     let caps_field = fields.get(2).copied().unwrap_or("");
     // A malformed caps field is a line fault (`bad_line`), not a version problem (N5).
@@ -487,7 +496,7 @@ pub fn judge_hello(raw_first_line: &[u8]) -> Result<Hello, HelloRefusal> {
     let env = client_env_from_caps(&caps);
     match hello_verdict(&env) {
         Ok(()) => Ok(Hello {
-            version: PUBLIC_PROTOCOL_VERSION,
+            version,
             caps,
         }),
         Err(HelloRejection::MissingSimlinkRing) => {

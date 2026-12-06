@@ -12,16 +12,16 @@
   ],
   "start": "park",
   "steps": [
-    "probe:server:scratch/ConvPairProbe.cs",
+    "probe:server:scenarios/probes/ConvPairProbe.cs",
     "act:Jennifer sim:Iliana social:Chat --wait 40",
     "until:server:Jennifer:^(?:[^|]*\\|){6}SocializingPosture\\|:20",
-    "probe:server:scratch/ConvActiveProbe.cs",
-    "probe:1:scratch/ConversationProbe.cs",
-    "probe:1:scratch/ConvHudLeaveProbe.cs",
+    "probe:server:scenarios/probes/ConvActiveProbe.cs",
+    "probe:1:scenarios/probes/ConversationProbe.cs",
+    "probe:1:scenarios/probes/ConvHudLeaveProbe.cs",
     "until:server:Jennifer:^(?:[^|]*\\|){9}(?![^|]*SocialInteraction):30",
     "sleep:4",
-    "probe:1:scratch/ConversationProbe.cs",
-    "probe:server:scratch/ConversationProbe.cs"
+    "probe:1:scenarios/probes/ConversationProbe.cs",
+    "probe:server:scenarios/probes/ConversationProbe.cs"
   ],
   "watch": {
     "sims": [
@@ -31,8 +31,8 @@
     "seconds": 60
   },
   "after": [
-    "assert:client:probe scratch/ConversationProbe.cs:convs\\s*=\\s*Gunther:[^,]*,Iliana:none,Jennifer:none,",
-    "assert:server:probe scratch/ConversationProbe.cs:convs\\s*=\\s*Gunther:[^,]*,Iliana:none,Jennifer:none,",
+    "assert:client:probe scenarios/probes/ConversationProbe.cs:convs\\s*=\\s*Gunther:[^,]*,Iliana:none,Jennifer:none,",
+    "assert:server:probe scenarios/probes/ConversationProbe.cs:convs\\s*=\\s*Gunther:[^,]*,Iliana:none,Jennifer:none,",
     "rose:client:SACS_REPLAY 00:leaveIntentsSent",
     "nonotice:1:Can't do"
   ],

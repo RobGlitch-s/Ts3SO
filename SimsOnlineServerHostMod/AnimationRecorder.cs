@@ -23,11 +23,31 @@ namespace SimsOnlineServerHost
     internal sealed class AnimationRecorder : IAnimation
     {
         private readonly IAnimation mInner;
+        private static readonly AnimationSafety.StopAllGuard sStopGuard = new AnimationSafety.StopAllGuard();
         internal static long Lines;
 
         private AnimationRecorder(IAnimation inner)
         {
             mInner = inner;
+        }
+
+        internal static bool IsValidTarget(ulong objectId)
+        {
+            if (objectId == 0uL)
+            {
+                return false;
+            }
+
+            try
+            {
+                ObjectGuid id = new ObjectGuid(objectId);
+                return id.IsValid && Objects.IsValid(id);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return false;
+            }
         }
 
         private static FieldInfo InstanceField()
@@ -204,6 +224,8 @@ namespace SimsOnlineServerHost
 
         public void SetBoneTimeRotation(ObjectGuid objId, uint boneId, float timeScale)
         {
+            // Clamp non-finite or extreme playback speeds before forwarding or recording.
+            timeScale = AnimationSafety.ClampTimeScale(timeScale);
             mInner.SetBoneTimeRotation(objId, boneId, timeScale);
             Record(objId, "r|" + boneId.ToString(CultureInfo.InvariantCulture) + "|" + F(timeScale));
         }
@@ -216,18 +238,36 @@ namespace SimsOnlineServerHost
 
         public void PlayAnimation(ObjectGuid id, uint track, ResourceKey clipKey, float timeScale, bool yield)
         {
+            // Clamp non-finite or extreme playback speeds and clear any prior stop debounce on new playback.
+            timeScale = AnimationSafety.ClampTimeScale(timeScale);
+            if (id.IsValid)
+            {
+                sStopGuard.NoteActivity(id.Value);
+            }
+
             Record(id, "p|" + track.ToString(CultureInfo.InvariantCulture) + "|" + Key(clipKey) + "|" + F(timeScale));
             mInner.PlayAnimation(id, track, clipKey, timeScale, yield);
         }
 
         public void StartPose(ObjectGuid id, uint track, ResourceKey clipKey)
         {
+            if (id.IsValid)
+            {
+                sStopGuard.NoteActivity(id.Value);
+            }
+
             mInner.StartPose(id, track, clipKey);
             Record(id, "s|" + track.ToString(CultureInfo.InvariantCulture) + "|" + Key(clipKey));
         }
 
         public void StopAllAnimation(ObjectGuid id)
         {
+            // Debounce redundant StopAllAnimation requests and verify valid handles before invoking native code.
+            if (!sStopGuard.ShouldForward(id.Value, AnimationSafety.UtcNowMs(), new AnimationSafety.ObjectValidityCheck(IsValidTarget)))
+            {
+                return;
+            }
+
             mInner.StopAllAnimation(id);
             Record(id, "z");
         }
@@ -240,6 +280,11 @@ namespace SimsOnlineServerHost
 
         public uint StartRandomClipController(ObjectGuid objectId, uint track, float blendTime, ResourceKey trackMaskKey, ResourceKey[] resourceKeys, float[] weights, float[] repeats)
         {
+            if (objectId.IsValid)
+            {
+                sStopGuard.NoteActivity(objectId.Value);
+            }
+
             uint controller = mInner.StartRandomClipController(objectId, track, blendTime, trackMaskKey, resourceKeys, weights, repeats);
             Record(objectId, "q|" + controller.ToString(CultureInfo.InvariantCulture) + "|" + track.ToString(CultureInfo.InvariantCulture) + "|" + F(blendTime)
                 + "|" + Key(trackMaskKey).Replace('|', '~') + "|" + Keys(resourceKeys) + "|" + Floats(weights) + "|" + Floats(repeats));
@@ -274,6 +319,11 @@ namespace SimsOnlineServerHost
 
         public void PlayProcedurallyMotionAccumulatedAnimation(ObjectGuid id, uint track, ResourceKey clipKey, Vector3 startPos, Vector3 endPos)
         {
+            if (id.IsValid)
+            {
+                sStopGuard.NoteActivity(id.Value);
+            }
+
             Record(id, "a|" + track.ToString(CultureInfo.InvariantCulture) + "|" + Key(clipKey) + "|" + F(startPos.x) + "|" + F(startPos.y) + "|" + F(startPos.z)
                 + "|" + F(endPos.x) + "|" + F(endPos.y) + "|" + F(endPos.z));
             mInner.PlayProcedurallyMotionAccumulatedAnimation(id, track, clipKey, startPos, endPos);

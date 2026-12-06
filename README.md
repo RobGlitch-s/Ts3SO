@@ -48,12 +48,13 @@ The host decides gameplay outcomes; clients mirror state and show the results. R
 ## Documentation
 
 Full documentation lives in [`docs/`](docs/index.md) and is published at the
-[Sims3Online public documentation site](https://obsidiannetwork.github.io/Sims3Online-docs/).
+[Sims3Online public documentation site](https://wiki.sims3online.dev/). The project home page is
+[sims3online.dev](https://sims3online.dev/).
 
 | I want to... | Start here |
 | --- | --- |
 | Understand the project | [Overview](docs/overview.md), [architecture](docs/architecture.md), [status](docs/status.md) |
-| Set up and build | [Developer setup](docs/development.md), [testing](docs/testing.md) |
+| Set up and build | [Easy setup](docs/guides/easy-setup.md), [developer setup](docs/development.md), [testing](docs/testing.md) |
 | Run the server | [Dedicated server CLI](docs/server-cli.md), [troubleshooting](docs/troubleshooting.md) |
 | Look up the wire format | [Network protocol](docs/protocol.md), [protocol reference](docs/protocol-reference/index.md) |
 | Browse the code | [Components](docs/components.md), [code reference](docs/code-reference/index.md), [repository reference](docs/repo-reference/index.md) |
@@ -81,10 +82,11 @@ dotnet run --project DedicatedServer.Tests/SimsOnline.DedicatedServer.Tests.cspr
 ```
 
 For the Python lint and test checks used by CI, install the development dependencies with Python
-3.12 or later and run:
+3.12 or later and run (or use the guided [easy setup guide](docs/guides/easy-setup.md) via `scripts/bootstrap.py`):
 
 ```sh
-python -m pip install -r requirements-dev.txt
+python scripts/bootstrap.py check
+python scripts/bootstrap.py install-deps
 python scripts/dev.py check
 ```
 
@@ -95,8 +97,9 @@ The host mod's full compile and live scenarios are separate, game-backed validat
 compatible, legally acquired *The Sims 3* installation is required to run the game. The game and
 reference assemblies are not distributed here; compiling the engine-coupled mod sources requires
 locally supplied assemblies you are legally permitted to use. See the
-[reference assembly policy](refs/sims3/README.md), [developer setup](docs/development.md), and
-[testing guide](docs/testing.md) for the boundaries and next steps.
+[reference assembly policy](refs/sims3/README.md), [easy setup guide](docs/guides/easy-setup.md),
+[developer setup](docs/development.md), and [testing guide](docs/testing.md) for the boundaries
+and next steps.
 
 ## Contributing
 

@@ -72,10 +72,12 @@ run an [in-game scenario](#in-game-scenarios) separately.
 
 ## Python tooling checks
 
-Python development checks require the dependencies in `requirements-dev.txt`:
+Python development checks require the dependencies in `requirements-dev.txt` (see the
+[easy setup guide](guides/easy-setup.md) for guided prerequisite checks):
 
 ```sh
-python -m pip install -r requirements-dev.txt
+python scripts/bootstrap.py check
+python scripts/bootstrap.py install-deps
 python scripts/dev.py doctor
 python scripts/dev.py lint
 python scripts/dev.py test

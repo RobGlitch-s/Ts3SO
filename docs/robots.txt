@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://obsidiannetwork.github.io/Sims3Online-docs/sitemap.xml
+Sitemap: https://wiki.sims3online.dev/sitemap.xml

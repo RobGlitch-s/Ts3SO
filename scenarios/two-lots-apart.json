@@ -34,5 +34,5 @@
     "nonotice:2:Can't do",
     "drivers"
   ],
-  "expect": "known-failing: every step passes since the inventory-pick fix (player 2's Browse the Web runs on the server, HUD 1 then 0 on cancel); the motion fails because GoToLot drives: the server's Pablo gets in a vehicle (GetInVehicleRouteAction, SittingInVehicle.Idle) and moves at 15 to 26 m/s, and the client's copy jumps up to 145 m in half a second by 'mirror posture snap' during the drive (run 20261021-222834, scenarios.py explain two-lots-walk, 2026-10-21) Tickets: (vehicle presentation), ."
+  "expect": "known-failing: the reset fails in the last four runs (021809, 055605, 072806, 092025). In suite 12 the server's Pablo was 1.19 m off his start (1127.40, 988.90): the game queues a Terrain.RouteAway from that spot during the reset. PR 425 reads the game's idle check there in suite 13, and the start spot moves to where the game leaves him (as PR 401 did). Before that, every step passed since the inventory-pick fix, and the motion failed because GoToLot drives and the client's copy jumps on the vehicle machine f974c01809e2e249:577793763 (SittingInVehicle). Tickets: (vehicle jumps), ."
 }

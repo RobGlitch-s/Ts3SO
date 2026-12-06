@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using SimsOnline.DedicatedServer.Authority;
 using SimsOnline.DedicatedServer.Protocol;
 
 namespace SimsOnline.DedicatedServer.Tests;
@@ -133,9 +134,9 @@ internal static partial class Program
         string mapped = PublicLineCodecV1.EncodeCommand(original, ulong.MaxValue, ids.Map);
         Assert(PublicLineCodecV1.DecodeCommandValue(mapped, ids.Resolve) == original, "No GUID truncation.");
         Assert(PublicLineCodecV1.WireIdFromGuid(PublicLineCodecV1.GuidFromWireId(ulong.MaxValue)) == ulong.MaxValue, "Full u64 command id.");
-        Assert(PublicLineCodecV1.EncodeHello("ring=1,wfs=1,role=client") == "HELLO|1|ring=1,wfs=1,role=client", "HELLO grammar.");
+        Assert(PublicLineCodecV1.EncodeHello("ring=1,wfs=1,role=client") == "HELLO|2|ring=1,wfs=1,role=client", "HELLO grammar.");
         Assert(PublicLineCodecV1.DecodeHello("HELLO|1|ring=1,wfs=1").Caps == "ring=1,wfs=1", "HELLO decode.");
-        Assert(PublicLineCodecV1.EncodeWelcome(7) == "WELCOME|1|7|", "WELCOME grammar.");
+        Assert(PublicLineCodecV1.EncodeWelcome(7) == "WELCOME|2|7|", "WELCOME grammar.");
         Assert(PublicLineCodecV1.DecodeWelcome("WELCOME|1|4294967295|").Epoch == uint.MaxValue, "epoch width.");
         Assert(PublicLineCodecV1.EncodeAck(new(7, "ClaimSim", new[] { "1" })) == "ACK|7|ClaimSim|1", "ACK grammar.");
         Assert(PublicLineCodecV1.DecodeAck("ACK|7|ClaimSim|1").Fields.Single() == "1", "ACK decode.");
@@ -159,6 +160,30 @@ internal static partial class Program
             == (RefusalCode.TestFailed, PublicLineCodecV1.HexEncode("The sim is asleep")), "Recorded ERROR tooltip split.");
         Assert(PublicLineCodecV1.SplitAddTooltip("no tooltip").HexText == PublicLineCodecV1.HexEncode("no tooltip"), "Rust unsplit text.");
         Assert(PublicLineCodecV1.DecodeError("ERR|0|line_too_long|-|").Code == RefusalCode.LineTooLong, "Named oversized line.");
+    }
+
+    [Test("PublicLineCodec.RequestEntityBaselineRoundTrip")]
+    private static void PublicLineCodecRequestEntityBaselineRoundTrip()
+    {
+        Assert(PublicLineCodecV1.PUBLIC_PROTOCOL_VERSION == 2 && PublicLineCodecV1.PUBLIC_PROTOCOL_MIN_VERSION == 1,
+            "Public wire v2, still welcoming v1.");
+        var command = new ClientCommand.RequestEntityBaseline(PublicLineCodecV1.GuidFromWireId(99), 42, ulong.MaxValue);
+        string line = PublicLineCodecV1.EncodeCommand(command, 7);
+        Assert(line == "CMD|7|RequestEntityBaseline|99|42|" + ulong.MaxValue.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "RequestEntityBaseline grammar: " + line);
+        Assert(PublicLineCodecV1.DecodeCommandValue(line) == command, "RequestEntityBaseline round trip.");
+    }
+
+    [Test("AuthoritativeSession.RejectsRequestEntityBaseline")]
+    private static void AuthoritativeSessionRejectsRequestEntityBaseline()
+    {
+        AuthoritativeSession session = new AuthoritativeSession(new InMemoryAuthoritativeHost());
+        session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 1, "alice"), CancellationToken.None).GetAwaiter().GetResult();
+        Guid id = Guid.NewGuid();
+        CommandResult result = session.HandleCommandAsync(new ClientCommand.RequestEntityBaseline(id, 1, 500uL), CancellationToken.None)
+            .GetAwaiter().GetResult();
+        Assert(!result.IsAccepted && result.CommandId == id && result.RejectionReason == "entity_baseline_unsupported",
+            "The C# server refuses the v2 baseline verb instead of forwarding it: " + result.RejectionReason);
     }
 
     [Test("PublicLineCodec.CompositesAndMalformedInput")]

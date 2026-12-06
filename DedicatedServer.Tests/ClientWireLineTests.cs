@@ -39,17 +39,17 @@ internal static partial class Program
         }
         async Task<ServerEvent> Next(StreamReader source) => PublicProtocolCodec.DecodeEvent(
             await (Task<string>)read.Invoke(wire, [source, deadline.Token])!);
-        Assert(!(await Connect("WELCOME|1|9|\n")).Warm && Property<uint?>("Epoch") == 9, "Cold handshake retains epoch.");
+        Assert(!(await Connect("WELCOME|2|9|\n")).Warm && Property<uint?>("Epoch") == 9, "Cold handshake retains epoch.");
         Guid joinId = Guid.NewGuid();
         encode.Invoke(wire, [new ClientCommand.JoinSession(joinId, 7, "token")]);
-        string token = "0123456789abcdef0123456789abcdef";
+        string resumeLease = "0123456789abcdef0123456789abcdef";
         using StreamReader initial = new(new MemoryStream(Encoding.UTF8.GetBytes(
-            $"ACK|1|JoinSession|ok|resume_token={token}|b1\nBULK|1|0|1|b2s=\n"
+            $"ACK|1|JoinSession|ok|resume_token={resumeLease}|b1\nBULK|1|0|1|b2s=\n"
             + "EV|2|0|0|GameSpeedChanged|Normal\nEV|4|0|0|SimAnimation|b2\n"
             + "EV|5|0|0|GameSpeedChanged|Pause\nBULK|2|0|2|Ww==\nBULK|2|1|2|MzFd\n")));
         Assert(await Next(initial) is ServerEvent.CommandAccepted { CommandId: var command } && command == joinId,
             "Trailing token and ACK bulk preserve acceptance.");
-        Assert(Property<string>("ResumeToken") == token && Property<ulong>("LastDeliveredSeq") == 0,
+        Assert(Property<string>("ResumeToken") == resumeLease && Property<ulong>("LastDeliveredSeq") == 0,
             "ACK never advances EV cursor.");
         Assert(await Next(initial) is ServerEvent.GameSpeedChanged && Property<ulong>("LastDeliveredSeq") == 2,
             "Delivered event advances cursor.");
@@ -57,8 +57,8 @@ internal static partial class Program
             "Bulk event advances only on completion; queued seq 5 is not delivered yet.");
         ClientCommand claim = new ClientCommand.ClaimSim(Guid.NewGuid(), 7, 55);
         string before = (string)encode.Invoke(wire, [claim])!;
-        var warm = await Connect("WELCOME|1|9|\nRESUME_OK|9|5|1\n");
-        Assert(warm.Warm && warm.Hello.Contains($",resume=9.4,resume_token={token}", StringComparison.Ordinal),
+        var warm = await Connect("WELCOME|2|9|\nRESUME_OK|9|5|1\n");
+        Assert(warm.Warm && warm.Hello.Contains($",resume=9.4,resume_token={resumeLease}", StringComparison.Ordinal),
             "Warm hello carries exact epoch, delivered cursor and private credential.");
         Assert((string)encode.Invoke(wire, [claim])! == before, "Warm handshake preserves command and correlation identity.");
         using StreamReader replay = new(new MemoryStream(Encoding.UTF8.GetBytes(
@@ -66,7 +66,7 @@ internal static partial class Program
         Assert(await Next(replay) is ServerEvent.GameSpeedChanged { Speed: GameSpeed.Pause }, "Queued event is replayed once.");
         Assert(await Next(replay) is ServerEvent.SimAnimation && Property<ulong>("LastDeliveredSeq") == 6,
             "Bulk progression survives warm reconnect.");
-        var fresh = await Connect("WELCOME|1|10|\nRESUME_FRESH|10\n");
+        var fresh = await Connect("WELCOME|2|10|\nRESUME_FRESH|10\n");
         Assert(!fresh.Warm && Property<uint?>("Epoch") == 10 && type.GetProperty("ResumeToken")!.GetValue(wire) == null
             && Property<ulong>("LastDeliveredSeq") == 0, "Fresh clears old lease and cursor.");
         Assert((string)encode.Invoke(wire, [claim])! == "CMD|1|ClaimSim|1|7|55", "Fresh resets command identity namespace.");
@@ -154,6 +154,38 @@ internal static partial class Program
     [Test("SimsOnlineClient.LineHandshakeJoinBulkDeltaAndAnimation")]
     private static void ClientWireLineRoundTrip() => ClientWireLineRoundTripAsync().GetAwaiter().GetResult();
 
+    [Test("SimsOnlineClient.JsonRejectedJoinExitsWhileServerRemainsOpen")]
+    private static void ClientJsonRejectedJoin() => ClientJsonRejectedJoinAsync().GetAwaiter().GetResult();
+
+    private static async Task ClientJsonRejectedJoinAsync()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        string root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", ".."));
+        using Process process = Process.Start(NewClientProcessStartInfo(root,
+            $"--wire json --endpoint {listener.LocalEndpoint} --player 73"))!;
+        Task<string> stderr = process.StandardError.ReadToEndAsync();
+        Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+        try
+        {
+            using TcpClient peer = await listener.AcceptTcpClientAsync(deadline.Token);
+            using NetworkStream stream = peer.GetStream();
+            using StreamReader reader = new(stream, Encoding.UTF8);
+            using StreamWriter writer = new(stream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
+            var join = (ClientCommand.JoinSession)PublicProtocolCodec.DecodeCommand((await reader.ReadLineAsync(deadline.Token))!);
+            await writer.WriteLineAsync(PublicProtocolCodec.EncodeEvent(
+                new ServerEvent.CommandRejected(Guid.NewGuid(), $"Unrelated to join {join.CommandId}")));
+            await writer.WriteLineAsync(PublicProtocolCodec.EncodeEvent(
+                new ServerEvent.CommandRejected(join.CommandId, "Player slot unavailable")));
+            await process.WaitForExitAsync(deadline.Token);
+            Assert(process.ExitCode == 1 && (await stderr).Contains("JoinSession refused: Player slot unavailable"),
+                "A refused join must fail promptly and report the reason for its own command.");
+            await stdout;
+        }
+        finally { if (!process.HasExited) process.Kill(true); }
+    }
+
     private static async Task ClientWireLineRoundTripAsync()
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
@@ -174,7 +206,7 @@ internal static partial class Program
             using StreamReader reader = new(stream, Encoding.UTF8);
             using StreamWriter writer = new(stream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
             string hello = await reader.ReadLineAsync(deadline.Token) ?? "";
-            Assert(hello.StartsWith("HELLO|1|ring=1,wfs=1,role=client", StringComparison.Ordinal), "Line client must hello first: " + hello);
+            Assert(hello.StartsWith("HELLO|2|ring=1,wfs=1,role=client", StringComparison.Ordinal), "Line client must hello first: " + hello);
             await writer.WriteLineAsync(PublicLineCodecV1.EncodeWelcome(42));
             string command = await reader.ReadLineAsync(deadline.Token) ?? "";
             PublicLineCodecV1.CommandFrame join = PublicLineCodecV1.DecodeCommand(command);
@@ -218,39 +250,55 @@ internal static partial class Program
     }
 
     [Test("SimsOnlineClient.LineWorldFetchHandshakesAndReassemblesRawBulk")]
-    private static void ClientWireWorldFetch() => ClientWireWorldFetchAsync().GetAwaiter().GetResult();
+    private static void ClientWireWorldFetch() => ClientWireWorldFetchAsync("line").GetAwaiter().GetResult();
 
-    private static async Task ClientWireWorldFetchAsync()
+    [Test("SimsOnlineClient.CheckpointGateCorrelatesJsonWorldRequest")]
+    private static void ClientJsonWorldFetch() => ClientWireWorldFetchAsync("json").GetAwaiter().GetResult();
+
+    private static async Task ClientWireWorldFetchAsync(string wire)
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(20));
         using TcpListener listener = new(IPAddress.Loopback, 0);
         listener.Start();
         string root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", ".."));
-        Assembly assembly = Assembly.LoadFrom(Path.Combine(root, "SimsOnline.Client/bin/Debug/net8.0/SimsOnline.Client.dll"));
+        Assembly assembly = Assembly.LoadFrom(Path.Combine(ClientSubprocessDirectory(root), "SimsOnline.Client.dll"));
         MethodInfo method = assembly.GetType("SimsOnline.Client.Program")!.GetMethod("FetchWorldFromServerAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
         string folder = Path.Combine(Path.GetTempPath(), "card57-world-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         try
         {
-            Task<string> fetch = (Task<string>)method.Invoke(null,
-                ["127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port, 74, folder, false, null, deadline.Token, "line"])!;
+            var fetch = (Task<(string Folder, Guid RequestId)>)method.Invoke(null,
+                ["127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port, 74, folder, false, null, deadline.Token, wire])!;
             using TcpClient client = await listener.AcceptTcpClientAsync(deadline.Token);
             using NetworkStream stream = client.GetStream();
             using StreamReader reader = new(stream, Encoding.UTF8);
             using StreamWriter writer = new(stream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
-            string hello = (await reader.ReadLineAsync(deadline.Token))!;
-            Assert(hello.StartsWith("HELLO|1|", StringComparison.Ordinal)
-                && !hello.Contains("resume", StringComparison.Ordinal), "Unjoined world fetch must never send a player credential.");
-            await writer.WriteLineAsync(PublicLineCodecV1.EncodeWelcome(4));
-            PublicLineCodecV1.CommandFrame request = PublicLineCodecV1.DecodeCommand(await reader.ReadLineAsync(deadline.Token) ?? "");
-            Assert(request.Verb == "RequestWorld", "World request after welcome.");
-            await writer.WriteLineAsync(PublicLineCodecV1.EncodeAck(new(request.Corr, request.Verb, [])));
             byte[] data = [0, 255, 17, 42];
-            ulong bulk = 0;
-            foreach (string line in PublicLineCodecV1.EncodeEventLines(
-                new ServerEvent.WorldFileChunk("Line.sims3", 0, 1, "world.nhd", 0, data.Length, data), 1, 0, request.Corr, ref bulk))
-                await writer.WriteLineAsync(line);
-            Assert(await fetch.WaitAsync(deadline.Token) == "Line.sims3", "World folder returned.");
+            ServerEvent.WorldFileChunk chunk = new("Line.sims3", 0, 1, "world.nhd", 0, data.Length, data);
+            Guid? requestId = null;
+            if (wire == "line")
+            {
+                string hello = (await reader.ReadLineAsync(deadline.Token))!;
+                Assert(hello.StartsWith("HELLO|2|", StringComparison.Ordinal)
+                    && !hello.Contains("resume", StringComparison.Ordinal), "Unjoined world fetch must never send a player credential.");
+                await writer.WriteLineAsync(PublicLineCodecV1.EncodeWelcome(4));
+                PublicLineCodecV1.CommandFrame request = PublicLineCodecV1.DecodeCommand(await reader.ReadLineAsync(deadline.Token) ?? "");
+                Assert(request.Verb == "RequestWorld", "World request after welcome.");
+                await writer.WriteLineAsync(PublicLineCodecV1.EncodeAck(new(request.Corr, request.Verb, [])));
+                ulong bulk = 0;
+                foreach (string line in PublicLineCodecV1.EncodeEventLines(chunk, 1, 0, request.Corr, ref bulk))
+                    await writer.WriteLineAsync(line);
+            }
+            else
+            {
+                var request = (ClientCommand.RequestWorld)PublicProtocolCodec.DecodeCommand(await reader.ReadLineAsync(deadline.Token) ?? "");
+                requestId = request.CommandId;
+                await writer.WriteLineAsync(PublicProtocolCodec.EncodeEvent(chunk));
+            }
+            var received = await fetch.WaitAsync(deadline.Token);
+            Assert(received.Folder == "Line.sims3" && received.RequestId != Guid.Empty, "Completed transfer must identify the save and request.");
+            Assert(requestId == null || received.RequestId == requestId, "The checkpoint must carry the GUID sent on the JSON socket.");
+            Assert(await reader.ReadLineAsync(deadline.Token) == null, "The separate RequestWorld socket must close after the transfer.");
             Assert(File.ReadAllBytes(Path.Combine(folder, "Line.sims3/world.nhd")).SequenceEqual(data), "Raw bulk must survive the file writer.");
         }
         finally { Directory.Delete(folder, true); }
@@ -327,7 +375,7 @@ internal static partial class Program
             using NetworkStream stream = client.GetStream();
             using StreamReader reader = new(stream, Encoding.UTF8);
             using StreamWriter writer = new(stream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
-            Assert((await reader.ReadLineAsync(deadline.Token))!.StartsWith("HELLO|1|", StringComparison.Ordinal), "TestClient must hello first.");
+            Assert((await reader.ReadLineAsync(deadline.Token))!.StartsWith("HELLO|2|", StringComparison.Ordinal), "TestClient must hello first.");
             await writer.WriteLineAsync(PublicLineCodecV1.EncodeWelcome(1));
             PublicLineCodecV1.CommandFrame join = PublicLineCodecV1.DecodeCommand(await reader.ReadLineAsync(deadline.Token) ?? "");
             Assert(join.Verb == "JoinSession", "TestClient joins.");

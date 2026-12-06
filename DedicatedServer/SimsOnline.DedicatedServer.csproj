@@ -21,6 +21,10 @@
     <Compile Include="..\SimsOnlineServerHostMod\SitTransitionEmitFilter.cs" Link="Linked\SitTransitionEmitFilter.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\InteractionReplayApplySorter.cs" Link="Linked\InteractionReplayApplySorter.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\SimScopeWire.cs" Link="Linked\SimScopeWire.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\ReplayBatchGroup.cs" Link="Linked\ReplayBatchGroup.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\VehicleReplayOccupancy.cs" Link="Linked\VehicleReplayOccupancy.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\SnapshotAutonomyBatch.cs" Link="Linked\SnapshotAutonomyBatch.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\DriverHistoryBatch.cs" Link="Linked\DriverHistoryBatch.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\SimStateWire.cs" Link="Linked\SimStateWire.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\SimDetailsWire.cs" Link="Linked\SimDetailsWire.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\SimAliasWire.cs" Link="Linked\SimAliasWire.cs" />
@@ -34,7 +38,7 @@
     <ProjectReference Include="..\SimsOnline.Protocol\SimsOnline.Protocol.csproj" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Sentry" Version="6.12.1" />
-    <PackageReference Include="Sentry.Profiling" Version="6.12.1" />
+    <PackageReference Include="Sentry" Version="6.13.0" />
+    <PackageReference Include="Sentry.Profiling" Version="6.13.0" />
   </ItemGroup>
 </Project>

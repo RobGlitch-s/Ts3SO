@@ -45,8 +45,16 @@ DEFAULT_SETTLED_TICKS = 1
 DEFAULT_SETTLED_SPREAD_MM = 0
 IGNORE_FIELDS = ("error", "posmm", "simid")
 
+
+def prop_places(side: dict, sim: str, field: str) -> str:
+    """Where a side's objects of one prop row stand ("propat:", information only), or "" when it has none."""
+    places = side.get((sim, "propat:" + field[len("prop:"):]))
+    return " at " + ", ".join(sorted(places)) if places else ""
+
 TEMPLATE = r'''using System;
+using System.Collections;
 using System.Globalization;
+using System.Reflection;
 using System.Text;
 using Sims3.Gameplay.Abstracts;
 using Sims3.Gameplay.ActorSystems;
@@ -86,6 +94,76 @@ namespace SimsOnline.Scratch
 
             GameObject obj = held.ObjectFromId<GameObject>();
             return (obj == null ? "scriptless" : obj.GetType().Name) + (World.ObjectGetHiddenFlags(held) == 0u ? "" : "(hidden " + World.ObjectGetHiddenFlags(held).ToString("x") + ")");
+        }
+
+        // The mod's maps, by reflection (null when the mod is not loaded): ServerHostMain.sObjectAliases (a client's
+        // server id -> its own copy or matched object) and sPropHidden (the server's last H flags sent per prop).
+        private static IDictionary HostMap(string field)
+        {
+            foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                Type host = asm.GetType("SimsOnlineServerHost.ServerHostMain");
+                if (host != null)
+                {
+                    FieldInfo f = host.GetField(field, BindingFlags.NonPublic | BindingFlags.Static);
+                    return f == null ? null : f.GetValue(null) as IDictionary;
+                }
+            }
+
+            return null;
+        }
+
+        // Which object a hand holds, by identity: "id:<this game's id> for:<the server id this object stands for, or ->
+        // sent:<the server's last H flags for it, or never>", then up to four other aliases of the same type
+        // ("other:<server id>><local id> hidden <flags> parent <type>|loose"). Object ids differ between the games, so
+        // only a client's for: can be set against the server's id: the same object, another copy, or the client's own.
+        private static string HeldWho(Sim sim, Slot slot)
+        {
+            ObjectGuid held = Slots.GetContainedObject(sim.ObjectId, (uint)slot);
+            if (!held.IsValid)
+            {
+                return "-";
+            }
+
+            GameObject obj = held.ObjectFromId<GameObject>();
+            string type = obj == null ? "scriptless" : obj.GetType().Name;
+            string forId = "-";
+            StringBuilder others = new StringBuilder();
+            int listed = 0;
+            IDictionary aliases = HostMap("sObjectAliases");
+            if (aliases != null)
+            {
+                foreach (DictionaryEntry e in aliases)
+                {
+                    ObjectGuid local = (ObjectGuid)e.Value;
+                    if (local.Value == held.Value)
+                    {
+                        forId = Convert.ToString(e.Key, CultureInfo.InvariantCulture);
+                        continue;
+                    }
+
+                    GameObject o = local.ObjectFromId<GameObject>();
+                    string otherType = o == null ? "scriptless" : o.GetType().Name;
+                    if (otherType != type || listed >= 4)
+                    {
+                        continue;
+                    }
+
+                    listed++;
+                    others.Append(" other:").Append(Convert.ToString(e.Key, CultureInfo.InvariantCulture)).Append(">").Append(local.Value.ToString(CultureInfo.InvariantCulture))
+                        .Append(" hidden ").Append(World.ObjectGetHiddenFlags(local).ToString("x"))
+                        .Append(o == null || o.Parent == null ? " loose" : " parent " + o.Parent.GetType().Name);
+                }
+            }
+
+            string sent = "never";
+            IDictionary hiddenSent = HostMap("sPropHidden");
+            if (hiddenSent != null && hiddenSent.Contains(held.Value))
+            {
+                sent = ((uint)hiddenSent[held.Value]).ToString("x");
+            }
+
+            return "id:" + held.Value.ToString(CultureInfo.InvariantCulture) + " for:" + forId + " sent:" + sent + others;
         }
 
         public static string Run()
@@ -144,6 +222,8 @@ namespace SimsOnline.Scratch
                     sb.Append("\ninteraction|").Append(n).Append("|").Append(running == null ? "-" : running.GetType().Name);
                     sb.Append("\nrightHand|").Append(n).Append("|").Append(Held(sim, Sim.ContainmentSlots.RightHand));
                     sb.Append("\nleftHand|").Append(n).Append("|").Append(Held(sim, Sim.ContainmentSlots.LeftHand));
+                    sb.Append("\nrightHandWho|").Append(n).Append("|").Append(HeldWho(sim, Sim.ContainmentSlots.RightHand));
+                    sb.Append("\nleftHandWho|").Append(n).Append("|").Append(HeldWho(sim, Sim.ContainmentSlots.LeftHand));
                     if (sim.CurrentOutfitCategory != OutfitCategories.None)
                     {
                         sb.Append("\noutfit|").Append(n).Append("|").Append(sim.CurrentOutfitCategory).Append(":").Append(sim.CurrentOutfitIndex);
@@ -179,6 +259,10 @@ namespace SimsOnline.Scratch
 
                             sb.Append("\nprop:").Append(t).Append("|").Append(n).Append("|hidden=").Append(World.ObjectGetHiddenFlags(obj.ObjectId).ToString("x"))
                                 .Append(" parent=").Append(parent == null ? "-" : (parent == sim ? "this Sim" : parent.GetType().Name));
+                            // Where it stands (information only): names which object a prop difference is about.
+                            sb.Append("\npropat:").Append(t).Append("|").Append(n).Append("|")
+                                .Append(obj.Position.x.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)).Append(",")
+                                .Append(obj.Position.z.ToString("F2", System.Globalization.CultureInfo.InvariantCulture));
                         }
                     }
                 }
@@ -214,9 +298,9 @@ def write_probe_source(sims: list[str], *, props: bool = False, moodlets: bool =
     return probe_source.write(probe, source)
 
 
-def run_side(endpoint: str, probe: Path = PROBE) -> dict[tuple[str, str], list[str]]:
+def run_side(endpoint: str, probe: Path = PROBE, timeout: float = 240) -> dict[tuple[str, str], list[str]]:
     out = subprocess.run([sys.executable, "scripts/bridgectl.py", "--endpoint", endpoint, "probe", str(probe.relative_to(ROOT))],
-                         cwd=ROOT, capture_output=True, text=True, timeout=240).stdout
+                         cwd=ROOT, capture_output=True, text=True, timeout=timeout).stdout
     if "-- DIAG_RUN --" not in out:
         errors = [ln.strip() for ln in out.splitlines() if "error CS" in ln or "failed" in ln]
         return {("-", "error"): errors or [out.strip()[-400:]]}
@@ -741,6 +825,38 @@ def machine_fields(sim: str, sim_id: str, sides: list[tuple[dict, str]], reader=
             side[(sim, "origins")] = ["; ".join(rows[endpoint][1])]
 
 
+def _prop_fields(side: dict) -> dict:
+    return {key: value for key, value in side.items() if key[1].startswith("prop:")}
+
+
+def _props_differ(server: dict, client: dict) -> bool:
+    keys = [k for k in set(_prop_fields(server)) | set(_prop_fields(client)) if k[1] != "prop:PlumbBob"]  # each player's own
+    return any("; ".join(sorted(server.get(k, ["(none)"]))) != "; ".join(sorted(client.get(k, ["(none)"]))) for k in keys)
+
+
+def confirm_props(server: dict, clients: dict, probe: Path, read=None, wait=None) -> bool:
+    """The games are read one after another, seconds apart, so an object the server makes or ends between the reads
+    differs without a defect: phone-seated, suite 20261206-123506, the SkillMeter (SkillManager.ShowSkillMeter's meter
+    over a Sim gaining skill, a replicated object the clients copy) lived 6.5 s and ended between the server's read and
+    client 1's. When a prop differs, every game is read again after CONFIRM_S, as machine_fields does: the second read's
+    props are the ones compared (a difference in both reads fails, a dropped create among them); one only the first read
+    had stays visible as "prop:X (first read)", never counted. True when the second read was taken."""
+    if not any(_props_differ(server, client) for client in clients.values()):
+        return False
+    read = read or run_side
+    (wait or __import__("time").sleep)(CONFIRM_S)
+    sides = [(server, read(ENDPOINTS["server"], probe))] + [(client, read(endpoint, probe)) for endpoint, client in clients.items()]
+    for side, again in sides:
+        first, second = _prop_fields(side), _prop_fields(again)
+        for key in first:
+            del side[key]
+        side.update(second)
+        for key in set(first) | set(second):
+            if sorted(first.get(key, ["(none)"])) != sorted(second.get(key, ["(none)"])):
+                side[(key[0], key[1] + " (first read)")] = sorted(first.get(key, ["(none)"]))
+    return True
+
+
 def machine_rows(out: str, names) -> list[str]:
     """The live, non-cosmetic rows of a SACS_RECORDER actor reply as machine:state, sorted. Two live drivers in the same
     state stay visible as "machine:state x2" (2026-10-21: a second Idle driver in standing_idle beside the copy's own
@@ -853,6 +969,8 @@ def main(argv: list[str] | None = None) -> int:
     for errors in [server.get(("-", "error"))] + [client.get(("-", "error")) for client in clients.values()]:
         if errors:
             print("probe error:", errors)
+    if a.props:
+        confirm_props(server, clients, probe)
     if a.machines:
         ids = {"jennifer": "18031287978496800304", "pablo": "18031287978496800272"}
         sides = [(server, ENDPOINTS["server"])] + [(client, endpoint) for endpoint, client in clients.items()]
@@ -865,9 +983,33 @@ def main(argv: list[str] | None = None) -> int:
         if len(clients) > 1:
             print(f"### {compare_client.name(endpoint)} ({endpoint})")
         counts[endpoint] = report(server, client, {f.strip() for k in a.known for f in k.split(",") if f.strip()})
+        if a.machines and counts[endpoint]:
+            import replay_check
+            for name in a.sims:
+                key = (name.capitalize(), "machines")
+                sim_id = ids.get(name.lower())
+                if sim_id and server.get(key) != client.get(key):
+                    print(f"Replay evidence for {name} on {compare_client.name(endpoint)}:")
+                    for line in replay_check.missing_machine_evidence(ENDPOINTS["server"], endpoint, sim_id):
+                        print("  " + line)
     if len(clients) > 1:
         print("per client: " + "; ".join(f"{compare_client.name(e)}: {n} visible mismatch(es)" for e, n in counts.items()))
     return 0 if not any(counts.values()) else 3
+
+
+def held_identity(server: str, client: str) -> str:
+    """Whether a client's hand holds its copy of the object in the server's hand (phone-seated, suite 20261205-222342:
+    the same type on both, the client's hidden 3, the mod's hidden-copy state). The client's for: is the server id its
+    object stands for (ServerHostMain.sObjectAliases); "-" there is an object the client made or had on its own."""
+    sid = re.search(r"\bid:(\d+)", server)
+    cfor = re.search(r"\bfor:(\S+)", client)
+    if not sid or not cfor:
+        return "one hand empty"
+    if cfor.group(1) == sid.group(1):
+        return "same object (the client's copy of the server's)"
+    if cfor.group(1) == "-":
+        return "the client's own object, no server id"
+    return f"another copy (server {cfor.group(1)}), not the server's {sid.group(1)}"
 
 
 def report(server: dict, client: dict, known: set[str] | None = None) -> int:
@@ -879,7 +1021,7 @@ def report(server: dict, client: dict, known: set[str] | None = None) -> int:
         print(f"== {sim}" if sim != "-" else "== game")
         for key in [k for k in keys if k[0] == sim]:
             field = key[1]
-            if field in IGNORE_FIELDS:
+            if field in IGNORE_FIELDS or field.startswith("propat:"):
                 continue
             sv, cv = server.get(key, ["(none)"]), client.get(key, ["(none)"])
             if field.startswith("prop:"):
@@ -894,13 +1036,20 @@ def report(server: dict, client: dict, known: set[str] | None = None) -> int:
             # the plumbbob hangs over each game's selected Sim (phone-standing and phone-seated, 2026-10-17: FAIL on the
             # plumbbob alone when the two games had different Sims selected).
             per_player = field in ("selected", "prop:PlumbBob")
-            if field in ("origins", "machines (first read)"):  # information, never a mismatch
-                print(f"    {field:<26} {a_text:<44} | {b_text}")
+            if field == "origins" or field.endswith(" (first read)"):  # information, never a mismatch
+                print(f"    {field.replace('prop:', 'prop '):<26} {a_text:<44} | {b_text}")
+                continue
+            if field.endswith("HandWho"):  # identity of the held object: information, the hand field counts
+                if a_text != "-" or b_text != "-":
+                    print(f"    {field:<26} {a_text:<44} | {b_text}  -> {held_identity(a_text, b_text)}")
                 continue
             is_known = field in (known or ())
             mismatches += bad and not logic_only and not per_player and not is_known
             mark = (" ~" if logic_only else " =" if per_player else " k" if is_known else " !") if bad else "  "
             label = field.replace("moodlet:", "moodlet ").replace("prop:", "prop ")
+            if bad and field.startswith("prop:"):
+                # suite 20261206-123506 two-nap-refused: a bowl on client 2 only, with nothing to say which one
+                a_text, b_text = a_text + prop_places(server, sim, field), b_text + prop_places(client, sim, field)
             print(f" {mark} {label:<26} {a_text:<44} | {b_text}")
     print(f"{mismatches} visible mismatch(es)  (! visible, ~ logic layer only, = each player's own, k a known defect)")
     return mismatches

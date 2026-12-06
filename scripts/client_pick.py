@@ -74,6 +74,9 @@ namespace SimsOnline.Scratch
         public const string NearSim = "__NEAR_SIM__";
         public const float NearWithin = __NEAR_WITHIN__f;
         public const bool ListOnly = __LIST__;
+        public const bool CollectTargets = __COLLECT__;
+        public const ulong BoundLocal = __BOUND_LOCAL__uL;
+        public const ulong BoundActor = __BOUND_ACTOR__uL;
         public const bool HudOnly = __HUD__;
         public const int CancelIndex = __CANCEL__;
 
@@ -84,12 +87,16 @@ namespace SimsOnline.Scratch
         // compiles without the shell. Without the shell the id is this client's.
         private static Type ServerHost()
         {
+            Type found = null;
             foreach (System.Reflection.Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
             {
                 Type host = asm.GetType("SimsOnlineServerHost.ServerHostMain");
-                if (host != null) return host;
+                if (host == null) continue;
+                if (!CollectTargets && BoundLocal == 0uL) return host;
+                if (found != null) throw new InvalidOperationException("multiple native object resolvers");
+                found = host;
             }
-            return null;
+            return found;
         }
 
         private static ObjectGuid LocalFor(ulong serverId)
@@ -102,10 +109,11 @@ namespace SimsOnline.Scratch
                 if (method != null)
                 {
                     ObjectGuid local = (ObjectGuid)method.Invoke(null, new object[] { serverId });
-                    if (local.IsValid) return local;
+                    if (local.IsValid || CollectTargets || BoundLocal != 0uL) return local;
                 }
             }
-            catch (Exception) { }
+            catch (Exception) { if (CollectTargets || BoundLocal != 0uL) throw; }
+            if (CollectTargets || BoundLocal != 0uL) throw new InvalidOperationException("native object resolver unavailable");
             return new ObjectGuid(serverId);
         }
 
@@ -118,7 +126,8 @@ namespace SimsOnline.Scratch
                     System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
                 if (method != null) return (ulong)method.Invoke(null, new object[] { obj });
             }
-            catch (Exception) { }
+            catch (Exception) { if (CollectTargets || BoundLocal != 0uL) throw; }
+            if (CollectTargets || BoundLocal != 0uL) throw new InvalidOperationException("wire object resolver unavailable");
             return obj.ObjectId.Value;
         }
 
@@ -139,6 +148,67 @@ namespace SimsOnline.Scratch
 
         // The HUD's queue for the active Sim (on a client: the stand-ins for the server's queue), and a cancel the way
         // the queue item's X button makes it (IHudModel.CancelInteraction: on a client it goes to the server).
+        // The mod's queue mirror behind the HUD, by reflection (two-hud-server-away, suite 20261205-222342: the server ran
+        // Jennifer's Sit, client 1's HUD stayed at 0 for 10 s). "<n> [names]" is what the last Qu line for this Sim left
+        // (ServerHostMain.sMirroredQueues; "none" before any), then how many Sims have one, the server Sim it came for,
+        // shown=1 when it is the queue the mod handed the HUD (sDisplayedQueueSim), hook=<sim match>/<count> for the
+        // fork's AuthorityHook.DisplayQueueSim/DisplayQueue, and quSkips: Qu lines the replay skipped (site 6744, the
+        // server's Sim did not resolve on this client). So a 0 tells a line that never came from one not shown.
+        private static string MirrorState(Sim actor)
+        {
+            try
+            {
+                Type host = ServerHost();
+                if (host == null) return "no mod";
+                System.Reflection.BindingFlags s = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+                ulong id = actor.ObjectId.Value;
+                System.Collections.IDictionary queues = host.GetField("sMirroredQueues", s).GetValue(null) as System.Collections.IDictionary;
+                System.Collections.IDictionary servers = host.GetField("sMirroredQueueServerSim", s).GetValue(null) as System.Collections.IDictionary;
+                StringBuilder m = new StringBuilder();
+                System.Collections.IList mine = queues != null && queues.Contains(id) ? queues[id] as System.Collections.IList : null;
+                if (mine == null)
+                {
+                    m.Append("none");
+                }
+                else
+                {
+                    m.Append(mine.Count).Append(" [");
+                    for (int i = 0; i < mine.Count; i++)
+                    {
+                        string name = "";
+                        try { name = ((Sims3.UI.Hud.IInteractionInstance)mine[i]).GetInteractionNameForUI() ?? ""; } catch (Exception) { }
+                        m.Append(i > 0 ? " | " : "").Append(name);
+                    }
+                    m.Append("]");
+                }
+
+                m.Append(" of ").Append(queues == null ? 0 : queues.Count).Append(" Sims");
+                m.Append(" server=").Append(servers != null && servers.Contains(id) ? servers[id].ToString() : "-");
+                object shown = host.GetField("sDisplayedQueueSim", s).GetValue(null);
+                m.Append(" shown=").Append(shown is ulong && (ulong)shown == id ? "1" : "0");
+                Type hook = typeof(Sim).Assembly.GetType("SimsOnline.Hooks.AuthorityHook");
+                System.Reflection.FieldInfo hookSim = hook == null ? null : hook.GetField("DisplayQueueSim");
+                System.Reflection.FieldInfo hookQueue = hook == null ? null : hook.GetField("DisplayQueue");
+                if (hookSim != null && hookQueue != null)
+                {
+                    System.Collections.IList handed = hookQueue.GetValue(null) as System.Collections.IList;
+                    m.Append(" hook=").Append((ulong)hookSim.GetValue(null) == id ? "1" : "0").Append("/").Append(handed == null ? "-" : handed.Count.ToString());
+                }
+                else
+                {
+                    m.Append(" hook=none");
+                }
+
+                System.Collections.IDictionary skips = host.GetField("sReplaySkipBySite", s).GetValue(null) as System.Collections.IDictionary;
+                m.Append(" quSkips=").Append(skips != null && skips.Contains(6744) ? skips[6744].ToString() : "0");
+                return m.ToString().Replace(';', ',');
+            }
+            catch (Exception ex)
+            {
+                return "err " + ex.GetType().Name;
+            }
+        }
+
         private static string Hud(Sim actor)
         {
             Sims3.UI.Hud.IHudModel hud = Sims3.UI.Responder.Instance == null ? null : Sims3.UI.Responder.Instance.HudModel;
@@ -152,6 +222,7 @@ namespace SimsOnline.Scratch
                 try { name = items[i].GetInteractionNameForUI() ?? ""; } catch (Exception) { }
                 listed.Append(listed.Length > 0 ? " | " : "").Append(i).Append(": ").Append(name).Append(" #").Append(items[i].Id);
             }
+            sb.Append(";mirror=").Append(MirrorState(actor)); // before the items: a failed hud step cuts its line
             sb.Append(";items=").Append(listed.Length > 0 ? listed.ToString() : "-");
             if (CancelIndex >= 0)
             {
@@ -190,6 +261,13 @@ namespace SimsOnline.Scratch
                 if (TargetObjectId != 0uL)
                 {
                     target = LocalFor(TargetObjectId).ObjectFromId<GameObject>();
+                    if (BoundLocal != 0uL)
+                    {
+                        if (actor.ObjectId.Value != BoundActor) return "err=active actor changed;actor=" + actor.FullName;
+                        if (target == null || target.ObjectId.Value != BoundLocal || WireId(target) != TargetObjectId)
+                            return "err=target mapping changed;id=" + TargetObjectId;
+                        if (target.InUse) return "err=bound target in use;id=" + TargetObjectId;
+                    }
                 }
                 else if (TargetSim.Length > 0)
                 {
@@ -220,6 +298,18 @@ namespace SimsOnline.Scratch
                         if (obj.GetType().FullName.IndexOf(TargetTypeFragment, StringComparison.Ordinal) < 0) continue;
                         if (obj.InUse && !ListOnly) continue;
                         free.Add(obj);
+                    }
+                    if (CollectTargets)
+                    {
+                        List<string> bindings = new List<string>();
+                        foreach (GameObject obj in free)
+                        {
+                            ulong wire = WireId(obj);
+                            if (wire != 0uL && LocalFor(wire).Value == obj.ObjectId.Value)
+                                bindings.Add(wire + ":" + obj.ObjectId.Value);
+                        }
+                        return "ok=true;actor=" + actor.FullName + ";actorId=" + actor.ObjectId.Value
+                            + ";targets=" + string.Join(",", bindings.ToArray());
                     }
                     if (NearSim.Length > 0)
                     {
@@ -320,7 +410,8 @@ def literal(text: str) -> str:
 
 
 def source(target: str, interaction: str, name: str = "", rank: int = 0, list_only: bool = False, hud: bool = False,
-           cancel: int = -1, near: str = "", within: float = 5.0) -> str:
+           cancel: int = -1, near: str = "", within: float = 5.0, *, collect: bool = False,
+           bound_local: int = 0, bound_actor: int = 0) -> str:
     sim = target[4:] if target.startswith("sim:") else ""
     oid = int(target[3:]) if target.startswith("id:") else 0
     inv = target[4:] if target.startswith("inv:") else ""
@@ -328,7 +419,8 @@ def source(target: str, interaction: str, name: str = "", rank: int = 0, list_on
               "__TARGET_TYPE__": literal("" if sim or oid or inv else target),
               "__TYPE__": literal(interaction), "__NAME__": literal(name), "__RANK__": str(int(rank)), "__NEAR_SIM__": literal(near), "__NEAR_WITHIN__": repr(float(within)),
               "__LIST__": "true" if list_only else "false", "__HUD__": "true" if hud else "false",
-              "__CANCEL__": str(int(cancel))}
+              "__CANCEL__": str(int(cancel)), "__COLLECT__": "true" if collect else "false",
+              "__BOUND_LOCAL__": str(bound_local), "__BOUND_ACTOR__": str(bound_actor)}
     text = TEMPLATE
     for key, value in values.items():
         text = text.replace(key, value)
@@ -339,6 +431,65 @@ def main(argv: list[str] | None = None) -> int:
     code, line = reply(argv)
     print(line)
     return code
+
+
+def pick_pair(endpoints, target, interaction, near, probe_reply):
+    """Bind two different free objects visible to both players, then click the assigned objects by ID."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def read(endpoint, text):
+        try:
+            path = probe_source.write(PROBE, text).relative_to(ROOT)
+            return probe_reply(endpoint, str(path))
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"err": str(exc)}
+
+    if len(endpoints) != 2 or len(set(endpoints)) != 2:
+        return 1, "paired picks require two distinct clients"
+    choices = []
+    actors = []
+    log = []
+    query = source(target, "", near=near, collect=True)
+    for endpoint in endpoints:
+        fields = read(endpoint, query)
+        try:
+            if fields.get("ok") != "true":
+                raise ValueError(fields.get("err", "no native target census"))
+            actor = int(fields["actorId"])
+            bindings = {}
+            for pair in filter(None, fields["targets"].split(",")):
+                wire, local = map(int, pair.split(":"))
+                if wire in bindings or not (0 < wire < 2**64 and 0 < local < 2**64):
+                    raise ValueError("invalid object mapping")
+                bindings[wire] = local
+            if not 0 < actor < 2**64 or len(bindings) != len(set(bindings.values())):
+                raise ValueError("invalid actor or duplicate local object mapping")
+        except (ValueError, KeyError) as exc:
+            return 1, f"{compare_client.name(endpoint)}: target census failed: {exc}"
+        choices.append(bindings)
+        actors.append(actor)
+        log.append(f"{compare_client.name(endpoint)}: {fields.get('actor', actor)}; free wire:local={fields['targets']}")
+    shared = sorted(choices[0].keys() & choices[1].keys())
+    if len(shared) < 2:
+        return 1, "\n".join([*log, f"needed two distinct shared free {target} objects near {near}; found {len(shared)}"])
+    # The binding is fixed before either client creates an interaction. Each native click checks its own
+    # actor, wire-to-local mapping and occupancy again; a stale binding never selects a replacement.
+    def pick(index):
+        endpoint, wire = endpoints[index], shared[index]
+        local = choices[index][wire]
+        fields = read(endpoint, source("id:" + str(wire), interaction, bound_local=local, bound_actor=actors[index]))
+        ok = (fields.get("ok") == "true" and fields.get("scheduled") == "true" and
+              fields.get("target", "").rpartition(":")[2] == str(wire) and fields.get("local", str(wire)) == str(local))
+        detail = "; ".join(f"{key}={value}" for key, value in fields.items()) or "no native pick receipt"
+        return ok, f"{compare_client.name(endpoint)}: bound={wire}:{local}; {detail}"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(pick, range(2)))
+    log.extend(detail for ok, detail in results)
+    if not all(ok for ok, _ in results):
+        log.append("paired pick failed: " + "; ".join(detail for ok, detail in results if not ok))
+        return 1, "\n".join(log)
+    return 0, "\n".join(log)
 
 
 def reply(argv: list[str] | None = None) -> tuple[int, str]:

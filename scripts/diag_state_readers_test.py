@@ -54,10 +54,8 @@ class DiagStateReadersTests(unittest.TestCase):
     def test_tick_and_pump_readers(self) -> None:
         import pump_ms
 
-        headless_probe = load("headless_probe", "headless-probe.py")
         with mock.patch.object(bridgectl, "roundtrip", return_value=REPLY):
             self.assertEqual(pump_ms.tick(object()), 4521)
-            self.assertEqual(headless_probe.sample(object(), 5)[1:], (4521, 812))
 
     def test_key_value_readers(self) -> None:
         import transport_latency_sweep

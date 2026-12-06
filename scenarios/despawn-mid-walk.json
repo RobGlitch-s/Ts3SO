@@ -1,0 +1,20 @@
+{
+  "name": "despawn-mid-walk",
+  "summary": "W3: the server destroys a walking Sim and each client's copy goes without leaving its walk runner asleep (2321a03f, CopyLeaving at the client's one destroy, DestroyCopy). LeaverSpawnProbe makes a town Sim, Leaver, beside Jennifer on the server (the game's Genetics.MakeSim into the NPC household); LeaverShownProbe checks player 1 shows its copy; Leaver goes to 14 Sierra Tango Street (GoToLot: on this lot about a 15 m, 8 s walk to the car) and LeaverDespawnProbe destroys it on the server with Sim.Destroy as soon as the walk runs, while at least 3 m of its route are left (ok=false otherwise: suite 8's 4 s wait destroyed it 0.4 s after it arrived, every copy's run had returned and destroyedLate stayed 0). Each copy then has a walk run out: CopyLeaving hides it and destroys it once the run returns, so DIAG_STATE leaving= destroyedLate rises and waiting is back to 0, and no game has a Leaver left (LeaverCountProbe). The control is despawn-standing",
+  "steps": [
+    "probe:server:scenarios/probes/LeaverSpawnProbe.cs",
+    "sleep:8",
+    "probe:1:scenarios/probes/LeaverShownProbe.cs",
+    "act:Leaver --clear --stand --hold",
+    "act:Leaver lot:7787005346371421056 GoToLot --clear --wait 30",
+    "probe:server:scenarios/probes/LeaverDespawnProbe.cs",
+    "sleep:12"
+  ],
+  "after": [
+    "rose:client:DIAG_STATE:destroyedLate",
+    "assert:client:DIAG_STATE:leaving\\s*=\\s*waiting:0/",
+    "assert:server:probe scenarios/probes/LeaverCountProbe.cs:leavers\\s*=\\s*0\\b",
+    "assert:client:probe scenarios/probes/LeaverCountProbe.cs:leavers\\s*=\\s*0\\b"
+  ],
+  "expect": "pass"
+}

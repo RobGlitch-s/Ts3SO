@@ -76,6 +76,8 @@ namespace SimsOnlineServerHost
             // written on the new driver carry its walker counters over when they bring that spare (SacsWalkerCopy.Carry).
             public uint CarryFrom;
             public uint CarryTag;
+            public bool Released;              // the server released it (X): nothing left to seed (SeedCoverage)
+            public bool Finished;              // the server's engine finished its machine (Xe) (SeedCoverage)
         }
         private static readonly string[] sRecent = new string[12];
         private static int sRecentNext;
@@ -266,6 +268,9 @@ namespace SimsOnlineServerHost
             {
                 mirror.Remaps = previous.Remaps + 1;
                 mirror.PreviousResult = previous.Result;
+                // A resync or re-resolve maps the same server machine again: it is still the one the server finished. A
+                // reused handle comes after the server's release (X), so it starts unfinished.
+                mirror.Finished = SeedCoverage.FinishedCarries(previous.Finished, previous.Released, previous.Machine, machine);
                 if (previous.SeededSpare != 0u && previous.CopyDriver != copyDriver)
                 {
                     // A re-resolve after kProxyInvalid (or a resync): the replay setup cache's AS| line comes next.
@@ -335,13 +340,34 @@ namespace SimsOnlineServerHost
             sEarly[serverDriver] = true;
         }
 
-        // Client: a replay line applied to a mapped driver.
+        // Client: a replay line applied to a mapped driver (not to one the server released: its X line is not coverage).
         internal static void NoteLine(uint serverDriver)
+        {
+            Mirror mirror;
+            if (sMirrors.TryGetValue(serverDriver, out mirror) && !mirror.Released)
+            {
+                mirror.Lines++;
+            }
+        }
+
+        // Client: the server released this driver (its X line). A later acquire of the handle maps a new mirror.
+        internal static void NoteReleased(uint serverDriver)
         {
             Mirror mirror;
             if (sMirrors.TryGetValue(serverDriver, out mirror))
             {
-                mirror.Lines++;
+                mirror.Released = true;
+                mirror.Lines = 0;
+            }
+        }
+
+        // Client: the server's engine finished this driver's machine (its Xe line). A later acquire maps a new mirror.
+        internal static void NoteFinished(uint serverDriver)
+        {
+            Mirror mirror;
+            if (sMirrors.TryGetValue(serverDriver, out mirror))
+            {
+                mirror.Finished = true;
             }
         }
 
@@ -362,14 +388,27 @@ namespace SimsOnlineServerHost
         internal static string CoverageReport(int skip, int maxRows)
         {
             CultureInfo c = CultureInfo.InvariantCulture;
-            int active = 0, seeded = 0, spareOnly = 0, borrowed = 0, borrowedSpare = 0, unseeded = 0;
+            int active = 0, seeded = 0, spareOnly = 0, borrowed = 0, borrowedSpare = 0, unseeded = 0, released = 0, finished = 0;
             int row = 0;
             List<string> rows = new List<string>();
             foreach (KeyValuePair<uint, Mirror> entry in sMirrors)
             {
                 Mirror m = entry.Value;
-                if (m.Lines == 0)
+                SeedCoverageKind kind = SeedCoverage.Classify(m.Released, m.Lines, m.Borrowed, m.Result, m.SpareOnly, m.Finished);
+                if (kind == SeedCoverageKind.Released)
                 {
+                    released++;
+                    continue;
+                }
+
+                if (kind == SeedCoverageKind.Idle)
+                {
+                    continue;
+                }
+
+                if (kind == SeedCoverageKind.Finished)
+                {
+                    finished++; // finished before a seed reached it: the server has none to send (see Classify)
                     continue;
                 }
 
@@ -377,26 +416,27 @@ namespace SimsOnlineServerHost
                 if (m.Borrowed)
                 {
                     borrowed++;
-                    if (m.Result == 1)
-                    {
-                        borrowedSpare++; // the spare seed only (see Apply)
-                        continue;
-                    }
                 }
-                else if (m.Result == 1)
-                {
-                    if (m.SpareOnly)
-                    {
-                        spareOnly++; // a mirror the copy acquired before the copy turned on: keys line up, draws are its own
-                    }
-                    else
-                    {
-                        seeded++;
-                    }
 
+                if (kind == SeedCoverageKind.BorrowedSpare)
+                {
+                    borrowedSpare++; // the spare seed only (see Apply)
                     continue;
                 }
-                else
+
+                if (kind == SeedCoverageKind.SpareOnly)
+                {
+                    spareOnly++; // a mirror the copy acquired before the copy turned on: keys line up, draws are its own
+                    continue;
+                }
+
+                if (kind == SeedCoverageKind.Seeded)
+                {
+                    seeded++;
+                    continue;
+                }
+
+                if (kind == SeedCoverageKind.Unseeded)
                 {
                     unseeded++;
                 }
@@ -410,7 +450,8 @@ namespace SimsOnlineServerHost
             }
 
             return "seedCoverage=active:" + active.ToString(c) + ",seeded:" + seeded.ToString(c) + ",spareOnly:" + spareOnly.ToString(c)
-                + ",borrowed:" + borrowed.ToString(c) + ",borrowedSpare:" + borrowedSpare.ToString(c) + ",unseeded:" + unseeded.ToString(c) + "\n"
+                + ",borrowed:" + borrowed.ToString(c) + ",borrowedSpare:" + borrowedSpare.ToString(c) + ",unseeded:" + unseeded.ToString(c)
+                + ",released:" + released.ToString(c) + ",finished:" + finished.ToString(c) + "\n"
                 + string.Join("\n", rows.ToArray());
         }
 

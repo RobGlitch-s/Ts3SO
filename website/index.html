@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sims3Online: open-source multiplayer for The Sims 3</title>
+<meta name="description" content="Sims3Online is an experimental, open-source multiplayer framework for The Sims 3. One game hosts the shared neighbourhood; friends join and play in it together.">
+<link rel="canonical" href="https://sims3online.dev/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Sims3Online">
+<meta property="og:title" content="Sims3Online: open-source multiplayer for The Sims 3">
+<meta property="og:description" content="An experimental, open-source multiplayer framework for The Sims 3. One game hosts the shared neighbourhood; friends join and play in it together.">
+<meta property="og:url" content="https://sims3online.dev/">
+<meta property="og:image" content="https://sims3online.dev/assets/social-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Sims3Online: open-source multiplayer for The Sims 3">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://sims3online.dev/assets/social-card.png">
+<link rel="icon" href="/assets/favicon.png">
+<meta name="theme-color" content="#070b16">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@graph":[
+ {"@type":"WebSite","name":"Sims3Online","alternateName":["Sims 3 Online","Sims3Online multiplayer"],"url":"https://sims3online.dev/"},
+ {"@type":"SoftwareSourceCode","name":"Sims3Online","description":"Experimental host-authoritative multiplayer framework for The Sims 3.","codeRepository":"https://github.com/ObsidianNetwork/Sims3Online","license":"https://opensource.org/licenses/MIT","programmingLanguage":["C#","Rust"]}
+]}
+</script>
+<style>
+  :root {
+    --ink: #070b16; --panel: #0d1424; --panel-2: #121b30; --line: #22304a;
+    --text: #e8f1f7; --muted: #9bb0c2; --cyan: #31dce4; --lime: #9df56a; --warn: #ffcf6b;
+    --wrap: 1120px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--ink); color: var(--text);
+    font: 16px/1.6 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--cyan); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  a:focus-visible, .btn:focus-visible { outline: 2px solid var(--lime); outline-offset: 3px; border-radius: 6px; }
+  .wrap { max-width: var(--wrap); margin: 0 auto; padding: 0 24px; }
+
+  header.top { position: sticky; top: 0; z-index: 5; background: rgba(7,11,22,.86); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+  header.top .wrap { display: flex; align-items: center; gap: 28px; height: 64px; }
+  .brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 650; letter-spacing: -.01em; font-size: 18px; }
+  .brand svg { width: 30px; height: 30px; }
+  nav.main { margin-left: auto; display: flex; gap: 22px; align-items: center; font-size: 15px; }
+  nav.main a { color: var(--muted); }
+  nav.main a:hover { color: var(--text); text-decoration: none; }
+
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; border-radius: 10px; font-weight: 600; font-size: 15px; border: 1px solid var(--line); color: var(--text); background: var(--panel-2); }
+  .btn:hover { text-decoration: none; border-color: #3a5173; }
+  .btn.primary { background: linear-gradient(135deg, var(--cyan), var(--lime)); color: #04121a; border-color: transparent; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.small { padding: 8px 14px; font-size: 14px; }
+
+  .hero { position: relative; overflow: hidden; border-bottom: 1px solid var(--line);
+    background:
+      radial-gradient(60% 80% at 12% 20%, rgba(49,220,228,.16), transparent 60%),
+      radial-gradient(55% 75% at 92% 78%, rgba(157,245,106,.12), transparent 60%),
+      linear-gradient(135deg, #17152d, #0a1830 50%, #062128); }
+  .hero .wrap { display: grid; grid-template-columns: 1.15fr .85fr; gap: 48px; align-items: center; padding-top: 88px; padding-bottom: 88px; }
+  .eyebrow { display: inline-flex; gap: 8px; align-items: center; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--lime); border: 1px solid rgba(157,245,106,.35); border-radius: 999px; padding: 4px 12px; }
+  .eyebrow i { width: 7px; height: 7px; border-radius: 50%; background: var(--lime); }
+  h1 { font-size: clamp(2.4rem, 5.4vw, 4.2rem); line-height: 1.04; letter-spacing: -.035em; margin: 18px 0 18px; font-weight: 700; text-wrap: balance; }
+  h1 em { font-style: normal; background: linear-gradient(100deg, var(--cyan), var(--lime)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .lede { font-size: 1.16rem; color: #c6d6e3; max-width: 56ch; margin: 0 0 28px; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; }
+  .hero-note { margin-top: 22px; font-size: 14px; color: var(--muted); }
+
+  .diagram { background: rgba(13,20,36,.72); border: 1px solid var(--line); border-radius: 18px; padding: 22px; }
+  .diagram svg { width: 100%; height: auto; display: block; }
+  .diagram figcaption { font-size: 13px; color: var(--muted); margin-top: 10px; text-align: center; }
+
+  .status { background: #151308; border-bottom: 1px solid #3b3312; color: #f1dfa6; font-size: 15px; }
+  .status .wrap { padding-top: 14px; padding-bottom: 14px; display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; }
+  .status strong { color: var(--warn); }
+  .status a { color: var(--warn); text-decoration: underline; }
+
+  section { padding: 76px 0; border-bottom: 1px solid var(--line); }
+  h2 { font-size: clamp(1.6rem, 3vw, 2.2rem); letter-spacing: -.02em; line-height: 1.15; margin: 0 0 10px; }
+  .sub { color: var(--muted); max-width: 64ch; margin: 0 0 36px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 24px; }
+  .card h3 { margin: 0 0 8px; font-size: 1.1rem; letter-spacing: -.01em; }
+  .card p { margin: 0 0 14px; color: #b9c9d6; font-size: 15px; }
+  .card .more { font-weight: 600; font-size: 15px; }
+  .step { font: 600 13px/1 ui-monospace, "Cascadia Code", Consolas, monospace; color: var(--cyan); display: block; margin-bottom: 12px; }
+  ul.ticks { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 12px 32px; }
+  ul.ticks li { padding-left: 28px; position: relative; color: #c6d6e3; }
+  ul.ticks li::before { content: ""; position: absolute; left: 0; top: .45em; width: 14px; height: 8px; border-left: 2px solid var(--lime); border-bottom: 2px solid var(--lime); transform: rotate(-45deg); }
+  ul.ticks.todo li::before { border: 0; width: 12px; height: 2px; background: var(--muted); transform: none; top: .8em; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; }
+  .release { display: grid; grid-template-columns: 1fr auto; gap: 24px; align-items: center; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px; }
+  .release p { margin: 6px 0 0; color: #b9c9d6; }
+  details { border-top: 1px solid var(--line); padding: 16px 0; }
+  details:last-of-type { border-bottom: 1px solid var(--line); }
+  summary { cursor: pointer; font-weight: 600; font-size: 1.05rem; }
+  details p { color: #b9c9d6; margin: 10px 0 0; max-width: 72ch; }
+  footer { padding: 40px 0 56px; color: var(--muted); font-size: 14px; }
+  footer .cols { display: flex; flex-wrap: wrap; gap: 14px 28px; margin-bottom: 18px; }
+  footer p { max-width: 80ch; margin: 0; }
+
+  @media (max-width: 860px) {
+    .hero .wrap, .two, .release { grid-template-columns: 1fr; }
+    .hero .wrap { padding-top: 56px; padding-bottom: 56px; }
+    .grid3, ul.ticks { grid-template-columns: 1fr; }
+    nav.main a:not(.btn) { display: none; }
+    section { padding: 52px 0; }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#top" aria-label="Sims3Online home">
+      <svg viewBox="0 0 1024 1024" aria-hidden="true"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#31dce4"/><stop offset="1" stop-color="#9df56a"/></linearGradient></defs>
+        <path d="M196 642 C207 342 431 157 678 196 C886 229 933 440 818 605 C686 794 407 844 231 711" fill="none" stroke="url(#g)" stroke-width="31" stroke-linecap="round"/>
+        <circle cx="196" cy="642" r="34" fill="#31dce4"/><circle cx="818" cy="605" r="34" fill="#9df56a"/>
+        <path fill="#31dce4" fill-rule="evenodd" d="M445 176 L260 512 L445 848 L604 512 Z M445 326 L342 512 L445 698 L526 512 Z"/>
+        <path fill="#9df56a" fill-rule="evenodd" d="M579 176 L420 512 L579 848 L764 512 Z M579 326 L498 512 L579 698 L682 512 Z"/>
+      </svg>
+      Sims3Online
+    </a>
+    <nav class="main" aria-label="Main">
+      <a href="#how">How it works</a>
+      <a href="#status">Status</a>
+      <a href="https://wiki.sims3online.dev/">Docs</a>
+      <a href="https://github.com/ObsidianNetwork/Sims3Online/discussions">Community</a>
+      <a class="btn small" href="https://github.com/ObsidianNetwork/Sims3Online">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <div class="hero">
+    <div class="wrap">
+      <div>
+        <span class="eyebrow"><i></i> Experimental · open source · MIT</span>
+        <h1>Multiplayer for <em>The Sims 3</em>, built in the open.</h1>
+        <p class="lede">Sims3Online lets one copy of the game host a shared neighbourhood. Friends connect from their own copies, control their own Sims, and see the same world.</p>
+        <div class="cta">
+          <a class="btn primary" href="https://wiki.sims3online.dev/project/quickstart/">Read the quickstart</a>
+          <a class="btn" href="https://github.com/ObsidianNetwork/Sims3Online">View the source on GitHub</a>
+        </div>
+        <p class="hero-note">You need your own copy of The Sims 3. No game files are distributed here.</p>
+      </div>
+      <figure class="diagram" style="margin:0">
+        <svg viewBox="0 0 420 300" role="img" aria-label="Two player games send input to a host game, which sends results back to both.">
+          <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9bb0c2"/></marker></defs>
+          <rect x="130" y="18" width="160" height="84" rx="12" fill="#121b30" stroke="#31dce4" stroke-width="1.5"/>
+          <text x="210" y="52" text-anchor="middle" fill="#e8f1f7" font-size="16" font-weight="600" font-family="Segoe UI, system-ui, sans-serif">Host game</text>
+          <text x="210" y="76" text-anchor="middle" fill="#9bb0c2" font-size="12.5" font-family="Segoe UI, system-ui, sans-serif">runs the shared simulation</text>
+          <rect x="14" y="198" width="160" height="84" rx="12" fill="#121b30" stroke="#22304a" stroke-width="1.5"/>
+          <text x="94" y="232" text-anchor="middle" fill="#e8f1f7" font-size="16" font-weight="600" font-family="Segoe UI, system-ui, sans-serif">Player 1</text>
+          <text x="94" y="256" text-anchor="middle" fill="#9bb0c2" font-size="12.5" font-family="Segoe UI, system-ui, sans-serif">own game, own Sims</text>
+          <rect x="246" y="198" width="160" height="84" rx="12" fill="#121b30" stroke="#22304a" stroke-width="1.5"/>
+          <text x="326" y="232" text-anchor="middle" fill="#e8f1f7" font-size="16" font-weight="600" font-family="Segoe UI, system-ui, sans-serif">Player 2</text>
+          <text x="326" y="256" text-anchor="middle" fill="#9bb0c2" font-size="12.5" font-family="Segoe UI, system-ui, sans-serif">own game, own Sims</text>
+          <path d="M82 196 L158 106" stroke="#31dce4" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
+          <path d="M184 106 L108 196" stroke="#9df56a" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
+          <path d="M338 196 L262 106" stroke="#31dce4" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
+          <path d="M236 106 L312 196" stroke="#9df56a" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
+          <text x="60" y="150" fill="#31dce4" font-size="12" font-family="Segoe UI, system-ui, sans-serif">input</text>
+          <text x="156" y="166" fill="#9df56a" font-size="12" font-family="Segoe UI, system-ui, sans-serif">results</text>
+          <text x="330" y="150" fill="#31dce4" font-size="12" font-family="Segoe UI, system-ui, sans-serif">input</text>
+          <text x="222" y="166" fill="#9df56a" font-size="12" font-family="Segoe UI, system-ui, sans-serif">results</text>
+        </svg>
+        <figcaption>The host decides what happens. Every player sees the same outcome.</figcaption>
+      </figure>
+    </div>
+  </div>
+
+  <div class="status" role="note">
+    <div class="wrap">
+      <strong>Development software.</strong>
+      <span>Not a finished release. The network protocol has no authentication or encryption yet, so play only on a network you trust. <a href="https://wiki.sims3online.dev/status/">Current status</a> · <a href="https://wiki.sims3online.dev/security/">Security guidance</a></span>
+    </div>
+  </div>
+
+  <section id="how">
+    <div class="wrap">
+      <h2>How it works</h2>
+      <p class="sub">The Sims 3 was built for one player. Sims3Online adds a host that owns the shared world, so two games never disagree about what happened.</p>
+      <div class="grid3">
+        <div class="card"><span class="step">01</span><h3>One game hosts</h3><p>The host runs the neighbourhood's simulation: needs, autonomy, time, weather and every decision that affects more than one player.</p><a class="more" href="https://wiki.sims3online.dev/architecture/">Architecture →</a></div>
+        <div class="card"><span class="step">02</span><h3>Players send input</h3><p>Each player's game forwards what they ask their Sims to do. The host checks it and decides the result.</p><a class="more" href="https://wiki.sims3online.dev/protocol/">Network protocol →</a></div>
+        <div class="card"><span class="step">03</span><h3>Everyone sees the result</h3><p>The host sends back what happened and each game plays it: movement, animations, vehicles, weather.</p><a class="more" href="https://wiki.sims3online.dev/presentation/">Client presentation →</a></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="status">
+    <div class="wrap">
+      <h2>Where the project is today</h2>
+      <p class="sub">This list is kept short on purpose. The <a href="https://wiki.sims3online.dev/status/">status page</a> in the docs is the full, current record.</p>
+      <div class="two">
+        <div>
+          <h3 style="margin:0 0 14px">Implemented in the source today</h3>
+          <ul class="ticks" style="grid-template-columns:1fr">
+            <li>A session run by the host game, with join and rejoin for more than one player</li>
+            <li>Player input forwarded to the host and applied there</li>
+            <li>Weather and moon phase decided by the host and shown to every player</li>
+            <li>Vehicles and Sim movement shown on every player's game</li>
+            <li>A player launcher that updates itself from GitHub and checks what it downloads</li>
+          </ul>
+        </div>
+        <div>
+          <h3 style="margin:0 0 14px">Not there yet</h3>
+          <ul class="ticks todo" style="grid-template-columns:1fr">
+            <li>A published release you can download and run</li>
+            <li>Login and encryption, so no play over the open internet</li>
+            <li>Checked coverage of every interaction, expansion, custom content and mod</li>
+            <li>Proven support for game versions other than the one the project tests</li>
+            <li>Finished joining, saving and recovery: use an isolated copy of your game</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="start">
+    <div class="wrap">
+      <h2>Pick your way in</h2>
+      <p class="sub">Everything detailed lives in the documentation wiki. These are the three doors people use most.</p>
+      <div class="grid3">
+        <div class="card"><h3>I want to try it</h3><p>Check what your computer needs and prepare an isolated test copy of your game, then run a first live session.</p><a class="more" href="https://wiki.sims3online.dev/guides/easy-setup/">Easy setup →</a></div>
+        <div class="card"><h3>I want to build it</h3><p>Clone, build the controller and client, and run the checks before starting the game.</p><a class="more" href="https://wiki.sims3online.dev/project/quickstart/">Quickstart →</a></div>
+        <div class="card"><h3>I want to understand it</h3><p>Why the host is the authority, what was tried, and what the design records say.</p><a class="more" href="https://wiki.sims3online.dev/design/">Design records →</a></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="releases">
+    <div class="wrap">
+      <h2>Releases</h2>
+      <p class="sub">Builds are published on GitHub. Until the first one is out, building from source is the way to run it.</p>
+      <div class="release">
+        <div>
+          <h3 style="margin:0">No public release yet</h3>
+          <p>The first tagged build will appear on the GitHub releases page. Watch the repository to hear about it.</p>
+        </div>
+        <div class="cta">
+          <a class="btn" href="https://github.com/ObsidianNetwork/Sims3Online/releases">Releases on GitHub</a>
+          <a class="btn" href="https://wiki.sims3online.dev/development/">Build from source</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="faq">
+    <div class="wrap">
+      <h2>Questions</h2>
+      <p class="sub">More answers are in the <a href="https://wiki.sims3online.dev/faq/">FAQ</a>.</p>
+      <details><summary>Is this an official EA or Maxis product?</summary><p>No. Sims3Online is an independent, community project. It is not affiliated with or endorsed by Electronic Arts.</p></details>
+      <details><summary>Do I need to own The Sims 3?</summary><p>Yes. Every player runs their own installed copy. The project contains no game files, and none are shared between players.</p></details>
+      <details><summary>Can I play with friends over the internet today?</summary><p>Not safely. There is no login or encryption yet, so sessions belong on a network you trust.</p></details>
+      <details><summary>How can I help?</summary><p>Read the <a href="https://wiki.sims3online.dev/contributing/">contributing guide</a>, pick up an issue, or join the discussion on GitHub.</p></details>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <a href="https://wiki.sims3online.dev/">Documentation</a>
+      <a href="https://github.com/ObsidianNetwork/Sims3Online">Source</a>
+      <a href="https://github.com/ObsidianNetwork/Sims3Online/releases">Releases</a>
+      <a href="https://github.com/ObsidianNetwork/Sims3Online/issues">Issues</a>
+      <a href="https://github.com/ObsidianNetwork/Sims3Online/discussions">Discussions</a>
+      <a href="https://wiki.sims3online.dev/project/licensing-and-assets/">Licensing</a>
+    </div>
+    <p>Sims3Online is released under the MIT License by ObsidianNetwork. It is not affiliated with or endorsed by Electronic Arts Inc. The Sims is a trademark of Electronic Arts Inc.</p>
+  </div>
+</footer>
+</body>
+</html>

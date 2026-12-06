@@ -39,6 +39,8 @@ pub struct StreamOptions {
     pub ring_requested: bool,
     /// Existing native presentation routes, explicitly opted in by the launcher.
     pub route_stream_requested: bool,
+    /// Public v2 `RequestEntityBaseline` (`--entity-baseline` or SIMSONLINE_ENTITY_BASELINE=1). Off: refused.
+    pub entity_baseline: bool,
 }
 
 #[cfg(test)]
@@ -76,6 +78,94 @@ mod frozen_cutover_tests {
                 else { GatherAudience::Join(vec![ConnId(2)]) },
             held: Vec::new(), started_ms: Some(1000), catchup_started_ms: None, timing: GatherTiming::default(), dump_turn: false, locked: true, abandoned: false });
         (stream, server, snapshot_id)
+    }
+
+    fn entity_stream() -> (Stream, Server) {
+        let mut stream = Stream::new(StreamOptions { presentation_min_interval_ms: 10_000, entity_baseline: true, ..StreamOptions::default() });
+        stream.ladder.pushing = true;
+        stream.initialization = Initialization::Ready;
+        stream.last_presentation_ms = 1000;
+        stream.last_pump_ms = 1000;
+        stream.targets.extend([10, 11, 12, 13, 14, 15]);
+        let mut server = Server::new(1);
+        for id in [1, 2] { server.connect(ConnId(id)); server.join(ConnId(id), id as i32); }
+        (stream, server)
+    }
+
+    #[test]
+    fn entity_baseline_goes_to_its_connection_alone_and_holds_only_that_entity() {
+        let (mut stream, server) = entity_stream();
+        let driver = ReadyPage(None);
+        stream.state_leases.insert((ConnId(2), 10), 1);
+        stream.state_leases.insert((ConnId(2), 11), 2);
+        stream.state_leases.insert((ConnId(1), 10), 3);
+        let others = |stream: &Stream| (stream.state_pair_blocked(ConnId(2), 11), stream.state_pair_blocked(ConnId(1), 10));
+        let before = others(&stream);
+        stream.request_entity_baseline(ConnId(2), 10, &driver).unwrap();
+        assert!(!stream.joining(), "an entity baseline is not a join");
+        assert!(stream.history_pending());
+        assert_eq!(stream.join_history_pending(), 0);
+        assert!(stream.state_pair_blocked(ConnId(2), 10));
+        assert_eq!(others(&stream), before, "only the requester's pair for the entity waits");
+        let gather = stream.gathers.back_mut().unwrap();
+        gather.history.accept("drivers=7").unwrap();
+        let snapshot_id = gather.history.request().unwrap()[3].clone();
+        // While the gather is open: the entity's line waits for connection 2 only; another Sim's line flows.
+        stream.pushed.extend(["9|R|7|5|6|0|10".to_string(), "9|R|8|5|6|0|11".to_string()]);
+        let mut events = Vec::new();
+        stream.flush_presentation_inner(1001, &server, &mut events, true);
+        assert_eq!(animation(&events, 1), ["9|R|7|5|6|0|10", "9|R|8|5|6|0|11"], "other clients lose nothing");
+        assert_eq!(animation(&events, 2), ["9|R|8|5|6|0|11"], "the rest of the requester's stream keeps flowing");
+        let reply = StreamReply::Recorder(format!("next=-1;snapshot={snapshot_id};cursor=9\n0|A|7|1|2|3|4|-2"));
+        let mut driver = ReadyPage(Some("seq=10;more=0\n10|AW|7".into()));
+        let mut events = Vec::new();
+        stream.prepare_gather_reply(&StreamIo::Gather, &reply, 1002, &server, &mut driver, &mut events).unwrap();
+        stream.complete_io(StreamIo::Gather, reply, 1002, &mut events).unwrap();
+        stream.finish_frozen_gathers(1002, &server, &mut events);
+        stream.flush_presentation_inner(1002, &server, &mut events, true);
+        let to_one: Vec<_> = events.iter().filter(|event| event.requester == Some(ConnId(1))).collect();
+        assert!(to_one.iter().all(|event| !crate::messages::dec_list(&event.event.fields[0]).unwrap().iter()
+            .any(|line| crate::messages::hex_decode(line).unwrap().starts_with("0|A|7"))), "history only to the requester");
+        assert!(animation(&events, 1).contains(&"10|AW|7".to_string()), "live lines reach the other client");
+        let two = animation(&events, 2);
+        assert!(two.starts_with(&["0|A|7|1|2|3|4|-2".to_string()]) && two.contains(&"10|AW|7".to_string()), "{two:?}");
+        assert!(stream.gathers.is_empty());
+        assert!(!stream.state_leases.contains_key(&(ConnId(2), 10)), "the requester's state for the entity is published again");
+        assert!(stream.state_leases.contains_key(&(ConnId(2), 11)) && stream.state_leases.contains_key(&(ConnId(1), 10)));
+        assert!(!stream.state_final_joins.contains(&ConnId(2)));
+        assert!(stream.state_report().contains("entity_baselines=requested:1/delivered:1/failed:0/"));
+        assert!(stream.report.iter().any(|line| line.contains("history_delivered") && line.contains("audience=entity")));
+    }
+
+    #[test]
+    fn entity_baseline_refusals_are_named_and_bounded() {
+        let driver = ReadyPage(None);
+        let mut off = Stream::new(StreamOptions::default());
+        off.targets.insert(10);
+        assert_eq!(off.request_entity_baseline(ConnId(2), 10, &driver), Err("entity_baseline_off"));
+        assert!(!off.state_report().contains("entity_baselines="), "no new field while the flag is off");
+        let (mut stream, _server) = entity_stream();
+        assert_eq!(stream.request_entity_baseline(ConnId(2), 99, &driver), Err("absent"));
+        stream.request_entity_baseline(ConnId(2), 10, &driver).unwrap();
+        assert_eq!(stream.request_entity_baseline(ConnId(2), 10, &driver), Err("busy"), "one per entity and connection");
+        assert!(stream.request_entity_baseline(ConnId(1), 10, &driver).is_ok(), "another connection may ask too");
+        for id in [11, 12, 13] { stream.request_entity_baseline(ConnId(2), id, &driver).unwrap(); }
+        assert_eq!(stream.request_entity_baseline(ConnId(2), 14, &driver), Err("busy"), "at most four per connection");
+        stream.joiners.insert(ConnId(1));
+        assert_eq!(stream.request_entity_baseline(ConnId(1), 15, &driver), Err("busy"), "a joining connection gets its join baseline");
+        struct Unspawned;
+        impl GameDriver for Unspawned {
+            fn adjudicate(&mut self, _: &crate::messages::Command) -> Result<Vec<u8>, DriverError> { unreachable!() }
+            fn poll_event_lines(&mut self) -> Result<Vec<Vec<u8>>, DriverError> { Ok(Vec::new()) }
+            fn participant_lifecycle_enabled(&self) -> bool { true }
+        }
+        let (mut fresh, _server) = entity_stream();
+        fresh.participants.observe(true, 0, 0, &[10], &[]);
+        assert_eq!(fresh.request_entity_baseline(ConnId(2), 10, &Unspawned), Err("not_spawned"));
+        assert!(stream.state_report().contains("entity_baselines=requested:9/delivered:0/failed:0/refused:off:0+absent:1+not_spawned:0+busy:3"),
+            "{}", stream.state_report());
+        stream.left(ConnId(2));
+        assert!(stream.gathers.iter().all(|gather| !matches!(&gather.audience, GatherAudience::Entity { conns, .. } if conns.contains(&ConnId(2)))));
     }
 
     #[test]
@@ -375,7 +465,7 @@ impl Default for StreamOptions {
     fn default() -> Self {
         Self { base_interval_ms: 2000.0, thresholds: Thresholds::default(),
             presentation_poll_ms: 250, presentation_min_interval_ms: 0, ring_requested: false,
-            route_stream_requested: false, sync_policy: None }
+            route_stream_requested: false, sync_policy: None, entity_baseline: false }
     }
 }
 impl StreamOptions {
@@ -392,6 +482,8 @@ impl StreamOptions {
         }
         options.ring_requested = std::env::var("SIMSONLINE_SIMLINK_SERVER_RING").as_deref() == Ok("1");
         options.route_stream_requested = std::env::var("SIMSONLINE_ROUTE_STREAM").as_deref() == Ok("1");
+        options.entity_baseline = args.iter().any(|s| s == "--entity-baseline")
+            || std::env::var("SIMSONLINE_ENTITY_BASELINE").as_deref() == Ok("1");
         options.presentation_min_interval_ms = std::env::var("SIMSONLINE_PRESENTATION_MIN_INTERVAL_MS")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         options.presentation_poll_ms = std::env::var("SIMSONLINE_PRESENTATION_POLL_MS").ok()
@@ -405,17 +497,35 @@ impl StreamOptions {
 #[derive(Default)]
 pub struct JoinGap {
     last_pump_ms: Option<u64>,
+    /// Longest stall seen on empty pumps of the current join, not yet charged
+    /// to an animation-bearing pump.
+    pending_windows: u64,
     pub max_during_join: u64,
 }
 impl JoinGap {
+    /// Legacy form: every joining pump is treated as carrying a `SimAnimation`.
     pub fn observe(&mut self, now: u64, joining: bool, interval_ms: u64) -> u64 {
-        let gap = if joining {
-            let gap = self.last_pump_ms.map_or(1, |previous|
-                (now.saturating_sub(previous) / interval_ms.max(1)).max(1));
-            self.max_during_join = self.max_during_join.max(gap);
-            gap
-        } else { 0 };
+        self.observe_pump(now, joining, joining, interval_ms)
+    }
+
+    /// One pump's end. An empty pump during a join is not itself a gap, but a
+    /// slow one is remembered and charged to the next animation-bearing pump,
+    /// so a stall the recorder was silent through is not read as one window.
+    /// Pumps outside a join never carry anything into a later join.
+    pub fn observe_pump(&mut self, now: u64, joining: bool, animation: bool, interval_ms: u64) -> u64 {
+        let windows = self.last_pump_ms.map(|previous| now.saturating_sub(previous) / interval_ms.max(1));
         self.last_pump_ms = Some(now);
+        if !joining {
+            self.pending_windows = 0;
+            return 0;
+        }
+        if !animation {
+            self.pending_windows = self.pending_windows.max(windows.unwrap_or(0));
+            return 0;
+        }
+        let gap = windows.map_or(1, |w| w.max(1)).max(self.pending_windows);
+        self.pending_windows = 0;
+        self.max_during_join = self.max_during_join.max(gap);
         gap
     }
 }
@@ -433,6 +543,27 @@ struct CadenceBatch {
 enum GatherAudience {
     Fresh { counted: Vec<ConnId>, joiners: Vec<ConnId> },
     Join(Vec<ConnId>),
+    /// One connection's `RequestEntityBaseline`: history of `sims` for `conns` (one connection) alone. Live lines
+    /// are held only for those Sims and only from that connection, so the rest of its stream keeps flowing.
+    Entity { conns: Vec<ConnId>, sims: Vec<u64> },
+}
+impl GatherAudience {
+    fn name(&self) -> &'static str {
+        match self { Self::Join(_) => "join", Self::Fresh { .. } => "fresh", Self::Entity { .. } => "entity" }
+    }
+}
+/// Open `RequestEntityBaseline` gathers one connection may have.
+pub const MAX_ENTITY_BASELINES_PER_CONN: usize = 4;
+#[derive(Default)]
+struct EntityBaselines { requested: u64, delivered: u64, failed: u64, off: u64, absent: u64, not_spawned: u64, busy: u64 }
+impl EntityBaselines {
+    fn refused(&mut self, reason: &str) {
+        match reason { "absent" => self.absent += 1, "not_spawned" => self.not_spawned += 1, "busy" => self.busy += 1, _ => self.off += 1 }
+    }
+    fn report(&self) -> String {
+        format!("entity_baselines=requested:{}/delivered:{}/failed:{}/refused:off:{}+absent:{}+not_spawned:{}+busy:{}",
+            self.requested, self.delivered, self.failed, self.off, self.absent, self.not_spawned, self.busy)
+    }
 }
 /// Where a gather's time went: recorder replies seen, when the first came, and the longest wait for one.
 #[derive(Default)]
@@ -461,7 +592,7 @@ struct JoinGather {
 }
 impl JoinGather {
     fn progress_report(&self, now: u64) -> String {
-        let audience = if matches!(self.audience, GatherAudience::Join(_)) { "join" } else { "fresh" };
+        let audience = self.audience.name();
         format!("presentation_history_audience={audience}|{}|presentation_history_age_ms={}|presentation_history_held={}",
             self.history.progress_report(), now.saturating_sub(self.started_ms.unwrap_or(now)), self.held.len())
     }
@@ -590,6 +721,7 @@ pub struct Stream {
     participant_world_cancellations: u64,
     participant_world_cancel_hex: String,
     participant_fresh_due: bool,
+    entity_baselines: EntityBaselines,
     history_deliveries: u64,
     /// Longest gaps since the last history delivery: ring lines read, and live lines sent to clients.
     ring_in_last_ms: u64, ring_in_gap_ms: u64, live_out_last_ms: u64, live_out_gap_ms: u64,
@@ -611,7 +743,7 @@ impl Stream {
             state_lease_nonce: 0, state_leases: HashMap::new(), state_final_joins: HashSet::new(), state_final_fresh: Vec::new(), state_final_global: false, live_transforms: HashMap::new(),
             model_cuts: Default::default(), participants: Default::default(), participant_turn: true,
             snapshot_participant_stamp: None, participant_hold_failed: false,
-            participant_world_cancellations: 0, participant_world_cancel_hex: "-".into(), participant_fresh_due: false, history_deliveries: 0, ring_in_last_ms: 0, ring_in_gap_ms: 0, live_out_last_ms: 0, live_out_gap_ms: 0 }
+            participant_world_cancellations: 0, participant_world_cancel_hex: "-".into(), participant_fresh_due: false, entity_baselines: EntityBaselines::default(), history_deliveries: 0, ring_in_last_ms: 0, ring_in_gap_ms: 0, live_out_last_ms: 0, live_out_gap_ms: 0 }
     }
     pub fn joined(&mut self, id: ConnId) {
         self.model_cuts.invalidate(id);
@@ -631,6 +763,7 @@ impl Stream {
                 GatherAudience::Join(ids) => ids.contains(&conn),
                 GatherAudience::Fresh { counted, joiners } => joiners.contains(&conn)
                     || (counted.contains(&conn) && gather.history.holds_object(sim)),
+                GatherAudience::Entity { conns, sims } => conns.contains(&conn) && sims.contains(&sim),
             })
     }
     pub fn join_history_pending(&self) -> usize {
@@ -639,6 +772,7 @@ impl Stream {
         for gather in self.gathers.iter().filter(|gather| !gather.abandoned) {
             match &gather.audience {
                 GatherAudience::Join(joiners) | GatherAudience::Fresh { joiners, .. } => ids.extend(joiners),
+                GatherAudience::Entity { .. } => {}
             }
         }
         ids.len()
@@ -659,6 +793,8 @@ impl Stream {
                 gather.epoch_participants_ready = Some(ready);
                 match &gather.audience {
                     GatherAudience::Join(ids) | GatherAudience::Fresh { counted: ids, .. } => self.joiners.extend(ids),
+                    // An entity baseline belongs to the old world; the client asks again if it still needs one.
+                    GatherAudience::Entity { .. } => {}
                 }
             }
             self.participant_world_cancel_hex = hex_encode(&format!("old_world={}|new_world={world}|reason=obsolete uninitialized participant baseline", self.state_index_world));
@@ -787,6 +923,7 @@ impl Stream {
         report.push('|');
         report.push_str(&self.io_work.report(self.last_pump_ms));
         if self.ring.requested { report.push('|');report.push_str(&self.ring.report());report.push('|');report.push_str(&self.ring_source_report); }
+        if self.options.entity_baseline { report.push('|'); report.push_str(&self.entity_baselines.report()); }
         report
     }
     pub fn is_participant_event(&self, event: &RoutedEvent) -> bool {
@@ -813,7 +950,7 @@ impl Stream {
     fn gather_participants_ready(&self, gather: &JoinGather) -> bool {
         if let Some(ready) = gather.epoch_participants_ready { return ready; }
         match &gather.audience {
-            GatherAudience::Join(ids) | GatherAudience::Fresh { counted: ids, .. } =>
+            GatherAudience::Join(ids) | GatherAudience::Fresh { counted: ids, .. } | GatherAudience::Entity { conns: ids, .. } =>
                 ids.iter().filter(|conn| self.model_cuts.session(**conn).is_some())
                     .all(|conn| self.participants.recipient_ready(*conn)),
         }
@@ -856,7 +993,42 @@ impl Stream {
         !self.joiners.is_empty() || self.gathers.iter().any(|gather| !gather.abandoned && match &gather.audience {
             GatherAudience::Fresh { joiners, .. } => !joiners.is_empty(),
             GatherAudience::Join(ids) => !ids.is_empty(),
+            GatherAudience::Entity { .. } => false,
         })
+    }
+    /// Public v2 `RequestEntityBaseline`: queue a history gather of one streamed entity for `conn` alone, or say
+    /// why not (`entity_baseline_off`, `absent`, `not_spawned`, `busy`). The baseline arrives as `SimAnimation`
+    /// batches to that connection, after which its visible state for the entity is published again.
+    pub fn request_entity_baseline(&mut self, conn: ConnId, entity: u64, driver: &impl GameDriver) -> Result<(), &'static str> {
+        self.entity_baselines.requested += 1;
+        if let Some(reason) = self.entity_baseline_refusal(conn, entity, driver) {
+            self.entity_baselines.refused(reason);
+            self.report.push(format!("entity_baseline_refused|conn={}|entity={entity}|reason={reason}", conn.0));
+            return Err(reason);
+        }
+        let behind_fresh = self.gathers.iter().any(|gather| matches!(gather.audience, GatherAudience::Fresh { .. }));
+        self.gathers.push_back(JoinGather { history: presentation::HistoryGather::new(&[entity]),
+            epoch_participants_ready: None,
+            audience: GatherAudience::Entity { conns: vec![conn], sims: vec![entity] }, held: Vec::new(),
+            started_ms: (!behind_fresh).then_some(self.last_pump_ms),
+            catchup_started_ms: None, timing: GatherTiming::default(), dump_turn: false, locked: false, abandoned: false });
+        self.report.push(format!("entity_baseline_planned|at_ms={}|conn={}|entity={entity}", self.last_pump_ms, conn.0));
+        Ok(())
+    }
+    fn entity_baseline_refusal(&self, conn: ConnId, entity: u64, driver: &impl GameDriver) -> Option<&'static str> {
+        if !self.options.entity_baseline { return Some("entity_baseline_off"); }
+        if !self.targets.contains(&entity) { return Some("absent"); }
+        if driver.participant_lifecycle_enabled() && !self.participants.ready(conn, entity) { return Some("not_spawned"); }
+        let open = self.gathers.iter().filter(|gather| !gather.abandoned
+            && matches!(&gather.audience, GatherAudience::Entity { conns, .. } if conns.contains(&conn))).count();
+        let busy = self.joiners.contains(&conn) || self.state_final_joins.contains(&conn)
+            || self.epoch_barrier.is_some() || self.world_reset_pending || open >= MAX_ENTITY_BASELINES_PER_CONN
+            || self.gathers.iter().any(|gather| !gather.abandoned && match &gather.audience {
+                GatherAudience::Join(ids) => ids.contains(&conn),
+                GatherAudience::Fresh { joiners, .. } => joiners.contains(&conn) || gather.history.holds_object(entity),
+                GatherAudience::Entity { conns, sims } => conns.contains(&conn) && sims.contains(&entity),
+            });
+        busy.then_some("busy")
     }
     /// Existing read-only analytics API, independent of recorder ownership.
     pub fn admin_reply(&self, request: &crate::admin::Request) -> Option<String> {
@@ -906,7 +1078,7 @@ impl Stream {
                     counted.retain(|conn| *conn != id);
                     joiners.retain(|conn| *conn != id);
                 }
-                GatherAudience::Join(ids) => ids.retain(|conn| *conn != id),
+                GatherAudience::Join(ids) | GatherAudience::Entity { conns: ids, .. } => ids.retain(|conn| *conn != id),
             }
         }
     }
@@ -926,7 +1098,8 @@ impl Stream {
                 GatherAudience::Fresh { counted, joiners } => {
                     for id in counted.iter_mut().chain(joiners) { if *id == old { *id = new; } }
                 }
-                GatherAudience::Join(counted) => for id in counted { if *id == old { *id = new; } },
+                GatherAudience::Join(counted) | GatherAudience::Entity { conns: counted, .. } =>
+                    for id in counted { if *id == old { *id = new; } },
             }
         }
     }
@@ -1761,7 +1934,7 @@ impl Stream {
     }
     fn deliver_gather(&mut self, mut gather: JoinGather, events: &mut Vec<RoutedEvent>) {
         self.policy_protected = true;
-        let audience_name = if matches!(gather.audience, GatherAudience::Join(_)) { "join" } else { "fresh" };
+        let audience_name = gather.audience.name();
         self.history_deliveries += 1;
         self.report.push(format!("history_delivered|n={}|audience={audience_name}|abandoned={}|history_lines={}|held_lines={}|streaming_skipped={}|other_sims_not_held={}|transforms_coalesced={}|started_ms={}|first_reply_ms={}|replies={}|slowest_reply_ms={}|catchup_ms={}|delivered_ms={}|ring_in_last_ms={}|ring_in_gap_ms={}|live_out_last_ms={}|live_out_gap_ms={}|unsent={}",
             self.history_deliveries, u8::from(gather.abandoned), gather.history.result.lines.len(), gather.held.len(), gather.history.streaming_skipped, gather.history.other_sims_not_held, self.transforms_coalesced,
@@ -1783,6 +1956,11 @@ impl Stream {
         }
         match &gather.audience {
             GatherAudience::Join(ids) => { self.state_final_joins.extend(ids); }
+            // Only this connection's state for these Sims is published again.
+            GatherAudience::Entity { conns, sims } => {
+                for conn in conns { for sim in sims { self.state_leases.remove(&(*conn, *sim)); } }
+                if gather.abandoned { self.entity_baselines.failed += 1; } else { self.entity_baselines.delivered += 1; }
+            }
             GatherAudience::Fresh { counted, joiners } => {
                 self.state_final_joins.extend(joiners);
                 self.state_final_fresh.push((counted.iter().copied().collect(), gather.history.held_object_ids().collect()));
@@ -1797,7 +1975,7 @@ impl Stream {
                 gather.history.result.append_live(std::mem::take(&mut gather.held));
                 self.pushed.extend(gather.history.result.lines);
             }
-            GatherAudience::Join(ids) => {
+            GatherAudience::Join(ids) | GatherAudience::Entity { conns: ids, .. } => {
                 if gather.abandoned { gather.history.result = presentation::History::default(); }
                 gather.history.result.append_live(std::mem::take(&mut gather.held));
                 let lines = gather.history.result.lines;
@@ -1856,6 +2034,15 @@ impl Stream {
                 gather.abandoned = true;
                 self.pushed.extend(std::mem::take(&mut gather.held));
                 self.broadcast_due = true;
+                continue;
+            }
+            if let GatherAudience::Entity { conns, .. } = &mut gather.audience {
+                // The held live lines still reach the connection; it keeps its local rebuild. No join retry.
+                self.report.push(format!("entity_baseline_abandoned|limit_ms=30000|held={}", gather.held.len()));
+                self.entity_baselines.failed += 1;
+                failures += 1;
+                deliveries.push((std::mem::take(conns), std::mem::take(&mut gather.held)));
+                gather.abandoned = true;
                 continue;
             }
             let GatherAudience::Join(ids) = &mut gather.audience else { continue; };
@@ -1923,6 +2110,23 @@ impl Stream {
                 held.extend(ids.iter().copied());
             }
         }
+        // An entity baseline's connection gets every live line except those of its gather's Sims (and their
+        // drivers), which wait in the gather; every other connection gets them all now.
+        let joined = server.joined_connections();
+        let mut entity_lines: HashMap<ConnId, Vec<String>> = HashMap::new();
+        for gather in &mut self.gathers {
+            if gather.abandoned { continue; }
+            let GatherAudience::Entity { conns, .. } = &gather.audience else { continue; };
+            for conn in conns.iter().filter(|conn| !held.contains(*conn) && joined.contains(*conn)) {
+                let lines = entity_lines.entry(*conn).or_insert_with(|| self.pushed.clone());
+                let mut keep = Vec::with_capacity(lines.len());
+                for line in std::mem::take(lines) {
+                    if gather.history.classify_live_line_among(&line, &self.driver_owners) { gather.held.push(line); }
+                    else { keep.push(line); }
+                }
+                *lines = keep;
+            }
+        }
         // Diagnostic: every live line sent to clients, with the wall clock, when a capture directory is set.
         if let Some(dir) = std::env::var_os("SIMSONLINE_HISTORY_CAPTURE_DIR") {
             use std::io::Write;
@@ -1931,7 +2135,7 @@ impl Stream {
                 for line in &self.pushed { let _ = writeln!(file, "{stamp}|{now}|{line}"); }
             }
         }
-        if held.is_empty() {
+        if held.is_empty() && entity_lines.is_empty() {
             // These lines go to every joined connection now. A fresh gather still in flight whose
             // recipients are exactly those connections learns the objects they place, as it learned
             // the ones streaming when it began.
@@ -1951,11 +2155,18 @@ impl Stream {
         }
         for batch in self.pushed.chunks(presentation::MAX_LINES) {
             let fields = vec![enc_list(&batch.iter().map(|line| hex_encode(line)).collect::<Vec<_>>())];
-            if held.is_empty() { events.push(self.event("SimAnimation", fields, None)); }
+            if held.is_empty() && entity_lines.is_empty() { events.push(self.event("SimAnimation", fields, None)); }
             else {
-                for id in server.joined_connections().into_iter().filter(|id| !held.contains(id)) {
+                for id in joined.iter().copied().filter(|id| !held.contains(id) && !entity_lines.contains_key(id)) {
                     events.push(self.event("SimAnimation", fields.clone(), Some(id)));
                 }
+            }
+        }
+        let mut entity_lines: Vec<_> = entity_lines.into_iter().collect();
+        entity_lines.sort_by_key(|(conn, _)| conn.0);
+        for (conn, lines) in entity_lines {
+            for batch in lines.chunks(presentation::MAX_LINES) {
+                events.push(self.event("SimAnimation", vec![enc_list(&batch.iter().map(|line| hex_encode(line)).collect::<Vec<_>>())], Some(conn)));
             }
         }
         self.pushed.clear();
@@ -1984,10 +2195,12 @@ impl Stream {
                 }
                 if let Some(mut gather) = self.gathers.pop_front() {
                     self.history_last_failure_hex = gather.failure_report(self.state_index_world, now, reason);
-                    let audience = if matches!(gather.audience, GatherAudience::Join(_)) { "join" } else { "fresh" };
+                    let audience = gather.audience.name();
                     self.report.push(format!("join_history_failed|held={}|audience={audience}|reason={reason}", gather.held.len()));
                     let retry = match &gather.audience {
                         GatherAudience::Fresh { counted, .. } | GatherAudience::Join(counted) => counted.clone(),
+                        // Delivered abandoned below: the held lines reach the connection, no join retry.
+                        GatherAudience::Entity { .. } => Vec::new(),
                     };
                     self.retry_history(retry, now, 1);
                     gather.abandoned = true;

@@ -13,14 +13,14 @@
   "start": "park",
   "player2": "Iliana",
   "steps": [
-    "probe:server:scratch/ParkStrangersProbe.cs",
-    "probe:1:scratch/ParkStrangersProbe.cs",
-    "probe:2:scratch/ParkStrangersProbe.cs",
+    "probe:server:scenarios/probes/ParkStrangersProbe.cs",
+    "probe:1:scenarios/probes/ParkStrangersProbe.cs",
+    "probe:2:scenarios/probes/ParkStrangersProbe.cs",
     "until:server:Jennifer:^(?:[^|]*\\|){2}9038443088839058560\\|:30",
     "until:server:Iliana:^(?:[^|]*\\|){2}9038443088839058560\\|:30",
     "until:client1:Jennifer:^(?:[^|]*\\|){2}{server:2}\\|(?:[^|]*\\|){13}0\\|high\\b:60",
     "until:client1:Iliana:^(?:[^|]*\\|){2}{server:2}\\|(?:[^|]*\\|){13}0\\|high\\b:60",
-    "probe:server:scratch/ConvPairProbe.cs",
+    "probe:server:scenarios/probes/ConvPairProbe.cs",
     "sleep:4",
     "menudiff:1:Jennifer:Iliana:exact"
   ],
@@ -34,5 +34,5 @@
   "after": [
     "nonotice:1:Can't do"
   ],
-  "expect": "known-failing: (2026-11-01): client 1 offers ZombifiedSocials (Arrrgh) that the server refuses (Def_TestFailed), per-client lunar phase and occult drift; runs 20261101-030013 and 20261101-035827"
+  "expect": "pass"
 }

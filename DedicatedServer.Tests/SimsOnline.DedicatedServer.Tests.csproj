@@ -4,9 +4,9 @@
     <AssemblyName>SimsOnline.DedicatedServer.Tests</AssemblyName>
     <RootNamespace>SimsOnline.DedicatedServer.Tests</RootNamespace>
     <DefineConstants>$(DefineConstants);CARD55_PURE</DefineConstants>
-    <!-- The gameplay-fork hook sources are a maintainer-local cache (ignored by .gitignore), so the
-         tests that exercise AuthorityHook compile only when that cache is present. -->
-    <OmoForkHooksDir>$(MSBuildThisFileDirectory)..\.omo\cache\fork\gameplay_02_cs73\SimsOnlineHooks</OmoForkHooksDir>
+    <!-- The gameplay-fork hook sources are tracked in the private repository (fork/SimsOnlineHooks, ) and
+         denied in the public mirror, so the tests that exercise AuthorityHook compile only where they are present. -->
+    <OmoForkHooksDir>$(MSBuildThisFileDirectory)..\fork\SimsOnlineHooks</OmoForkHooksDir>
   </PropertyGroup>
   <PropertyGroup Condition="Exists('$(OmoForkHooksDir)\AuthorityHook.cs')">
     <DefineConstants>$(DefineConstants);OMO_FORK_HOOKS</DefineConstants>
@@ -29,6 +29,7 @@
          the exact decision logic that runs in the .NET 2 mod. The file is C#2-only and self-guards
          with #nullable disable; it must stay valid under both csc 2.0 (mod build) and net8.0. -->
     <Compile Include="..\SimsOnlineServerHostMod\AutonomyCommandGate.cs" Link="Linked\AutonomyCommandGate.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\MotiveStateMirror.cs" Link="Linked\MotiveStateMirror.cs" />
     <Compile Include="..\SimsOnline.Client\ClientClaimControl.cs" Link="Linked\ClientClaimControl.cs" />
     <!-- source-link the mod's PURE client-capture forward predicate so the capture-filter
          tests exercise the exact allowlist that runs in the .NET 2 mod's OnActiveActorQueueChanged.
@@ -48,19 +49,60 @@
     <Compile Include="..\SimsOnlineServerHostMod\OutboundLaneQueue.cs" Link="Linked\OutboundLaneQueue.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\ReplaySetupCache.cs" Link="Linked\ReplaySetupCache.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\SacsRequestTrace.cs" Link="Linked\SacsRequestTrace.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\SeedCoverage.cs" Link="Linked\SeedCoverage.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\HeldPropLines.cs" Link="Linked\HeldPropLines.cs" />
     <!-- B1: the RepairOwnMachines caller labels the motion watch attributes a client restart to. -->
     <Compile Include="..\SimsOnlineServerHostMod\RepairLabel.cs" Link="Linked\RepairLabel.cs" />
     <!-- Sync Rework S1: stream wire cleanup and delayed batch playout queue. -->
     <Compile Include="..\SimsOnlineServerHostMod\WireNumbers.cs" Link="Linked\WireNumbers.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\RoutePlanCensus.cs" Link="Linked\RoutePlanCensus.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\LineDelayQueue.cs" Link="Linked\LineDelayQueue.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\AnnounceSpread.cs" Link="Linked\AnnounceSpread.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\PresentationSession.cs" Link="Linked\PresentationSession.cs" />
+    <!-- Piece 2: one recovery lifecycle per copy and the collapse of its held lines. -->
+    <Compile Include="..\SimsOnlineServerHostMod\CopyRecovery.cs" Link="Linked\CopyRecovery.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\ParkedSimStates.cs" Link="Linked\ParkedSimStates.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\CopyRecoveryHost.cs" Link="Linked\CopyRecoveryHost.cs" />
+    <!-- Piece 3: truthful apply results, the drain's counters and the received and applied watermarks. -->
+    <Compile Include="..\SimsOnlineServerHostMod\ApplyResults.cs" Link="Linked\ApplyResults.cs" />
+    <!-- Piece 4: per-copy reconciliation, the comparator, its excuses, the repair ladder's decisions and the report. -->
+    <Compile Include="..\SimsOnlineServerHostMod\CopyReconcile.cs" Link="Linked\CopyReconcile.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\CopyReconcileHost.cs" Link="Linked\CopyReconcileHost.cs" />
+    <!-- Piece 5: the streamed set (absent and lost Sim ids) and the rebuild of a Faulted copy. -->
+    <Compile Include="..\SimsOnlineServerHostMod\StreamedSet.cs" Link="Linked\StreamedSet.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\CopyRebuild.cs" Link="Linked\CopyRebuild.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\CopyLeaving.cs" Link="Linked\CopyLeaving.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\RouteReleaseGate.cs" Link="Linked\RouteReleaseGate.cs" />
+    <!-- Piece 6: the client authority boundary, the Rs field 17 codec, the copy walk decision and the follower trace. -->
+    <Compile Include="..\SimsOnlineServerHostMod\RouteLegs.cs" Link="Linked\RouteLegs.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\FootRouteGeometry.cs" Link="Linked\FootRouteGeometry.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\CopyAuthority.cs" Link="Linked\CopyAuthority.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\CopyRoutePath.cs" Link="Linked\CopyRoutePath.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\FollowTrace.cs" Link="Linked\FollowTrace.cs" />
+    <!-- The presentation module's own answer type, its legacy bool mapping and its conversion to ApplyResult. -->
+    <Compile Include="..\SimsOnlineServerHostMod\Presentation\ApplyAnswer.cs" Link="Linked\ApplyAnswer.cs" />
+    <!-- The stamps of the playout tracks and climb records, work that resolved its target when it was queued. -->
+    <Compile Include="..\SimsOnlineServerHostMod\SessionStamp.cs" Link="Linked\SessionStamp.cs" />
     <!-- B2+(a): the replay's first request for a state a repair entered, dropped before the SACS pump took it. -->
     <Compile Include="..\SimsOnlineServerHostMod\RepairEntryGate.cs" Link="Linked\RepairEntryGate.cs" />
     <!-- B2: the repair's entry for a puppet's dead standing idle, and the stream's latest state per driver. -->
     <Compile Include="..\SimsOnlineServerHostMod\IdleRepairPlan.cs" Link="Linked\IdleRepairPlan.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\ReplayDriverBootstrap.cs" Link="Linked\ReplayDriverBootstrap.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\DriverHistoryPages.cs" Link="Linked\DriverHistoryPages.cs" />
     <!-- the presentation module's late-join settle gates, including drift after a long entry clip. -->
     <Compile Include="..\SimsOnlineServerHostMod\Presentation\JoinSettlePlan.cs" Link="Linked\JoinSettlePlan.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\SavedExitReasons.cs" Link="Linked\SavedExitReasons.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\Presentation\RouteAttachmentOrder.cs" Link="Linked\RouteAttachmentOrder.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\Presentation\RouteSlotCoordinator.cs" Link="Linked\RouteSlotCoordinator.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\Presentation\RouteTaskCensus.cs" Link="Linked\RouteTaskCensus.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\Presentation\WalkTrack.cs" Link="Linked\WalkTrack.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\ReplayStateCache.cs" Link="Linked\ReplayStateCache.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\DriverLiveness.cs" Link="Linked\DriverLiveness.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\StreamPostureCache.cs" Link="Linked\StreamPostureCache.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\AudioSyncState.cs" Link="Linked\AudioSyncState.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\ReplayDriverRecovery.cs" Link="Linked\ReplayDriverRecovery.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\AdoptedStateSnapshot.cs" Link="Linked\AdoptedStateSnapshot.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\RoutedObjectPoseCapture.cs" Link="Linked\RoutedObjectPoseCapture.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\ParamAuthority.cs" Link="Linked\ParamAuthority.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\DriverIntroduction.cs" Link="Linked\DriverIntroduction.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\WalkerCopyLine.cs" Link="Linked\WalkerCopyLine.cs" />
@@ -69,6 +111,13 @@
     <Compile Include="..\SimsOnlineServerHostMod\VehicleTravel.cs" Link="Linked\VehicleTravel.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\Presentation\RouteStreamIdentity.cs" Link="Linked\RouteStreamIdentity.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\LineKindCounts.cs" Link="Linked\LineKindCounts.cs" />
+    <!-- Piece 7: the frame ledger, the work budget, the playout's decisions, baseline transactions, the world-query census. -->
+    <Compile Include="..\SimsOnlineServerHostMod\FrameLedger.cs" Link="Linked\FrameLedger.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\UpdatePass.cs" Link="Linked\UpdatePass.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\WorkBudget.cs" Link="Linked\WorkBudget.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\PlayoutClock.cs" Link="Linked\PlayoutClock.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\BaselineTxn.cs" Link="Linked\BaselineTxn.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\WorldQueryCensus.cs" Link="Linked\WorldQueryCensus.cs" />
     <!-- source-link where SET_WORLD_TIME moves the clock (nearest week, same minute left alone). -->
     <Compile Include="..\SimsOnlineServerHostMod\WorldClockSet.cs" Link="Linked\WorldClockSet.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\EnvironmentState.cs" Link="Linked\EnvironmentState.cs" />
@@ -92,12 +141,19 @@
          tests compare them with the controller's copies in DedicatedServer/HostBridge. Both files are
          C#2 with no engine types. -->
     <Compile Include="..\SimsOnlineServerHostMod\BridgeSharedRegionLayout.cs" Link="Linked\BridgeSharedRegionLayout.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\BridgeBulkBuffer.cs" Link="Linked\BridgeBulkBuffer.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\PendingBulkReplay.cs" Link="Linked\PendingBulkReplay.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\BridgeCrc32.cs" Link="Linked\BridgeCrc32.cs" />
     <!-- P5.6: source-link MirrorCoordinator from SimsOnline.Client so RunAsync / Merge
          tests exercise the exact drain-fold-dispatch logic without a subprocess. -->
     <Compile Include="..\SimsOnline.Client\MirrorCoordinator.cs" Link="Linked\MirrorCoordinator.cs" />
     <!-- source-link the client's receive queue so its order, error and watchdog tests run in-process. -->
     <Compile Include="..\SimsOnline.Client\ReceiveQueue.cs" Link="Linked\ReceiveQueue.cs" />
+    <Compile Include="..\SimsOnline.Client\KitJoinGuard.cs" Link="Linked\KitJoinGuard.cs" />
+    <Compile Include="..\SimsOnline.Client\ClientLifecycleDispatch.cs" Link="Linked\ClientLifecycleDispatch.cs" />
+    <Compile Include="..\SimsOnline.Client\RingHoldScope.cs" Link="Linked\RingHoldScope.cs" />
+    <Compile Include="..\SimsOnline.Client\RingHoldMarks.cs" Link="Linked\RingHoldMarks.cs" />
+    <Compile Include="..\SimsOnline.Client\PublicWireConnection.cs" Link="Linked\PublicWireConnection.cs" />
     <!-- The client's drain-loop timers (read-book flushes), tested with the coordinator they post to. -->
     <Compile Include="..\SimsOnline.Client\CoordinatorTimers.cs" Link="Linked\CoordinatorTimers.cs" />
     <!-- close-out: the client's order-completion final-position plan, tested pure. -->
@@ -111,6 +167,14 @@
     <Compile Include="..\SimsOnlineServerHostMod\RustPrivateNavigation.cs" Link="Linked\RustPrivateNavigation.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\ClientBoundaryRoute.cs" Link="Linked\ClientBoundaryRoute.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\RustLiveSimNavBuilder.cs" Link="Linked\RustLiveSimNavBuilder.cs" />
+    <!-- freed-object / Boehm GC callback-pin and validity guards for server host recorders. C#2-only pure helpers. -->
+    <Compile Include="..\SimsOnlineServerHostMod\ObjectsRecorder.cs" Link="Linked\ObjectsRecorder.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\EventQueueRecorder.cs" Link="Linked\EventQueueRecorder.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\WorldRecorder.cs" Link="Linked\WorldRecorder.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\RouteRecorder.cs" Link="Linked\RouteRecorder.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\RouteMotionLines.cs" Link="Linked\RouteMotionLines.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\GoHereElevation.cs" Link="Linked\GoHereElevation.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\BoundaryState.cs" Link="Linked\BoundaryState.cs" />
   </ItemGroup>
   <!-- P5.6: MirrorCoordinator.cs needs SimsOnline.Client namespace; the test project already references
        SimsOnline.DedicatedServer which provides MirrorEngine, IMirrorHost, Protocol types. -->

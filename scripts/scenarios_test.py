@@ -1,9 +1,11 @@
 """Unit tests for scenarios.py's automatic exclusion of polluted runs: python -m unittest scripts.scenarios_test"""
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -29,6 +31,7 @@ import routing_evidence as routing  # noqa: E402
 _RUN, _PYTHON, _ENSURE_PLAYER2, _LEDGER_RECORD = subprocess.run, sc.python, sc.ensure_player2, sc.ledger_record
 _ENSURE_PLAYER = sc.ensure_player
 _RESET_CHECK = sc.reset_check
+_WAIT_START = sc.reset_start.wait_for_start
 _SELECT_SERVER_SIM = sc.select_server_sim
 _DIAG_STATE = sc.diag_state
 _PHYSICAL_FORK_CENSUS = quick_loop.physical_fork_census
@@ -55,6 +58,7 @@ def setUpModule() -> None:
     sc.ensure_player = lambda player, sim: (True, f"player {player} on {sim}")
     # the reset's last check reads both games' Sims and conversations: offline everything the reset left is fine
     sc.reset_check = lambda sims, players, clients: ([], ["reset check: offline"])
+    sc.reset_start.wait_for_start = lambda *a, **kw: ([], ["native start: offline"])
     sc.select_server_sim = lambda name="Jennifer": f"server selected: {name} (OK)"
     sc.ledger_record = lambda: None  # health() notes the change set in the main checkout's ledger: not from tests
     sc.diag_state = lambda endpoint: None  # the reset's speed check reads DIAG_STATE in process: no game answers here
@@ -67,6 +71,7 @@ def tearDownModule() -> None:
     sc.WATCHDOG = True
     sc.ensure_player = _ENSURE_PLAYER
     sc.reset_check = _RESET_CHECK
+    sc.reset_start.wait_for_start = _WAIT_START
     sc.select_server_sim = _SELECT_SERVER_SIM
     sc.diag_state = _DIAG_STATE
     quick_loop.physical_fork_census = _PHYSICAL_FORK_CENSUS
@@ -756,6 +761,40 @@ class ArmSets(unittest.TestCase):
         self.assertEqual(notes, ["held a=1 was unset on the client: set again (a restart?)"])
         self.assertEqual(checks, [(sc.SERVER, "a", "held", "1"), (sc.CLIENT, "a", "held", "1")])
         self.assertIn("not [server:|client:|both:]name=value", sc.hold_tunes(["x"])[1][0])
+
+    def test_retune_restarted_sets_the_run_tunes_on_the_restarted_client_only(self) -> None:
+        other = "127.0.0.1:59999"
+
+        def fake_tune(endpoint: str, name: str, value: str | None = None) -> str:
+            return f"[x] {name}={value} (default 0)" if endpoint == sc.CLIENT else "error=not answering"
+
+        with mock.patch.object(sc, "RUN_TUNES", ["walk.track=2", "server:x=1"]),                 mock.patch.object(sc, "tune_endpoints", side_effect=lambda side: {"client": [sc.CLIENT, other],
+                                                                                 "server": [sc.SERVER]}.get(side)),                 mock.patch.object(sc, "tune", side_effect=fake_tune) as calls:
+            self.assertEqual(sc.retune_restarted([sc.CLIENT]), [])  # the server and the other client were not restarted
+            self.assertEqual([c.args for c in calls.call_args_list], [(sc.CLIENT, "walk.track", "2")])
+            self.assertEqual(sc.retune_restarted([other]),
+                             ["retune walk.track=2 after the restart: error=not answering"])
+        with mock.patch.object(sc, "RUN_TUNES", []), mock.patch.object(sc, "tune") as none:
+            self.assertEqual(sc.retune_restarted([sc.CLIENT]), [])
+        none.assert_not_called()
+
+    def test_retune_lost_sets_the_run_tunes_again_only_where_a_reset_restart_lost_them(self) -> None:
+        other = "127.0.0.1:59999"
+        lists = {sc.CLIENT: {"walk.track": "2"}, other: {"walk.track": "0"}, sc.SERVER: {}}
+        with mock.patch.object(sc, "RUN_TUNES", ["walk.track=2", "server:x=1"]), \
+                mock.patch.object(sc, "tune_endpoints", side_effect=lambda side: {"client": [sc.CLIENT, other],
+                                                                                 "server": [sc.SERVER]}.get(side)), \
+                mock.patch.object(sc, "tunable_values", side_effect=lambda e: lists[e]) as reads, \
+                mock.patch.object(sc, "side_of", side_effect=lambda e: "client2" if e == other else "client"), \
+                mock.patch.object(sc, "tune", side_effect=lambda e, n, v=None: f"[x] {n}={v} (default 0)") as sets:
+            notes = sc.retune_lost()
+        # the client that kept it and the server that did not answer the list read are left alone
+        self.assertEqual([c.args for c in sets.call_args_list], [(other, "walk.track", "2")])
+        self.assertEqual(notes, ["client2: walk.track was 0, set to 2: [x] walk.track=2 (default 0)"])
+        self.assertEqual(reads.call_count, 3)  # one list read per game
+        with mock.patch.object(sc, "RUN_TUNES", []), mock.patch.object(sc, "tunable_values") as none:
+            self.assertEqual(sc.retune_lost(), [])
+        none.assert_not_called()
 
     def test_holds_on_an_unchanged_process_make_no_mod_call(self) -> None:
         then = {"server": {"pid": 1, "started": 10.0}, "client": {"pid": 2, "started": 20.0}}
@@ -2592,6 +2631,44 @@ class ArmsViews(unittest.TestCase):
 
 
 class Probes(unittest.TestCase):
+    def test_reply_reads_only_native_header_fields_including_empty_values(self) -> None:
+        import bridgectl
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            print("probe: upload complete")
+            bridgectl.render({"ok": True, "accepted": True,
+                              "report": "loaded=Test;asm=A;type=T;run=ok=false;workers=;err=a = b\n  workers = fake"},
+                             as_json=True)
+            print("trailing diagnostic")
+        with mock.patch.object(sc, "python", return_value=(0, stdout.getvalue())) as child:
+            self.assertEqual(sc.probe_reply("host:1234", "fixture.cs", timeout=7, process_limit=8),
+                             {"ok": "false", "workers": "", "err": "a = b"})
+        child.assert_called_once_with("scripts/bridgectl.py", "--json", "--timeout", "7", "--endpoint", "host:1234",
+                                      "probe", "fixture.cs", timeout=8)
+
+    def test_reply_rejects_failed_child_refusal_and_incomplete_envelopes(self) -> None:
+        probe = {"fields": {"workers": "wrong"}, "error": False}
+        good = {"accepted": True, "probe": probe}
+        for code, text in (
+            (1, json.dumps(good)),
+            (0, json.dumps({"accepted": False, "probe": probe})),
+            (0, json.dumps({"accepted": True, "probe": {**probe, "error": True}})),
+            (0, json.dumps({"accepted": True, "probe": {"raw": "bad payload"}})),
+            (0, json.dumps({"accepted": True, "probe": {"error": False, "fields": {"workers": []}}})),
+            (0, "workers = guessed\n{unfinished response"),
+            (0, ""),
+        ):
+            with self.subTest(code=code, text=text), mock.patch.object(sc, "python", return_value=(code, text)):
+                self.assertEqual(sc.probe_reply("host:1234", "fixture.cs"), {})
+
+    def test_checked_probe_distinguishes_bridge_refusal_and_missing_reply(self) -> None:
+        for reply, reason in (((1, '{"accepted":false,"reason":"endpoint is busy"}'), "endpoint is busy"),
+                              ((1, "failed to compile probe"), "failed to compile probe"),
+                              ((0, '{"accepted":true,"probe":{"error":true}}'), "failed native probe report")):
+            with self.subTest(reason=reason), mock.patch.object(sc, "python", return_value=reply):
+                with self.assertRaisesRegex(ValueError, reason):
+                    sc.checked_probe_reply("host:1234", "fixture.cs")
+
     @unittest.skipIf(crash_catch is None, 'internal crash_catch/gc_watch excluded in mirror')
     def test_probe_failures_never_stop_a_run(self) -> None:
         with mock.patch.object(crash_catch, "debugger_kinds", side_effect=OSError("no access")):
@@ -2859,6 +2936,18 @@ class TwoClients(unittest.TestCase):
         self.assertIn("err=target not found", record["failures"][0])
         self.assertNotIn(("quick", "hud:2:5:hudQueue=1"), calls)  # the rest is skipped
 
+    def test_two_chairs_binds_the_pair_before_waiting_for_either_sit(self) -> None:
+        import client_pick
+        pair, *remaining = json.loads((sc.SCENARIOS / "two-chairs.json").read_text())["steps"]
+        self.assertEqual(remaining[:2], ["until:server:Jennifer:SittingPosture:45", "until:server:Pablo:SittingPosture:45"])
+        with mock.patch.object(self, "SPEC", {**self.SPEC, "steps": [pair, "hud:2:5:hudQueue=1"]}), \
+                mock.patch.object(client_pick, "pick_pair", return_value=(1, "client 2 unavailable")) as bind:
+            record, calls = self.run_two({"1": 0, "2": 0})
+        bind.assert_called_once_with([sc.compare_client.resolve("1"), sc.compare_client.resolve("2")],
+                                     "ChairDining", "Sit", "Jennifer", sc.probe_reply)
+        self.assertEqual(record["verdict"], "BLOCKED")
+        self.assertNotIn(("quick", "hud:2:5:hudQueue=1"), calls)
+
     def run_steps(self, failing: str) -> tuple[dict, list[str]]:
         """A scenario whose step `failing` fails; the quick steps it ran."""
         spec = {"name": "stops", "expect": "pass", "after": ["sims:Pablo"],
@@ -2921,6 +3010,43 @@ class TwoClients(unittest.TestCase):
                 self.assertEqual(reads[-2:], [1, 1 + stream_repairs])
                 if not stream_repairs:
                     self.assertIn("idleRepairStream did not rise (1 -> 1)", result["failures"][0])
+
+    def test_rose_preserves_pre_premise_baseline_when_invalidate_only_triggers_stream_repair(self) -> None:
+        check = "rose:client:SACS_RECORDER status:idleRepairStream"
+        spec = {"name": "idle-repair-stand-walk", "steps": ["premise:1:borrowed-idle:Jennifer", "sleep:4"],
+                "after": [check], "expect": "pass"}
+        invalidate_only = (
+            "make:  ok=true;oldValid=0;oldMapped=1;oldHandle=539;viaDriver=551;kill=ok;"
+            "idleRepairStreamDelta=-1;postureValid=0;gateMark=-1\n"
+            "verdict=PASS borrowed idle invalidated; repair left to the stream\n"
+        )
+        for repaired_during_premise, expected_verdict in ((1, "PASS"), (0, "FAIL")):
+            with self.subTest(repaired_during_premise=repaired_during_premise):
+                counter = [0]
+                reads = []
+
+                def step(value):
+                    if value.startswith("premise:"):
+                        counter[0] += repaired_during_premise
+                        return 0, invalidate_only
+                    return 0, ""
+
+                def read(*args):
+                    reads.append(counter[0])
+                    return counter[0], ""
+
+                with tempfile.TemporaryDirectory() as folder, \
+                        mock.patch.object(sc, "quick_step", side_effect=step), \
+                        mock.patch.object(sc, "read_counter", side_effect=read), \
+                        mock.patch.object(sc, "reset", return_value=""):
+                    result = sc.run_scenario(spec, Path(folder))
+                self.assertEqual(result["verdict"], expected_verdict)
+                self.assertEqual(reads, [0, repaired_during_premise, repaired_during_premise])
+                log_text = "\n".join(result["log"])
+                self.assertIn(f"pre=0 post={repaired_during_premise}", log_text)
+                self.assertIn(f"idleRepairStream: 0 -> {repaired_during_premise}", log_text)
+                if not repaired_during_premise:
+                    self.assertIn("idleRepairStream did not rise (0 -> 0)", result["failures"][0])
 
     def test_a_failed_hud_assert_fails_there_and_the_after_checks_run(self) -> None:
         record, ran = self.run_steps("hud:1:5:hudQueue=1")
@@ -3244,6 +3370,8 @@ class ResetStart(unittest.TestCase):
             if "--place-all" in args:
                 return 0, "placed=Jennifer,Pablo"
             if "--clear" in args:
+                if any("--place-all" in c for c in calls):
+                    return 0, self.IDLE[args[0]]  # the post-place check: on its spot
                 return 0, ("released=- held=Jennifer,Pablo " if args[0] == "Jennifer" else "") + first[args[0]]
             return 0, reads[args[0]].pop(0)
 
@@ -3262,9 +3390,33 @@ class ResetStart(unittest.TestCase):
     def places(calls: list[list[str]]) -> list[int]:
         return [i for i, c in enumerate(calls) if "--place-all" in c]
 
+    def test_reset_records_each_games_actual_placed_actor_before_arming(self) -> None:
+        receipt = {"targets": {"Jennifer": self.HOME["Jennifer"]}}
+        events = []
+
+        def invoke(script, *args, **kwargs):
+            if "--place-all" not in args:
+                return 0, self.IDLE[args[0]]
+            endpoint = args[args.index("--endpoint") + 1]
+            events.append(endpoint)
+            self.assertIn("--place-proof", args)
+            self.assertEqual(args[args.index("--place-proof") + 1], "Jennifer")
+            local = 70 + len(events)
+            seq = 200 if endpoint == sc.SERVER else 0
+            return 0, f"placed=Jennifer placeProof=Jennifer,{local},100,45.898,{seq}"
+
+        with mock.patch.object(sc, "python", invoke), mock.patch.object(sc.time, "sleep"), \
+                mock.patch.object(sc, "start_spots", return_value=self.HOME), \
+                mock.patch.object(sc, "camera", return_value=[]):
+            sc.reset(clients=["c1", "c2"], start_proof=receipt)
+        self.assertEqual(events, [sc.SERVER, "c1", "c2"])
+        self.assertEqual(receipt["placements"][sc.SERVER]["Jennifer"][3], 200)
+        self.assertEqual(receipt["placements"]["c2"]["Jennifer"], (73, 100, 45.898, 0))
+
     def test_an_idle_household_is_placed_without_a_read(self) -> None:
         calls, note, log = self.run_reset(self.IDLE, {})
-        self.assertEqual(len(calls), 4)  # the two first calls, then one place on the server and one on the client
+        # the two first calls, one place on the server and one on the client, then each Sim's post-place check
+        self.assertEqual(len(calls), 6)
         self.assertEqual(self.places(calls), [2, 3])
         self.assertEqual(note, {})
         self.assertNotIn("start:", log)
@@ -3305,6 +3457,35 @@ class ResetStart(unittest.TestCase):
         self.assertEqual(sc.camera_games("server,2", endpoints), {"server": sc.SERVER, "client 2": endpoints["2"]})
         self.assertEqual(list(sc.camera_games("all", endpoints)), ["server", "client 1", "client 2"])
 
+    def test_an_idle_step_waits_for_the_queue_to_empty_and_has_a_deadline(self) -> None:
+        clock = [0.0]
+        slept: list[float] = []
+        asked: list[tuple[str, float]] = []
+
+        def wait(name: str, left: float) -> dict[str, str]:
+            asked.append((name, left))
+            clock[0] += 7.0 if name == "Pablo" else 50.0
+            return {"actor": name, "was": "-", "queued": "0"} if clock[0] <= 30.0 else {"actor": name, "was": "RecycleNewspaper", "queued": "1"}
+
+        text, late = sc.idle_step("Pablo:30", wait=wait, sleep=slept.append, now=lambda: clock[0])
+        self.assertIsNone(late)
+        self.assertEqual(text, "Pablo idle after 7 s")
+        self.assertEqual(slept, [sc.IDLE_SHOWN_S])  # the clients get the end of the stream before the compare
+        self.assertEqual(asked, [("Pablo", 30.0)])
+
+        clock[0], slept[:], asked[:] = 0.0, [], []
+        text, late = sc.idle_step("Pablo, Jennifer:30", wait=wait, sleep=slept.append, now=lambda: clock[0])
+        self.assertEqual(asked, [("Pablo", 30.0), ("Jennifer", 23.0)])  # one deadline for all of them
+        self.assertIn("Jennifer still busy after 30 s (running RecycleNewspaper, queued 1)", late or "")
+        self.assertIn("Pablo idle after 7 s", text)
+        self.assertEqual(slept, [])  # nothing to wait for the clients to show
+
+        self.assertEqual(sc.idle_step("Pablo", wait=lambda name, left: asked.append((name, left)) or {"was": "-", "queued": "0"},
+                                      sleep=slept.append, now=lambda: 0.0)[1], None)
+        self.assertEqual(asked[-1], ("Pablo", sc.IDLE_S))
+        self.assertIsNotNone(sc.idle_step(":30")[1])
+        self.assertIsNotNone(sc.idle_step("Pablo:soon")[1])
+
     def test_the_fields_of_a_read_and_who_is_busy(self) -> None:
         self.assertAlmostEqual(sc.off_spot(sc.act_fields("actor=Pablo at=1127.40,989.70"), [1127.4, 988.9]), 0.8)
         self.assertIsNone(sc.off_spot(sc.act_fields("err=no Sim"), [0.0, 0.0]))
@@ -3333,9 +3514,14 @@ class PausedStack(unittest.TestCase):
         self.calls: list[list[str]] = []
         self.reads: list[str] = []
         ticks = iter(server_ticks)
+        resumed = [False]
 
         def fake_state(endpoint: str) -> dict | None:
             self.reads.append(endpoint)
+            if hang:
+                return states.get(endpoint)
+            if resumed[0]:
+                return dict(self.RUNNING, tick=next(ticks, "200") if endpoint == sc.SERVER else "100")
             if endpoint == sc.SERVER and self.reads.count(sc.SERVER) > 1:
                 tick = next(ticks)
                 return None if tick is None else dict(states[endpoint] or {}, tick=tick)
@@ -3345,7 +3531,10 @@ class PausedStack(unittest.TestCase):
             self.calls.append(list(args))
             if hang and args[0] == "scripts/simctl.py":
                 raise subprocess.TimeoutExpired([sys.executable, *args], kwargs.get("timeout"))
-            return 0, "game speed set: Normal\n" if args[0] == "scripts/simctl.py" else ""
+            if args[0] == "scripts/simctl.py":
+                resumed[0] = True
+                return 0, "game speed set: Normal\n"
+            return 0, ""
 
         return fake_state, fake_python
 
@@ -3421,11 +3610,47 @@ class PausedStack(unittest.TestCase):
     def test_a_simctl_that_never_answers_is_recorded_and_the_scenario_goes_on(self) -> None:
         record, body, reset = self.run_one({sc.SERVER: self.PAUSED, self.C1: self.PAUSED, self.C2: self.RUNNING}, [],
                                            hang=True)
-        self.assertEqual(record["paused"], "stack was paused (server Pause/Pause, client 1 Pause/Pause: "
-                                           "commanded/observed); resume failed: simctl: no answer")
+        expected = ("stack was paused (server Pause/Pause, client 1 Pause/Pause: "
+                    "commanded/observed); resume failed: simctl: no answer")
+        self.assertEqual(record["paused"], f"{expected}; {expected}")
         reset.assert_called_once()  # the reset and the steps still ran
         self.assertIn("## step sleep:1", "\n".join(record["log"]))
         self.assertEqual(body.count("Before the reset (report only): " + record["paused"]), 1, body)
+
+    def test_post_reset_resumes_a_stack_left_paused_by_reset(self) -> None:
+        states = {sc.SERVER: dict(self.RUNNING), self.C1: dict(self.RUNNING), self.C2: dict(self.RUNNING)}
+        fake_state, fake_python = self.fakes(states, ["100", "140"])
+        calls_seen: list[str] = []
+
+        def fake_reset(*args, **kwargs) -> str:
+            calls_seen.append("reset")
+            states[sc.SERVER] = dict(self.PAUSED)
+            states[self.C1] = dict(self.PAUSED)
+            return ""
+
+        spec = {"name": "park-walk", "summary": "", "steps": ["sleep:1"], "expect": "pass"}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sc, "diag_state", fake_state), \
+                mock.patch.object(sc, "python", fake_python), mock.patch.object(sc, "EXTRA_CLIENTS", []), \
+                mock.patch.object(sc, "CLIENT", self.C1), mock.patch.object(sc, "reset", side_effect=fake_reset), \
+                mock.patch.object(sc.time, "sleep"), mock.patch.object(sc, "quick_step", return_value=(0, "")), \
+                mock.patch.object(sc, "note_stream"), mock.patch.object(sc, "WATCHED", []):
+            record = sc.run_scenario(spec, Path(folder))
+        self.assertEqual(calls_seen, ["reset"])
+        self.assertEqual([c for c in self.calls if c[0] == "scripts/simctl.py"], [self.SIMCTL])
+        self.assertTrue(record["paused"].startswith("stack was paused (server Pause/Pause, client 1 Pause/Pause"))
+        self.assertTrue(record["paused"].endswith("server tick 100 -> 140"))
+        self.assertIn("## speed (post-reset)\n" + record["paused"], record["log"])
+
+    def test_post_reset_leaves_paused_scenario_alone(self) -> None:
+        spec = {"name": "paused-case", "summary": "", "speed": "Pause", "steps": ["sleep:1"], "expect": "pass"}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sc, "resume_paused", return_value="") as resume, \
+                mock.patch.object(sc, "reset", return_value=""), mock.patch.object(sc, "reset_check", return_value=([], [])), \
+                mock.patch.object(sc, "quick_step", return_value=(0, "")), mock.patch.object(sc, "note_stream"), \
+                mock.patch.object(sc, "WATCHED", []), mock.patch.object(sc, "EXTRA_CLIENTS", []), \
+                mock.patch.object(sc, "CLIENT", self.C1):
+            sc.run_scenario(spec, Path(folder))
+        # Pre-reset calls resume_paused once (which returns "" immediately for Pause); post-reset skips it when asks_for_pause is True.
+        resume.assert_called_once()
 
     def test_health_calls_a_paused_stack_up_with_a_speed_note(self) -> None:
         out = io.StringIO()
@@ -3462,10 +3687,89 @@ class Households(unittest.TestCase):
         with (
             mock.patch.object(household_read, "read", return_value={"active": {"name": "Pablo"}, "error": None}),
             mock.patch.object(household_read, "sim_id", return_value="123"),
-            mock.patch.object(sc, "python", side_effect=[(0, "claims=999"), (0, "claim_error=refused")]),
+            mock.patch.object(sc, "python", return_value=(0, "claims=999")),
+            mock.patch.object(sc, "quick_step", return_value=(0, "client 2 claimed")) as rejoin,
         ):
-            ok, _ = _ENSURE_PLAYER("2", "Pablo")
+            ok, text = _ENSURE_PLAYER("2", "Pablo")
         self.assertFalse(ok, "Selection alone must not satisfy the reset's ownership gate.")
+        self.assertEqual(rejoin.call_count, 2)
+        self.assertIn("claim mismatch: claims=999", text)
+
+    def test_parse_client_claims(self) -> None:
+        self.assertEqual(sc.parse_client_claims("accepted=True\nclaims="), set())
+        self.assertEqual(sc.parse_client_claims("claims=123"), {"123"})
+        self.assertEqual(sc.parse_client_claims("accepted=True\nclaims=1416,1803"), {"1416", "1803"})
+        self.assertIsNone(sc.parse_client_claims("claim_error=The operation has timed out."))
+
+    def test_ensure_player_claim_switches_and_rejects_multi_claim_without_timeout(self) -> None:
+        import household_read
+
+        # Exact match: no CLIENT_CLAIM needed.
+        with (
+            mock.patch.object(household_read, "sim_id", return_value="1416"),
+            mock.patch.object(sc, "python", return_value=(0, "accepted=True\nclaims=1416")) as bridge,
+        ):
+            ok, report = sc.ensure_player_claim("2", "Iliana")
+        self.assertEqual((ok, report), (True, "claims=1416"))
+        bridge.assert_called_once_with(
+            "scripts/bridgectl.py", "--endpoint", self.C2, "CLIENT_CLAIMS", timeout=30
+        )
+
+        # Empty claims: restores via CLIENT_CLAIM without restarting TS3.
+        with (
+            mock.patch.object(household_read, "sim_id", return_value="1416"),
+            mock.patch.object(
+                sc, "python", side_effect=[(0, "accepted=True\nclaims="), (0, "accepted=True\nclaims=1416")]
+            ) as bridge,
+        ):
+            ok, report = sc.ensure_player_claim("2", "Iliana")
+        self.assertEqual((ok, report), (True, "claims=1416"))
+        self.assertEqual(bridge.call_count, 2)
+
+        # Switching Pablo (1803) -> Iliana (1416) OR stale multi-claim (1416,1803):
+        # never issues additive CLIENT_CLAIM (avoids multi-claim pollution and 15s idempotent timeouts).
+        for raw in ("accepted=True\nclaims=1803", "accepted=True\nclaims=1416,1803"):
+            with self.subTest(raw=raw):
+                with (
+                    mock.patch.object(household_read, "sim_id", return_value="1416"),
+                    mock.patch.object(sc, "python", return_value=(0, raw)) as bridge,
+                ):
+                    ok, report = sc.ensure_player_claim("2", "Iliana")
+                self.assertFalse(ok)
+                self.assertIn("claim mismatch", report)
+                bridge.assert_called_once()
+
+    def test_ensure_player_rejoins_when_switching_sims_or_clearing_stale_claims(self) -> None:
+        import household_read
+
+        for initial_claims, initial_active in (("claims=1803", "Pablo"), ("claims=1416,1803", "Iliana")):
+            with self.subTest(initial_claims=initial_claims, initial_active=initial_active):
+                claims_replies = iter([(0, initial_claims), (0, "claims=1416")])
+                active_replies = [
+                    {"active": {"name": initial_active}, "error": None},
+                    {"active": {"name": "Iliana"}, "error": None},
+                ]
+                with (
+                    mock.patch.object(household_read, "sim_id", return_value="1416"),
+                    mock.patch.object(household_read, "read", side_effect=active_replies),
+                    mock.patch.object(sc, "python", side_effect=lambda *a, **kw: next(claims_replies)),
+                    mock.patch.object(sc, "quick_step", return_value=(0, "client 2 claimed in 81s")) as rejoin,
+                ):
+                    ok, text = _ENSURE_PLAYER("2", "Iliana")
+                self.assertTrue(ok, text)
+                rejoin.assert_called_once_with("rejoin:2:as=Iliana")
+                self.assertIn("joined again as Iliana", text)
+                self.assertIn("player 2 now on Iliana", text)
+
+        # Bad Sim name fails fast without rejoining.
+        with (
+            mock.patch.object(household_read, "sim_id", side_effect=SystemExit("no Sim named Nobody")),
+            mock.patch.object(sc, "quick_step") as rejoin,
+        ):
+            ok, text = _ENSURE_PLAYER("2", "Nobody")
+        self.assertFalse(ok)
+        self.assertIn("claim lookup failed", text)
+        rejoin.assert_not_called()
 
     def test_start_spots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sc, "HOME", self.files(tmp)):
@@ -3494,6 +3798,12 @@ class Households(unittest.TestCase):
         self.assertEqual(sc.player2_for({"player2": "Iliana"}, ["1"]), "Iliana")
         self.assertEqual(sc.player2_for({}, ["1", "2"]), "Pablo")
         self.assertEqual(sc.player2_for({}, ["1"]), "")
+
+    def test_conv_client_cancel_claims_iliana(self) -> None:
+        """Suite 11: unclaimed, Iliana is the server's townie and its game sent her home mid-test; player 2 claims
+        her, so the cancel runs on a claimed pair (the go-home gate's scope)."""
+        spec = sc.load(["conv-client-cancel"])[0]
+        self.assertEqual(sc.players_for(spec, ["1"]), {"2": "Iliana"})
 
     def test_players_for_three_players(self) -> None:
         """"players" names each later player's Sim; "player2" is player 2's short form; player 3 has no
@@ -3586,6 +3896,34 @@ class Households(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(text.endswith("player 2 now on Pablo"))
 
+    def test_a_step_that_times_out_is_its_scenarios_failure_not_the_runs_end(self) -> None:
+        # run 20261205-170603 died at 14 of 51: a late join's rejoin step outlived its 900 s
+        timeout = subprocess.TimeoutExpired(["quick_loop.py"], 900)
+        with mock.patch.object(sc, "quick_run", side_effect=timeout):
+            code, text = sc.quick_step("rejoin:paused")
+        self.assertEqual(code, 124)
+        self.assertIn("rejoin:paused timed out after 900 s", text)
+
+    def test_ensure_player_selects_again_when_the_selection_lags_the_rejoins_claim(self) -> None:
+        # run 20261205-143508: the rejoin claimed Pablo (sim_claimed) but the game still had Jennifer selected
+        # seconds later, while the controller re-asserts its claim only every 30 s
+        import household_read
+
+        reads = [{"active": {"name": n}, "error": None} for n in ("Iliana", "Jennifer", "Pablo")]
+        claims = [(False, "player 2 claim mismatch"), (True, "claims=272"), (True, "claims=272")]
+        with (
+            mock.patch.object(household_read, "read", side_effect=reads),
+            mock.patch.object(sc, "ensure_player_claim", side_effect=claims),
+            mock.patch.object(sc, "reselect_player", return_value=True) as reselect,
+            mock.patch.object(sc, "quick_step", return_value=(0, "client 2 claimed in 70s")) as step,
+        ):
+            ok, text = _ENSURE_PLAYER("2", "Pablo")
+        self.assertTrue(ok)
+        step.assert_called_once_with("rejoin:2:as=Pablo")
+        reselect.assert_called_once_with("2", "Pablo")
+        self.assertIn("player 2 now on Jennifer", text)
+        self.assertIn("player 2 selection lagged its claim of Pablo: selected again, now on Pablo", text)
+
     @mock.patch.object(sc, "ensure_player_claim", return_value=(True, "claims=123"))
     @mock.patch.object(sc, "reselect_player", return_value=False)
     def test_ensure_player_holds_that_game_in_the_watchdog_while_it_joins_again(self, _reselect, _claim) -> None:
@@ -3641,6 +3979,8 @@ class Households(unittest.TestCase):
             self.assertIn("not found", _SELECT_SERVER_SIM())
 
     def test_the_reset_holds_the_scenario_s_household_and_each_camera_follows_its_player(self) -> None:
+        import household_read
+
         calls: list[list[str]] = []
         cameras: list[tuple] = []
 
@@ -3648,6 +3988,8 @@ class Households(unittest.TestCase):
             calls.append(list(args))
             if "--place-all" in args:
                 return 0, "placed=Jennifer,Iliana"
+            if "SET_ACTIVE_SIM" in args:
+                return 0, "OK"
             return 0, f"actor={args[0]} was=- queued=0 autonomyOff=1 at=0,0"
 
         def fake_camera(on: dict[str, str], target: str, distance: float = 1.0, level: str = "") -> list[str]:
@@ -3655,6 +3997,7 @@ class Households(unittest.TestCase):
             return [f"{side}: focused = {target}" for side in on]
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sc, "HOME", self.files(tmp)), \
+                mock.patch.object(household_read, "sim_id", return_value="1416"), \
                 mock.patch.object(sc, "python", fake_python), mock.patch.object(sc.time, "sleep"), \
                 mock.patch.object(sc, "camera", fake_camera):
             sc.reset("langeraks", [self.C1, self.C2], household=["Jennifer", "Iliana"], player2="Iliana")
@@ -3665,8 +4008,161 @@ class Households(unittest.TestCase):
         place = calls[2][calls[2].index("--place-all") + 1]
         self.assertIn("Iliana=1257.300,1206.000", place)
         self.assertNotIn("Pablo", place)
+        self.assertIn(["--endpoint", self.C2, "SET_ACTIVE_SIM", "1416"], calls)
         self.assertEqual(cameras, [(["server"], "1192.85,1097.00", "Jennifer"), (["client 1"], "1128.40,988.00", "Jennifer"),
                                    (["client 2"], "1257.30,1206.00", "Iliana")])
+
+    def test_reset_park_clears_post_place_route_away_and_reselects_player2(self) -> None:
+        import household_read
+
+        calls: list[list[str]] = []
+        order: list[str] = []
+        park = {"Jennifer": [968.0, 1072.5, 0.0, 1.0], "Iliana": [968.0, 1076.0, 0.0, -1.0]}
+        iliana_post_clears = [0]
+
+        def fake_python(script: str, *args: str, **kwargs) -> tuple[int, str]:
+            calls.append(list(args))
+            if "--place-all" in args:
+                order.append("place")
+                return 0, "placed=Jennifer,Iliana"
+            if "SET_ACTIVE_SIM" in args:
+                order.append(f"select:{args[1]}:{args[3]}")
+                return 0, "OK"
+            if args[0] == "Iliana" and "--clear" in args:
+                if "place" not in order:
+                    return 0, "actor=Iliana was=- queued=0 autonomyOff=1 room=5 at=1268.53,1210.67"
+                iliana_post_clears[0] += 1
+                if iliana_post_clears[0] == 1:
+                    order.append("post-clear:Iliana")
+                    return 0, "actor=Iliana was=Terrain+RouteAway queued=1 autonomyOff=1 room=0 at=968.60,1076.00 cleared=1"
+                return 0, "actor=Iliana was=- queued=0 autonomyOff=1 room=0 at=968.00,1076.00"
+            if args[0] == "Iliana" and len(args) == 1:
+                return 0, "actor=Iliana was=- queued=0 autonomyOff=1 room=0 at=968.60,1076.00"
+            if args[0] == "Pablo":  # no park spot: placed on his home spot
+                return 0, "actor=Pablo was=- queued=0 autonomyOff=1 room=3 at=1127.40,988.90"
+            return 0, f"actor={args[0]} was=- queued=0 autonomyOff=1 room=0 at=968.00,1072.50"
+
+        def fake_camera(on: dict[str, str], target: str, distance: float = 1.0, level: str = "") -> list[str]:
+            order.append("camera")
+            return [f"{side}: focused = {target}" for side in on]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.files(tmp)
+            (Path(tmp) / "park.json").write_text(json.dumps(park), encoding="utf-8")
+            with mock.patch.object(sc, "HOME", home), \
+                    mock.patch.object(household_read, "sim_id", return_value="1416"), \
+                    mock.patch.object(sc, "python", fake_python), mock.patch.object(sc.time, "sleep"), \
+                    mock.patch.object(sc, "settle") as settle, \
+                    mock.patch.object(sc, "camera", fake_camera):
+                log = sc.reset("park", [self.C1, self.C2], household=["Jennifer", "Pablo", "Iliana"], player2="Iliana")
+        settle.assert_called_once_with("Iliana")
+        self.assertIn("post-place: actor=Iliana was=Terrain+RouteAway", log)
+        self.assertIn("player 2 selected: Iliana (ok)", log)
+        self.assertIn(["--endpoint", self.C2, "SET_ACTIVE_SIM", "1416"], calls)
+        self.assertEqual(order.count("place"), 6)  # 3 endpoints initially + 3 endpoints after post-place drift
+        self.assertLess(order.index("post-clear:Iliana"), order.index(f"select:{self.C2}:1416"))
+        self.assertLess(order.index(f"select:{self.C2}:1416"), order.index("camera"))
+
+    def test_reset_park_places_again_an_idle_sim_the_game_moved_off_its_spot(self) -> None:
+        # Suite 7 conv-save-stale (2026-12-06): the server's Gunther was idle but 1.19 m off his park spot after the
+        # place (a RouteAway that had already ended), and the reset check failed on it.
+        order: list[str] = []
+        park = {"Jennifer": [968.0, 1072.5, 0.0, 1.0], "Gunther": [971.0, 1074.25, -1.0, 0.0]}
+        gunther_clears = [0]
+
+        def fake_python(script: str, *args: str, **kwargs) -> tuple[int, str]:
+            if "--place-all" in args:
+                order.append("place")
+                return 0, "placed=Jennifer,Gunther"
+            if args[0] == "Gunther" and "--clear" in args:
+                if "place" not in order:
+                    return 0, "actor=Gunther was=- queued=0 autonomyOff=1 room=0 at=971.00,1074.25"
+                gunther_clears[0] += 1
+                at = "971.00,1073.06" if gunther_clears[0] == 1 else "971.00,1074.25"
+                return 0, f"actor=Gunther was=- queued=0 autonomyOff=1 room=0 at={at}"
+            if args[0] == "Gunther" and len(args) == 1:
+                return 0, "actor=Gunther was=- queued=0 autonomyOff=1 room=0 at=971.00,1073.06"
+            return 0, f"actor={args[0]} was=- queued=0 autonomyOff=1 room=0 at=968.00,1072.50"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.files(tmp)
+            (Path(tmp) / "park.json").write_text(json.dumps(park), encoding="utf-8")
+            with mock.patch.object(sc, "HOME", home), mock.patch.object(sc, "python", fake_python), \
+                    mock.patch.object(sc.time, "sleep"), mock.patch.object(sc, "settle") as settle, \
+                    mock.patch.object(sc, "camera", return_value=[]):
+                log = sc.reset("park", [self.C1], household=["Jennifer", "Gunther"])
+        settle.assert_any_call("Gunther")
+        self.assertIn("post-place: actor=Gunther was=- queued=0 autonomyOff=1 room=0 at=971.00,1073.06", log)
+        self.assertEqual(order.count("place"), 4)  # server and client, then again after the drift
+        self.assertEqual(gunther_clears[0], 2)
+
+    def test_reset_home_places_again_an_idle_sim_the_game_moved_off_its_spot(self) -> None:
+        # Suite 20261206-123506 two-hud-server-away and two-lots-apart: the server's Jennifer idle 1.188 m off her home
+        # spot after the place; the post-place check ran only for a scenario's own start, so the home reset failed.
+        order: list[str] = []
+        jennifer_clears = [0]
+
+        def fake_python(script: str, *args: str, **kwargs) -> tuple[int, str]:
+            if "--place-all" in args:
+                order.append("place")
+                return 0, "placed=Jennifer,Pablo"
+            if args[0] == "Jennifer" and "--clear" in args:
+                if "place" not in order:
+                    return 0, "actor=Jennifer was=- queued=0 autonomyOff=1 room=0 at=1128.40,988.00"
+                jennifer_clears[0] += 1
+                at = "1128.40,989.19" if jennifer_clears[0] == 1 else "1128.40,988.00"
+                return 0, f"actor=Jennifer was=- queued=0 autonomyOff=1 room=0 at={at}"
+            if args[0] == "Jennifer" and len(args) == 1:
+                return 0, "actor=Jennifer was=- queued=0 autonomyOff=1 room=0 at=1128.40,989.19"
+            return 0, f"actor={args[0]} was=- queued=0 autonomyOff=1 room=0 at=1127.40,988.90"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.files(tmp)
+            with mock.patch.object(sc, "HOME", home), mock.patch.object(sc, "python", fake_python), \
+                    mock.patch.object(sc.time, "sleep"), mock.patch.object(sc, "settle") as settle, \
+                    mock.patch.object(sc, "camera", return_value=[]):
+                log = sc.reset(None, [self.C1])
+        settle.assert_any_call("Jennifer")
+        self.assertIn("post-place: actor=Jennifer was=- queued=0 autonomyOff=1 room=0 at=1128.40,989.19", log)
+        self.assertEqual(order.count("place"), 4)  # server and client, then again after the drift
+        self.assertEqual(jennifer_clears[0], 2)
+
+    def test_reset_rechecks_all_placed_sims_after_settling_another(self) -> None:
+        # Regression guard for three-park-meet RESET-FAILED: settling Jennifer let Iliana start SocialInteractionB,
+        # and the second pass only re-checked post_busy (Jennifer), leaving Iliana active when reset_check ran.
+        park = {
+            "Jennifer": [968.0, 1072.5, 0.0, 1.0],
+            "Iliana": [971.0, 1074.25, -1.0, 0.0],
+        }
+        settled: list[str] = []
+        iliana_clears = [0]
+
+        def fake_python(script: str, *args: str, **kwargs: tuple) -> tuple[int, str]:
+            if "--place-all" in args:
+                return 0, "placed=Jennifer,Iliana"
+            if "--clear" in args:
+                if args[0] == "Jennifer":
+                    was = "Chat" if "Jennifer" not in settled else "-"
+                    at = "968.00,1072.50"
+                    return 0, f"actor=Jennifer was={was} queued=0 autonomyOff=1 room=0 at={at}"
+                if args[0] == "Iliana":
+                    iliana_clears[0] += 1
+                    # Clean on initial pass, picks up SocialInteractionB while Jennifer settles, clean on pass 3.
+                    was = "SocialInteractionB" if "Jennifer" in settled and "Iliana" not in settled else "-"
+                    at = "971.00,1074.25"
+                    return 0, f"actor=Iliana was={was} queued=0 autonomyOff=1 room=0 at={at}"
+            return 0, f"actor={args[0]} was=- queued=0 autonomyOff=1 room=0 at=968.00,1072.50"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.files(tmp)
+            (Path(tmp) / "park.json").write_text(json.dumps(park), encoding="utf-8")
+            with mock.patch.object(sc, "HOME", home), mock.patch.object(sc, "python", fake_python), \
+                    mock.patch.object(sc.time, "sleep"), \
+                    mock.patch.object(sc, "settle", side_effect=lambda n: settled.append(n)), \
+                    mock.patch.object(sc, "camera", return_value=[]):
+                sc.reset("park", [self.C1], household=["Jennifer", "Iliana"])
+        self.assertEqual(settled, ["Jennifer", "Iliana"])
+        self.assertGreaterEqual(iliana_clears[0], 3)
 
     def test_a_player_2_that_never_lands_on_its_sim_fails_the_reset_before_it(self) -> None:
         # a player that is not on the Sim the scenario is about is the reset's failure, not the scenario's
@@ -3711,6 +4207,32 @@ class Households(unittest.TestCase):
         self.assertEqual(check.call_args.args[2], ["1", "2"])
         self.assertEqual(record["failures"], ["households: client 2: Langerak funds 3400 (server 3906)"])
 
+    @staticmethod
+    def _funds(value: int) -> dict:
+        return {"households": {"Langerak": {"funds": value}}, "pairs": {}, "error": None}
+
+    def test_a_client_a_publish_behind_agrees_on_the_next_read(self) -> None:
+        # run 20261206-021809, two-families-late-join: the server's 5083 -> 5209 just before the check, the clients'
+        # apply 9 s later.
+        import household_read
+        replies = iter([self._funds(5209), self._funds(5083), self._funds(5209), self._funds(5209)])
+        with mock.patch.object(household_read, "read", side_effect=lambda *a: next(replies)), \
+                mock.patch.object(household_read, "summary", return_value=[]), \
+                mock.patch.object(sc.time, "sleep") as slept:
+            diffs, _ = sc.households_check("Langerak", {"1": "c1"}, ["1"])
+        self.assertEqual(diffs, [])
+        self.assertEqual(slept.call_count, 1)
+
+    def test_a_client_that_stays_different_still_fails(self) -> None:
+        import household_read
+        clock = iter(range(0, 1000, 5))
+        with mock.patch.object(household_read, "read",
+                               side_effect=lambda endpoint, *a: self._funds(5209 if endpoint == sc.SERVER else 5083)), \
+                mock.patch.object(household_read, "summary", return_value=[]), \
+                mock.patch.object(sc.time, "sleep"), mock.patch.object(sc.time, "time", side_effect=lambda: next(clock)):
+            diffs, _ = sc.households_check("Langerak", {"1": "c1"}, ["1"])
+        self.assertEqual(diffs, ["client 1: Langerak funds 5083 (server 5209)"])
+
 
 class ResetGate(unittest.TestCase):
     """the reset's own last check before a scenario starts, and the RESET-FAILED verdict it gives. About 14 of
@@ -3718,20 +4240,16 @@ class ResetGate(unittest.TestCase):
     on another Sim, a trip still running, a bystander conversation nobody ended, a queue the reset never cleared), and
     the scenario was judged for it. One check now names it, the steps never run, and the reason is the reset's."""
 
-    NAMES = ["Gunther", "Iliana", "Jennifer", "Pablo"]  # what scratch/ConversationProbe.cs reads
+    NAMES = ["Gunther", "Iliana", "Jennifer", "Pablo"]  # what scenarios/probes/ConversationProbe.cs reads
     C1, C2 = sc.compare_client.CLIENT1, sc.compare_client.client2()
 
     @staticmethod
     def probe(fields: dict[str, str]) -> str:
-        """bridgectl's print of a probe reply: a loaded= line, then one 'key = value' line per field, the keys padded to
-        the widest one."""
-        width = max(len(key) for key in fields)
-        return "loaded=Probe  type=SimsOnline.Scratch.Probe\n" + "".join(
-            f"  {key.ljust(width)} = {value}\n" for key, value in fields.items())
+        return json.dumps({"accepted": True, "probe": {"error": False, "fields": fields}})
 
     @classmethod
     def conversations(cls, held: dict[str, str]) -> str:
-        """scratch/ConversationProbe.cs's reply: Sim -> the members of the conversation it holds, none for a Sim that
+        """scenarios/probes/ConversationProbe.cs's reply: Sim -> the members of the conversation it holds, none for a Sim that
         holds nothing."""
         return cls.probe({"ok": "true", "stale": "0", "streamBuilt": "0",
                           "convs": ",".join(f"{n}:{held.get(n, 'none')}" for n in cls.NAMES)})
@@ -3841,6 +4359,16 @@ class ResetGate(unittest.TestCase):
         problems, _, _, _ = self.clean(sims={"Jennifer": [queued, queued, still], "Pablo": [self.state("Pablo")]})
         self.assertEqual(problems, ["reset: Jennifer: left in SocializingPosture (its stand-up ran and it did not get up)"])
 
+    def test_an_interaction_still_running_after_the_settle_is_cancelled_again(self) -> None:
+        # burnt-floor in 20261205-074503: Eat's exit queued Sink+WashDishes after the reset's clear
+        eating = {"actor": "Jennifer", "was": "Sink+WashDishes", "queued": "1"}
+        idle = {"actor": "Jennifer", "was": "-", "queued": "0"}
+        reads = iter([eating, idle])
+        with mock.patch.object(sc, "sim_state", side_effect=lambda name, clear=False: next(reads)) as state, \
+                mock.patch.object(sc, "settle", return_value=eating):
+            self.assertEqual(sc.reset_state("Jennifer"), idle)
+        self.assertEqual(state.call_args_list[-1], mock.call("Jennifer", clear=True))
+
     def test_a_queue_the_reset_never_cleared_blocks_the_scenario_from_its_first_step(self) -> None:
         problems, _, settled, _ = self.clean(
             sims={"Jennifer": [self.state("Jennifer", queued="2"), self.state("Jennifer", queued="2")],
@@ -3911,6 +4439,20 @@ class ResetGate(unittest.TestCase):
         self.assertEqual(sc.CODES["RESET-FAILED"], "R")
         self.assertIn("RESET-FAILED", sc.NOT_RUN)  # it never started: no exposure minutes, nothing to rescore
 
+    def test_failed_native_start_for_a_watched_actor_never_arms_or_runs_steps(self) -> None:
+        spec = {"name": "sit-dining", "watch": {"sims": ["Jennifer", "Unplaced"]}, "clients": [1, 2], "steps": ["sleep:1"]}
+        reason = "reset: client 2 Jennifer: awaiting applied start Pz"
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sc, "reset", return_value=""), \
+                mock.patch.object(sc.reset_start, "wait_for_start", return_value=([reason], [reason])) as verify, \
+                mock.patch.object(sc, "quick_step") as step, mock.patch.object(sc.threading, "Thread") as watcher:
+            record = sc.run_scenario(spec, Path(folder))
+        self.assertEqual(record["verdict"], "RESET-FAILED")
+        self.assertEqual(record["failures"], [reason])
+        self.assertEqual(list(verify.call_args.args[0]), ["Jennifer"])
+        self.assertEqual(verify.call_args.args[2], [sc.SERVER, self.C1, self.C2])
+        watcher.assert_not_called()
+        step.assert_not_called()
+
     def test_a_scenario_whose_reset_check_failed_never_starts(self) -> None:
         spec = {"name": "fam", "summary": "", "clients": [1, 2], "steps": ["sleep:1"], "expect": "pass"}
         why = ["reset: Pablo: a trip in SittingInVehicle (stand=none:SittingInVehicle)"]
@@ -3925,6 +4467,48 @@ class ResetGate(unittest.TestCase):
         self.assertIn("## reset check\nPablo: a trip in SittingInVehicle", "\n".join(record["log"]))
         self.assertNotIn("total", record["timings"])  # no scenario minutes in the crash exposure
         self.assertIn("reset", record["timings"])  # its own phase is still booked
+
+    def test_reset_attachment_stall_captures_once_per_affected_client_before_next_scenario(self) -> None:
+        reason = "reset: waiting for a native position"
+        spec = {"name": "two-chairs", "watch": {"sims": ["Jennifer", "Pablo"]}, "clients": [1, 2], "sample": 2}
+        actors = [{"name": "Jennifer", "localId": 21}, {"name": "Pablo", "localId": 22}]
+
+        def held(*args, attachment_stalls, **kwargs):
+            attachment_stalls[self.C2] = actors
+            return [reason], [reason]
+
+        import presentation_status
+        native = {"verdict": "INCOMPLETE", "error": "native task registry unavailable", "raw": ["kept"]}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sc, "reset", return_value=""), \
+                mock.patch.object(sc.reset_start, "wait_for_start", side_effect=held), \
+                mock.patch.object(presentation_status, "prepare", return_value=Path("probe.cs")) as prepare, \
+                mock.patch.object(presentation_status, "capture", return_value=native) as run, \
+                mock.patch.object(sc, "quick_step") as step:
+            record = sc.run_scenario(spec, Path(folder))
+            prepare.assert_called_once_with(route_task_portals=True)
+            run.assert_called_once_with(self.C2, Path("probe.cs"), timeout=20, route_task_portals=True)
+            step.assert_not_called()
+            self.assertEqual((record["verdict"], record["failures"]), ("RESET-FAILED", [reason]))
+            diagnostic, = record["resetRouteTasks"]
+            self.assertEqual(diagnostic["actors"], actors)
+            self.assertEqual(diagnostic["endpoint"], self.C2)
+            self.assertIn("native task registry unavailable", diagnostic["error"])
+            self.assertEqual(json.loads((Path(folder) / diagnostic["receipt"]).read_text(encoding="utf-8")), native)
+            sc.report(Path(folder), [record])
+            self.assertIn("](" + diagnostic["receipt"] + ")", (Path(folder) / "report.md").read_text(encoding="utf-8"))
+
+    def test_route_capture_timeout_keeps_stall_and_continues_to_next_client(self) -> None:
+        import presentation_status
+        stalls = {self.C1: [{"name": "Jennifer"}], self.C2: [{"name": "Pablo"}]}
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(presentation_status, "prepare"), \
+                mock.patch.object(presentation_status, "capture",
+                                  side_effect=[subprocess.TimeoutExpired("probe", 20), {"verdict": "COMPLETE"}]) as probe:
+            captures = sc.capture_reset_route_tasks(stalls, Path(root), Path(root))
+        self.assertEqual(probe.call_count, 2)
+        self.assertIn("timed out", captures[0]["error"])
+        self.assertNotIn("receipt", captures[0])
+        self.assertNotIn("error", captures[1])
+        self.assertIn("receipt", captures[1])
 
 
 class CameraStep(unittest.TestCase):
@@ -4002,6 +4586,17 @@ class RoseCheck(unittest.TestCase):
         self.assertEqual(sc.counter_value(self.STATUS, "spareResent"), 4)
         self.assertIsNone(sc.counter_value(self.STATUS, "missing"))
 
+    def test_held_failure_wants_no_change(self) -> None:
+        self.assertIsNone(sc.held_failure("stingsPlayed", 1, 1))  # a sting before the scenario is not this one's
+        self.assertEqual(sc.held_failure("stingsPlayed", 1, 2), "stingsPlayed moved (1 -> 2)")
+        self.assertEqual(sc.held_failure("stingsPlayed", None, 0), "no stingsPlayed counter before the steps")
+        self.assertEqual(sc.held_failure("stingsPlayed", 0, None), "no stingsPlayed counter after them")
+
+    def test_sting_owner_reads_player_twos_change(self) -> None:
+        spec = json.loads((Path(__file__).resolve().parents[1] / "scenarios" / "sting-owner.json").read_text(encoding="utf-8"))
+        self.assertIn("held:client2:SACS_REPLAY 00:stingsPlayed", spec["after"])
+        self.assertFalse(any("stingsPlayed:0" in c for c in spec["after"]), "no from-boot total of 0")
+
     def test_rose_failure_wants_a_rise(self) -> None:
         self.assertIsNone(sc.rose_failure("reseeded", 0, 3))
         self.assertEqual(sc.rose_failure("reseeded", 3, 3), "reseeded did not rise (3 -> 3)")
@@ -4016,13 +4611,14 @@ class RoseCheck(unittest.TestCase):
         self.assertTrue(re.search(pattern, "seedCoverage=active:9,seeded:4,spareOnly:0,borrowed:5,borrowedSpare:5,unseeded:0"))
         self.assertFalse(re.search(pattern, "seedCoverage=active:9,unseeded:01"))
 
-    def test_stand_walk_keeps_the_unrepaired_driver_finding_open(self) -> None:
+    def test_stand_walk_still_asks_for_the_stream_repair(self) -> None:
+        """'s unrepaired-driver finding closed (PRs 236/250; the idleRepairStream rise passes in suite 11):
+        the check stays. 's slide and turn jitter were gone on every client in suites 13, 14 and 15
+        (20261206-105604, 20261206-123506, 20261206-141458: FIXED?), so it is expected to pass."""
         spec = sc.load(["idle-repair-stand-walk"])[0]
         self.assertEqual(spec["steps"][0], "premise:1:borrowed-idle:Jennifer")
         self.assertIn("rose:client:SACS_RECORDER status:idleRepairStream", spec["after"])
-        self.assertTrue(spec["expect"].startswith("known-failing:"))
-        self.assertIn("20261110-204629", spec["expect"])
-        self.assertIn("stream never repaired", spec["expect"])
+        self.assertEqual(spec["expect"], "pass")
 
 
 class TuneSides(unittest.TestCase):
@@ -4052,7 +4648,7 @@ class StepVariables(unittest.TestCase):
     """A probe's var_<name>= reply field sets {name} for the later steps and checks (two-paper-refused's {paper})."""
 
     def test_reads_what_a_probe_step_printed(self):
-        text = ("[   0.4s] probe server scratch/PaperPlaceProbe.cs: ok=true;var_paper=11539349195621275120;made=True\n"
+        text = ("[   0.4s] probe server scenarios/probes/PaperPlaceProbe.cs: ok=true;var_paper=11539349195621275120;made=True\n"
                 "[   0.4s] var paper=11539349195621275120\n[   0.4s] done\n")
         self.assertEqual(sc.step_vars(text), {"paper": "11539349195621275120"})
         self.assertEqual(sc.step_vars("[   0.3s] done\n"), {})
@@ -4273,6 +4869,90 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(dog.held, [("127.0.0.1:34031",)])
         self.assertEqual(record["verdict"], "BLOCKED")
         self.assertEqual(record["failures"], ["step sleep:3 not run: watchdog: server: game gone (not running)"])
+
+    def test_watchdog_scrubs_card55_coordinates_and_preserves_non_card55_end_to_end(self) -> None:
+        import run_watchdog
+
+        card55_spec = {
+            "name": "card55_watchdog_hang",
+            "summary": "Card 55 watchdog output must scrub coordinates",
+            "expect": "pass",
+            "steps": ["sleep:1"],
+            "after": ["sims:Jennifer --e5"],
+        }
+        non_card55_spec = {
+            "name": "non_card55_watchdog_hang",
+            "summary": "Non-Card-55 watchdog output preserves coordinates verbatim",
+            "expect": "pass",
+            "steps": ["sleep:1"],
+            "after": [],
+        }
+        self.assertTrue(sc.is_card55_scenario(card55_spec))
+        self.assertFalse(sc.is_card55_scenario(non_card55_spec))
+
+        Watchdog.FIRE = "server bridge stuck at placed=120,457 pos|Jennifer|121.5,458.25"
+        card55_out = io.StringIO()
+        non_card55_out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            card55_dir = Path(tmp) / "card55"
+            non_card55_dir = Path(tmp) / "non_card55"
+            card55_dir.mkdir()
+            non_card55_dir.mkdir()
+            with mock.patch.object(sc, "WATCHDOG", True), \
+                    mock.patch.object(run_watchdog, "Watchdog", Watchdog.FakeDog), \
+                    mock.patch.object(sc, "stop_children"), \
+                    mock.patch.object(sc, "newest_crash", return_value="crash_1"), \
+                    mock.patch.object(sc, "crash_name", return_value="moved=123,460"), \
+                    mock.patch.object(sc, "ledger_line", return_value="at=124.5,461.5"), \
+                    mock.patch.object(sc, "ledger_record"), \
+                    mock.patch.object(sc, "resume_paused", return_value=""), \
+                    mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                    mock.patch.object(sc, "reset", return_value="ok"), \
+                    mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                    mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                    mock.patch.object(sc, "note_replay"):
+                with contextlib.redirect_stdout(card55_out):
+                    rec_card55 = sc.watched(sc.run_scenario, card55_spec, card55_dir)
+                sc.report(card55_dir, [rec_card55])
+                with contextlib.redirect_stdout(non_card55_out):
+                    rec_non_card55 = sc.watched(sc.run_scenario, non_card55_spec, non_card55_dir)
+                sc.report(non_card55_dir, [rec_non_card55])
+
+            card55_report_md = (card55_dir / "report.md").read_text(encoding="utf-8")
+            card55_records_raw = (card55_dir / "records.json").read_text(encoding="utf-8")
+            card55_records_decoded = json.loads(card55_records_raw)
+
+            non_card55_report_md = (non_card55_dir / "report.md").read_text(encoding="utf-8")
+            non_card55_records_raw = (non_card55_dir / "records.json").read_text(encoding="utf-8")
+            non_card55_records_decoded = json.loads(non_card55_records_raw)
+
+        self.assertEqual(rec_card55["verdict"], "CRASHED")
+        self.assertIn("placed=<redacted>", card55_out.getvalue())
+        self.assertIn("pos|<redacted>", card55_out.getvalue())
+        self.assertIn("placed=<redacted>", rec_card55["failures"][-1])
+        self.assertIn("moved=<redacted>", rec_card55["failures"][-1])
+        self.assertIn("at=<redacted>", rec_card55["failures"][-1])
+        for artifact in (
+            card55_out.getvalue(),
+            json.dumps(rec_card55),
+            card55_report_md,
+            card55_records_raw,
+            json.dumps(card55_records_decoded),
+        ):
+            for forbidden in ("120", "457", "121.5", "458.25", "123", "460", "124.5", "461.5"):
+                self.assertNotIn(forbidden, artifact)
+
+        self.assertEqual(rec_non_card55["verdict"], "CRASHED")
+        self.assertIn("placed=120,457 pos|Jennifer|121.5,458.25", non_card55_out.getvalue())
+        self.assertIn("placed=120,457 pos|Jennifer|121.5,458.25", rec_non_card55["failures"][-1])
+        self.assertIn("moved=123,460; at=124.5,461.5", rec_non_card55["failures"][-1])
+        self.assertIn("placed=120,457 pos/Jennifer/121.5,458.25", non_card55_report_md)
+        self.assertIn("moved=123,460; at=124.5,461.5", non_card55_report_md)
+        self.assertIn("placed=120,457 pos|Jennifer|121.5,458.25", non_card55_records_raw)
+        self.assertIn(
+            "placed=120,457 pos|Jennifer|121.5,458.25",
+            non_card55_records_decoded[0]["failures"][-1],
+        )
 
     def test_rejoined_names_the_client_a_rejoin_restarts(self) -> None:
         with mock.patch.dict(os.environ, {"SIMSONLINE_CLIENT2_BRIDGECTL": "", "SIMSONLINE_CLIENT3_BRIDGECTL": ""}), \
@@ -4556,6 +5236,73 @@ class BridgeTraceForward(unittest.TestCase):
     def test_run_boot_forwards_bridge_trace_only_when_given(self) -> None:
         self.assertNotIn("--bridge-trace", self.boot_argv())
         self.assertIn("--bridge-trace", self.boot_argv("--bridge-trace"))
+
+    def test_trace_reaches_both_rejoin_processes_after_the_boot_process_exits(self) -> None:
+        # Run the real scenario runner, quick_step subprocesses, quick_loop parser and C2 argv builder.
+        # Substitute only the game operations. Each child writes the final stackctl arguments it would launch.
+        scripts = Path(__file__).resolve().parent
+        shim = f"""import json, os, sys
+from pathlib import Path
+sys.path.insert(0, {str(scripts)!r})
+import quick_loop as q
+q.ROOT = Path.cwd()
+q.RUN = Path(os.environ["SIMSONLINE_RUN_DIR"])
+q.BOOT_TIMES = q.RUN / "boot-times.jsonl"
+q.stack_claim.CLAIM = q.RUN / "stack-claim.txt"
+def record(argv):
+    with (q.RUN / "launches.jsonl").open("a", encoding="utf-8") as output:
+        print(json.dumps([os.getpid(), argv]), file=output)
+def capture(cmd, **kwargs):
+    assert cmd[1] == "scripts/stackctl.py" and cmd[2] in ("client2-down", "boot-client2"), cmd
+    if cmd[2] == "boot-client2":
+        record(cmd[2:])
+    return ""
+q.run = capture
+q.boot = lambda *a, **kw: record(q.server_boot_args()[1:])
+q.fork_guard = q.test_setup = q.household_check = lambda *a, **kw: None
+q.wait_claim = q.dismiss_startup_dialogs = q.stack_claim.warning = lambda *a, **kw: None
+q.sim_ref = lambda sims, sim: "123"
+q.main()
+"""
+        for boot, trace, inherited in ((True, True, False), (False, True, False),
+                                       (False, False, True), (True, False, False)):
+            with self.subTest(boot=boot, trace=trace, inherited=inherited), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "scripts").mkdir()
+                (root / "scripts/quick_loop.py").write_text(shim, encoding="utf-8")
+
+                def at_health_check():
+                    ok, report = _ENSURE_PLAYER("2", "Pablo")
+                    self.assertTrue(ok, report)
+                    return "fixture complete"
+
+                with (
+                    mock.patch.dict(os.environ, {"SIMSONLINE_RUN_DIR": d}),
+                    mock.patch.object(sc, "ROOT", root),
+                    mock.patch.object(sc, "python", _PYTHON),
+                    mock.patch.object(sc, "load", return_value=[]),
+                    mock.patch.object(sc, "active_sim", side_effect=[("Wrong", ""), ("Wrong", ""), ("Pablo", "")]),
+                    # the claim is read before the first rejoin, after it (the game still on another Sim: a mismatch, so no
+                    # reselect for a lagging selection, PR 331) and after the second rejoin lands on Pablo
+                    mock.patch.object(sc, "ensure_player_claim",
+                                      side_effect=[(False, "claim mismatch"), (False, "claim mismatch"), (True, "ok")]),
+                    mock.patch.object(sc, "health", side_effect=at_health_check),
+                    mock.patch.object(quick_loop, "active_boot_trace", return_value=inherited),
+                    mock.patch("stack_claim.warning", return_value=None),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    os.environ.pop("SIMSONLINE_BRIDGE_TRACE", None)
+                    argv = ["run", *(["--boot", "--clients", "1"] if boot else []),
+                            *(["--bridge-trace"] if trace else [])]
+                    self.assertEqual(sc.main(argv), 6)  # stop after the fixture's health check
+
+                launches = [json.loads(line) for line in (root / "launches.jsonl").read_text().splitlines()]
+                expected = (["boot-server"] if boot else []) + ["boot-client2", "boot-client2"]
+                self.assertEqual([args[0] for _, args in launches], expected)
+                self.assertEqual(len({pid for pid, _ in launches}), len(launches))
+                self.assertNotIn(os.getpid(), [pid for pid, _ in launches])
+                for _, args in launches:
+                    self.assertEqual("--bridge-trace" in args, trace or inherited, args)
 
 
 class Card55AdaptersAndOfflineStepsTest(unittest.TestCase):
@@ -4913,6 +5660,1222 @@ class Card55AdaptersAndOfflineStepsTest(unittest.TestCase):
         self.assertEqual(sc.reset_sim("MissingSim", state=state)["verdict"], "BLOCKED")
         self.assertEqual(sc.reset_sim("Jennifer", state=state)["verdict"], "PASS")
         self.assertEqual(state["sims"]["Jennifer"]["pose"], "standing")
+
+    def test_card55_run_scenario_scrubs_step_check_headings_and_assertion_failures(self) -> None:
+        # Regression test for Card 55 P1: coordinate-bearing step/check headings and assertion failure strings
+        # (camera:all:120.5,457.2, act: --place/--move/at=, assert:act:...:at=...) must not leak raw coordinates
+        # into record logs, failures, report.md, or records.json in Card 55 mode, while remaining meaningful.
+        spec = {
+            "name": "card55_coord_headings_and_assert_failure",
+            "summary": "Verify step/check headings and assert failures redact coordinates in Card 55 mode",
+            "expect": "pass",
+            "steps": [
+                "camera:all:120.5," + chr(10) + "457.2:18",
+                "act:Jennifer --place 124.5,218.75 --move 126.25,220.50",
+            ],
+            "after": [
+                "assert:act:Jennifer --at 124.5,218.75:at=126.25,220.50",
+            ],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        self.assertTrue(sc.is_card55_scenario(spec))
+
+        def fake_python(script: str, *args, **_kwargs):
+            if script == "scripts/sim_act.py":
+                return 0, "Jennifer at=124.5,218.75 room=1"
+            return 0, ""
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["server focused 120.5,457.2", "client1 focused 120.5,457.2"]), \
+                mock.patch.object(sc, "python", side_effect=fake_python):
+            record = sc.run_scenario(spec, Path(tmp))
+            sc.report(Path(tmp), [record])
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_json = (Path(tmp) / "records.json").read_text(encoding="utf-8")
+            record_dump = json.dumps(record)
+
+        self.assertEqual(record["verdict"], "FAIL")
+        for artifact in (record_dump, report_md, records_json):
+            for forbidden in ("120.5", "457.2", "124.5", "218.75", "126.25", "220.50"):
+                self.assertNotIn(forbidden, artifact)
+
+        log_text = "\n".join(record["log"])
+        self.assertIn("## step camera:all:<coords-redacted>:18", log_text)
+        self.assertIn("## step act:Jennifer --place <coords-redacted> --move <coords-redacted>", log_text)
+        self.assertIn("## after assert:act:Jennifer --at <coords-redacted>:at=<redacted>", log_text)
+        self.assertEqual(len(record["failures"]), 1)
+        self.assertIn("assert act Jennifer --at <coords-redacted>: no /at=<redacted>/", record["failures"][0])
+
+    def test_card55_run_scenario_scrubs_blocked_camera_and_act_step_failures(self) -> None:
+        # When camera: or act: fails/blocks in Card 55 mode, both the step heading and the BLOCKED failure string
+        # must redact coordinates while preserving the step kind and target identifiers.
+        camera_spec = {
+            "name": "card55_camera_blocked_coord_free",
+            "summary": "Verify blocked camera step redacts coordinates in Card 55 mode",
+            "expect": "pass",
+            "steps": ["camera:all:120,457:15"],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        act_spec = {
+            "name": "card55_act_blocked_coord_free",
+            "summary": "Verify blocked act step redacts coordinates in Card 55 mode",
+            "expect": "pass",
+            "steps": ["act:Jennifer --place 120,457"],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["client1 err focusing at=120,457"]), \
+                mock.patch.object(sc, "python", return_value=(1, "err: cannot place Jennifer at=120,457")):
+            cam_rec = sc.run_scenario(camera_spec, Path(tmp))
+            act_rec = sc.run_scenario(act_spec, Path(tmp))
+
+        self.assertEqual(cam_rec["verdict"], "BLOCKED")
+        self.assertEqual(act_rec["verdict"], "BLOCKED")
+        for rec in (cam_rec, act_rec):
+            dump = json.dumps(rec)
+            self.assertNotIn("120", dump)
+            self.assertNotIn("457", dump)
+        self.assertIn("step camera:all:<coords-redacted>:15", cam_rec["failures"][0])
+        self.assertIn("step act:Jennifer --place <coords-redacted>", act_rec["failures"][0])
+
+    def test_non_card55_run_scenario_preserves_step_check_headings_and_assert_failure(self) -> None:
+        # Non-Card-55 scenarios must keep exact existing headings and assertion failure output unchanged.
+        spec = {
+            "name": "non_card55_coord_headings_preserved",
+            "summary": "Verify non-Card-55 output is unchanged",
+            "expect": "pass",
+            "steps": [
+                "camera:all:120.5,457.2:18",
+                "act:Jennifer --place 124.5,218.75",
+            ],
+            "after": [
+                "assert:act:Jennifer:at=126.25,220.50",
+            ],
+        }
+        self.assertFalse(sc.is_card55_scenario(spec))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["server focused 120.5,457.2"]), \
+                mock.patch.object(sc, "python", return_value=(0, "Jennifer at=124.5,218.75")):
+            record = sc.run_scenario(spec, Path(tmp))
+
+        self.assertEqual(record["verdict"], "FAIL")
+        log_text = "\n".join(record["log"])
+        self.assertIn("## step camera:all:120.5,457.2:18", log_text)
+        self.assertIn("## step act:Jennifer --place 124.5,218.75", log_text)
+        self.assertIn("## after assert:act:Jennifer:at=126.25,220.50", log_text)
+        self.assertEqual(record["failures"], ["assert act Jennifer: no /at=126.25,220.50/"])
+
+    def test_card55_run_scenario_and_report_scrub_quoted_act_flags_and_float_spellings(self) -> None:
+        # Card 55 mode must redact shell-quoted act: coordinate flags (--place "120,457", --move='120,457',
+        # 3-tuples, --place-all) and all valid float() coordinate spellings (+120, 1e2, 1.2e+2, -3.5e-1, .5, 120.)
+        # across step headings, failures, returned record/logs, and persisted report.md + records.json,
+        # without over-redacting unrelated integer pairs elsewhere in step/check text.
+        spec = {
+            "name": "card55_quoted_and_float_coords",
+            "summary": "Verify quoted act flags and float spellings do not leak in Card 55 artifacts",
+            "expect": "pass",
+            "steps": [
+                'act:Jennifer --place "120,457" --move=\'121,458\'',
+                'act:Jennifer --place="122,459,0" --move=\'+120.5,1e2\'',
+                'act:--place-all "Jennifer=123,460,0,1;Pablo=124,461,1,0"',
+                "camera:all:+120,457:18",
+                "camera:all:1e2,457:18",
+                "camera:all:1.2e+2,-3.5e-1:18",
+                "camera:all:.5,120.:18",
+                "act:Jennifer --hold",
+            ],
+            "after": [
+                'assert:act:Jennifer --place "120,457":placed="120,457"',
+                "assert:server:STATUS rooms 12,34:rooms=12,34",
+            ],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        self.assertTrue(sc.is_card55_scenario(spec))
+
+        def fake_python(script: str, *args, **kwargs):
+            if script == "scripts/sim_act.py":
+                return 0, "actor=Jennifer placed=120.00,457.00 moved=121.00,458.00 at=120,457"
+            return 0, "rooms=99,88"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["server: ok=true;focused=120.00,457.00"]), \
+                mock.patch.object(sc, "python", side_effect=fake_python):
+            record = sc.run_scenario(spec, Path(tmp))
+            sc.report(Path(tmp), [record])
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_json = (Path(tmp) / "records.json").read_text(encoding="utf-8")
+            record_dump = json.dumps(record)
+
+        self.assertEqual(record["verdict"], "FAIL")
+        forbidden_tokens = (
+            "120,457", "121,458", "122,459", "123,460", "124,461",
+            "+120.5", "1e2", "1.2e+2", "-3.5e-1", ".5,120.", "+120,457",
+            "120.00", "457.00", "121.00", "458.00",
+        )
+        for artifact in (record_dump, report_md, records_json):
+            for token in forbidden_tokens:
+                self.assertNotIn(token, artifact)
+            # Unrelated integer pair in non-coordinate text must not be over-redacted
+            self.assertIn("rooms 12,34", artifact)
+
+        log_text = "\n".join(record["log"])
+        self.assertIn("## step act:Jennifer --place <coords-redacted> --move=<coords-redacted>", log_text)
+        self.assertIn("## step act:Jennifer --place=<coords-redacted> --move=<coords-redacted>", log_text)
+        self.assertIn("## step act:--place-all <coords-redacted>", log_text)
+        self.assertIn("## step camera:all:<coords-redacted>:18", log_text)
+        self.assertIn("assert act Jennifer --place <coords-redacted>: no /placed=<redacted>/", record["failures"][0])
+        self.assertIn("rooms=12,34", log_text)
+        self.assertIn("rooms=99,88", log_text)
+
+    def test_card55_run_scenario_and_report_scrub_blocked_quoted_act_and_float_camera_failures(self) -> None:
+        # Step failure/BLOCKED paths for quoted act: flags and float() camera: spellings must not leak coordinates
+        # into returned records or persisted report.md / records.json.
+        quoted_act_spec = {
+            "name": "card55_quoted_act_blocked",
+            "summary": "Verify blocked quoted act step redacts coordinates in artifacts",
+            "expect": "pass",
+            "steps": ['act:Jennifer --move=\'120,457\''],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        float_cam_spec = {
+            "name": "card55_float_camera_blocked",
+            "summary": "Verify blocked scientific-notation camera step redacts coordinates in artifacts",
+            "expect": "pass",
+            "steps": ["camera:all:1.2e+2,-3.5e-1:18"],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["client1 err camera:all:1.2e+2,-3.5e-1:18"]), \
+                mock.patch.object(sc, "python", return_value=(1, 'err: --move="120,457" failed at="120,457"')):
+            act_rec = sc.run_scenario(quoted_act_spec, Path(tmp))
+            cam_rec = sc.run_scenario(float_cam_spec, Path(tmp))
+            sc.report(Path(tmp), [act_rec, cam_rec])
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_json = (Path(tmp) / "records.json").read_text(encoding="utf-8")
+
+        self.assertEqual(act_rec["verdict"], "BLOCKED")
+        self.assertEqual(cam_rec["verdict"], "BLOCKED")
+        for artifact in (json.dumps(act_rec), json.dumps(cam_rec), report_md, records_json):
+            for forbidden in ("120,457", "1.2e+2", "-3.5e-1"):
+                self.assertNotIn(forbidden, artifact)
+        self.assertIn("step act:Jennifer --move=<coords-redacted>", act_rec["failures"][0])
+        self.assertIn("step camera:all:<coords-redacted>:18", cam_rec["failures"][0])
+
+    def test_non_card55_run_scenario_and_report_preserve_quoted_and_float_coords(self) -> None:
+        # Non-Card-55 scenarios must preserve quoted act flags and float() camera spellings verbatim.
+        spec = {
+            "name": "non_card55_quoted_and_float_preserved",
+            "summary": "Verify non-Card-55 keeps quoted flags and float spellings untouched",
+            "expect": "pass",
+            "steps": [
+                'act:Jennifer --place "120,457" --move=\'1e2,-3.5e-1\'',
+                "camera:all:+120,457:18",
+                "camera:all:.5,120.:18",
+            ],
+            "after": [],
+        }
+        self.assertFalse(sc.is_card55_scenario(spec))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["server focused +120,457"]), \
+                mock.patch.object(sc, "python", return_value=(0, "actor=Jennifer at=120,457")):
+            record = sc.run_scenario(spec, Path(tmp))
+            sc.report(Path(tmp), [record])
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+
+        self.assertEqual(record["verdict"], "PASS")
+        for expected in (
+            '## step act:Jennifer --place "120,457" --move=\'1e2,-3.5e-1\'',
+            "## step camera:all:+120,457:18",
+            "## step camera:all:.5,120.:18",
+        ):
+            self.assertIn(expected, report_md)
+
+    def test_card55_sanitize_diagnostic_strings_and_bounded_time(self) -> None:
+        cases = {
+            'err: --move="120,457" placed=NaN,457': "err: --move=<coords-redacted> placed=<redacted>",
+            'err "--place" "120",457 tail': "err --place <coords-redacted> tail",
+            'err --pl"ace" 120,457': "err --place <coords-redacted>",
+            r"err --place 120,\ 457 tail": "err --place <coords-redacted> tail",
+            "err --mo 121,458 --mo=121,458": "err --mo <coords-redacted> --mo=<coords-redacted>",
+            'err --place "120,457': "<args-redacted>",
+            "err --name Bob --fire start:2": "err --name Bob --fire start:2",
+            "pos|Jennifer|NaN,457": "pos|<redacted>",
+            "(NaN, 457) [inf, 457] (-Infinity, 457)": "<coords-redacted> <coords-redacted> <coords-redacted>",
+            "rooms 12,34 rooms=12,34 rooms=99,88 banana,457": "rooms 12,34 rooms=12,34 rooms=99,88 banana,457",
+            "act:Jennifer --place 120,457\\": "act:<args-redacted>",
+            "act:Jennifer --pl 120,457": "act:Jennifer --pl <coords-redacted>",
+            "act:Jennifer --hold --mo 121,458": "act:Jennifer --hold --mo <coords-redacted>",
+            "act:Jennifer --place 120, 457": "act:Jennifer --place <coords-redacted>",
+            "act:Jennifer --place=120, 457 self": "act:Jennifer --place=<coords-redacted> self",
+            "err --place 120 , 457 --endpoint server": "err --place <coords-redacted> --endpoint server",
+            "err --place=120, 457 tail": "err --place=<coords-redacted> tail",
+            "act:Jennifer --place 120 457 self": "act:Jennifer --place <coords-redacted> self",
+            "act:Jennifer --place-all Alice=10,20; Bob=30, 40": "act:Jennifer --place-all <coords-redacted>",
+        }
+        for raw, want in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(sc.sanitize_card55_text(raw), want)
+        for garbage in ('--place "1' * 5000, "--a " * 5000, "NaN," * 5000, "1" * 20000 + "x", "camera:x:" * 5000):
+            started = time.perf_counter()
+            sc.sanitize_card55_text(garbage)
+            self.assertLess(time.perf_counter() - started, 2.0)
+
+    def test_card55_multiline_and_diagnostic_persisted_artifacts(self) -> None:
+        diagnostics = [
+            r'err command --pl\ace 120\,457',
+            r'err command --pl\ace=120\,457',
+            r'err command --\m\o 120,457',
+            r'err command "--pl\ace" "120,457"',
+            r"can't run --pl\ace 120\,457",
+            r'err command --pl\ace' + chr(10) + r'120\,457',
+        ]
+        commands = [
+            'act:Jennifer --place\n120,457',
+            'act:Jennifer --place "\n120,457"',
+            'act:Jennifer --place "120,\n457"',
+        ]
+        cases = [(cmd, code, 'ok', False) for cmd in commands for code in (0, 1, 2)]
+        cases += [(cmd.replace('act:', 'assert:act:', 1).replace('--place', '--move') + ':ok',
+                   code, 'ok' if code == 0 else 'no match', True) for cmd in commands for code in (0, 1, 2)]
+        cases += [('act:Jennifer --stand', 2, diag, False) for diag in diagnostics]
+        for command, code, output, check in cases:
+            with self.subTest(command=command, code=code, output=output):
+                spec = {'name': 'card55_multiline', 'steps': [] if check else [command],
+                        'after': [command] if check else [], 'watch': ['Jennifer'], 'start': {}, 'timeout': 1, '_card55_scope': sc.Card55Scope()}
+                seen = []
+
+                def fake_python(*args, **kwargs):
+                    seen.append(args)
+                    return code, output
+
+                with tempfile.TemporaryDirectory() as td, \
+                     mock.patch.object(sc, 'resume_paused', return_value=''), \
+                     mock.patch.object(sc, 'reset', return_value='reset ok'), \
+                     mock.patch.object(sc, 'reset_check', return_value=([], ['reset ok'])), \
+                     mock.patch.object(sc, 'python', side_effect=fake_python), \
+                     mock.patch.object(sc, 'ensure_player', return_value=(True, 'ok')), \
+                     mock.patch.object(sc, 'replay_snapshot', return_value={}), \
+                     mock.patch.object(sc, 'note_replay'):
+                    out = Path(td)
+                    record = sc.run_scenario(spec, out)
+                    sc.report(out, [record])
+                    artifacts = [json.dumps(record), (out / 'report.md').read_text(encoding='utf-8'),
+                                 (out / 'records.json').read_text(encoding='utf-8'),
+                                 json.dumps(json.loads((out / 'records.json').read_text(encoding='utf-8')))]
+                for artifact in artifacts:
+                    for leaked in ('120,457', r'120\,457', '120,\n457', '120,\n457'):
+                        self.assertNotIn(leaked, artifact)
+                if '--stand' not in command:
+                    raw = command.removeprefix('assert:')
+                    args = raw[4:].rsplit(':', 1)[0] if check else raw[4:]
+                    self.assertEqual(seen[0][1:], tuple(sc._split(args)))
+                self.assertEqual(record['verdict'],
+                                 'PASS' if code == 0 else ('FAIL' if check else 'BLOCKED'))
+
+    def test_card55_freeform_token_boundary_preservation_and_runtime(self) -> None:
+        for text in ('rooms 12,34', 'rooms=12,34', 'rooms=99,88', 'camera:all:Jennifer:18',
+                     'normal Jennifer message', 'err -- --place 120,457'):
+            self.assertEqual(sc.sanitize_card55_text(text), text)
+        for text in ('x' * 40000, '"' * 40000, chr(92) * 40000,
+                     '--place ' + '1' * 40000 + ',457'):
+            started = time.perf_counter()
+            self.assertEqual(sc.sanitize_card55_text(text), '<args-redacted>')
+            self.assertLess(time.perf_counter() - started, 2)
+
+    def test_sim_act_option_table_matches_sim_act_argparse(self) -> None:
+        sim_act_path = Path(__file__).resolve().parent / "sim_act.py"
+        tree = ast.parse(sim_act_path.read_text(encoding="utf-8"))
+        expected = {"--help": "0"}  # ArgumentParser adds help implicitly.
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "add_argument"):
+                continue
+            kw = {k.arg: ast.literal_eval(k.value) for k in node.keywords
+                  if k.arg in {"action", "nargs"}}
+            action = kw.get("action", "store")
+            arity = "0" if action in {"store_true", "store_false", "count", "help"} else str(kw.get("nargs", 1))
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
+                    expected[arg.value] = arity
+        self.assertEqual(sc._SIM_ACT_OPTION_ARITY, expected)
+        self.assertTrue(sc._EXTRA_COORD_OPTIONS.isdisjoint(expected))
+
+    def test_card55_token_redacts_escaped_fragmented_quoted_and_abbreviated_act_flags_and_assert_act(self) -> None:
+        spec = {
+            "name": "card55_token_act_redaction",
+            "summary": "Verify token-based redaction for escaped, fragmented, quoted, and abbreviated act flags",
+            "expect": "pass",
+            "steps": [
+                r"act:Jennifer --place 120\,457",
+                r"act:Jennifer --place 120,\ 457",
+                'act:Jennifer --place "120",457',
+                'act:Jennifer "--place" "120,457"',
+                'act:Jennifer --pl"ace" "120",457',
+                "act:Jennifer --mo 121,458",
+                "act:Jennifer --mo=121,458",
+                'act:--place-a "Jennifer=123,460,0,1;Pablo=124,461,1,0"',
+                "act:Jennifer --place 120,457 -- --stand",
+                "camera:all:Jennifer:18",
+            ],
+            "after": [
+                r"assert:act:Jennifer --place 120\,457:placed=120,457",
+                'assert:act:Jennifer "--place" "120,457":placed="120,457"',
+                "assert:act:Jennifer --mo 121,458:moved=121,458",
+                "assert:act:Jennifer --mo=121,458:rooms=12,34",
+            ],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        seen_act_args: list[tuple[str, ...]] = []
+
+        def fake_python(script: str, *args: str) -> tuple[int, str]:
+            if script == "scripts/sim_act.py":
+                seen_act_args.append(args)
+                return 0, "ok rooms 12,34 rooms=12,34 rooms=99,88"
+            return 0, "ok"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["server focused Jennifer"]), \
+                mock.patch.object(sc, "python", side_effect=fake_python):
+            record = sc.run_scenario(spec, Path(tmp))
+            sc.report(Path(tmp), [record])
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_json_raw = (Path(tmp) / "records.json").read_text(encoding="utf-8")
+            records_decoded = json.loads(records_json_raw)
+
+        # Execution semantics stay 100% unchanged: sim_act.py received original unredacted tokens.
+        self.assertEqual(seen_act_args[0], ("Jennifer", "--place", "120,457"))
+        self.assertEqual(seen_act_args[1], ("Jennifer", "--place", "120, 457"))
+        self.assertEqual(seen_act_args[2], ("Jennifer", "--place", "120,457"))
+        self.assertEqual(seen_act_args[3], ("Jennifer", "--place", "120,457"))
+        self.assertEqual(seen_act_args[4], ("Jennifer", "--place", "120,457"))
+        self.assertEqual(seen_act_args[5], ("Jennifer", "--mo", "121,458"))
+        self.assertEqual(seen_act_args[6], ("Jennifer", "--mo=121,458"))
+        self.assertEqual(seen_act_args[7], ("--place-a", "Jennifer=123,460,0,1;Pablo=124,461,1,0"))
+        self.assertEqual(seen_act_args[8], ("Jennifer", "--place", "120,457", "--", "--stand"))
+
+        self.assertEqual(record["verdict"], "FAIL")
+        self.assertEqual(len(record["failures"]), 3)
+        decoded_dump = json.dumps(records_decoded)
+        for artifact in (json.dumps(record), report_md, records_json_raw, decoded_dump):
+            for forbidden in ("120", "457", "121", "458", "123", "460", "124", "461"):
+                self.assertNotIn(forbidden, artifact)
+
+        # Unrelated integer pairs and plain Sim camera target stay intact.
+        for expected in (
+            "## step camera:all:Jennifer:18",
+            "rooms 12,34",
+            "rooms=12,34",
+            "rooms=99,88",
+            "## step act:Jennifer --place <coords-redacted>",
+            "## step act:Jennifer --mo <coords-redacted>",
+            "## step act:Jennifer --mo=<coords-redacted>",
+            "## step act:--place-a <coords-redacted>",
+            "## step act:Jennifer --place <coords-redacted> -- --stand",
+            "assert act Jennifer --place <coords-redacted>: no /placed=<redacted>/",
+            "assert act Jennifer --mo <coords-redacted>: no /moved=<redacted>/",
+        ):
+            self.assertIn(expected, report_md)
+
+    def test_card55_blocked_act_steps_and_unclosed_quotes_fail_closed_in_artifacts(self) -> None:
+        abbreviated_blocked = {
+            "name": "card55_blocked_abbreviated_act",
+            "summary": "Blocked abbreviated act step must not leak coords",
+            "expect": "pass",
+            "steps": ["act:Jennifer --mo 121,458"],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        place_a_blocked = {
+            "name": "card55_blocked_place_a_act",
+            "summary": "Blocked --place-a step must not leak coords",
+            "expect": "pass",
+            "steps": ['act:--place-a "Jennifer=123,460,0,1;Pablo=124,461,1,0"'],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        unclosed_step_spec = {
+            "name": "card55_unclosed_quote_act_step",
+            "summary": "Malformed unclosed quote in act step fails closed",
+            "expect": "pass",
+            "steps": ['act:Jennifer --place "120,457'],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        unclosed_assert_spec = {
+            "name": "card55_unclosed_quote_assert_act",
+            "summary": "Malformed unclosed quote in assert:act fails closed",
+            "expect": "pass",
+            "steps": [],
+            "after": ['assert:act:Jennifer --place "120,457:placed=120,457'],
+            "_card55_scope": sc.Card55Scope(),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(
+                    sc,
+                    "python",
+                    return_value=(1, r'err: --mo 121,458 --place 120\,457 "--place" "120,457" --place-a "Jennifer=123,460"'),
+                ):
+            rec_mo = sc.run_scenario(abbreviated_blocked, Path(tmp))
+            rec_pa = sc.run_scenario(place_a_blocked, Path(tmp))
+            rec_unclosed_step = sc.run_scenario(unclosed_step_spec, Path(tmp))
+            rec_unclosed_assert = sc.run_scenario(unclosed_assert_spec, Path(tmp))
+            records = [rec_mo, rec_pa, rec_unclosed_step, rec_unclosed_assert]
+            sc.report(Path(tmp), records)
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_json_raw = (Path(tmp) / "records.json").read_text(encoding="utf-8")
+            records_decoded = json.loads(records_json_raw)
+
+        self.assertEqual(rec_mo["verdict"], "BLOCKED")
+        self.assertEqual(rec_pa["verdict"], "BLOCKED")
+        self.assertEqual(rec_unclosed_step["verdict"], "BLOCKED")
+        self.assertEqual(rec_unclosed_assert["verdict"], "FAIL")
+
+        self.assertIn("step act:Jennifer --mo <coords-redacted>", rec_mo["failures"][0])
+        self.assertIn("step act:--place-a <coords-redacted>", rec_pa["failures"][0])
+        self.assertIn("step act:<args-redacted>", rec_unclosed_step["failures"][0])
+        self.assertIn("assert act <args-redacted>: no /placed=<redacted>/", rec_unclosed_assert["failures"][0])
+
+        artifacts = [json.dumps(r) for r in records] + [report_md, records_json_raw, json.dumps(records_decoded)]
+        for artifact in artifacts:
+            for forbidden in ("120", "457", "121", "458", "123", "460", "124", "461"):
+                self.assertNotIn(forbidden, artifact)
+
+    def test_card55_nonfinite_camera_and_diagnostic_coords_redact_entire_slot(self) -> None:
+        nonfinite_spec = {
+            "name": "card55_nonfinite_coords",
+            "summary": "Verify non-finite coordinate redaction across camera and diagnostics",
+            "expect": "pass",
+            "steps": [
+                "camera:all:NaN,457:18",
+                "camera:all:inf,457:18",
+                "camera:all:-Infinity,457:18",
+                "camera:all:Jennifer:18",
+            ],
+            "after": [
+                "assert:server:STATUS:placed=NaN,457",
+                "assert:server:STATUS:moved=inf,458",
+                "assert:server:STATUS:at=-inf,457",
+                "assert:server:STATUS:focused=NaN,457",
+                "assert:server:STATUS:pos\\|Jennifer\\|NaN,457",
+                "assert:server:STATUS:\\(NaN, 457\\)",
+                "assert:server:MISS:placed=NaN,457 moved=inf,458 at=-inf,457 pos|Jennifer|NaN,457 (NaN, 457)",
+            ],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        blocked_cam_a = {
+            "name": "card55_blocked_cam_a",
+            "summary": "Blocked camera case A must redact entire coordinate slot",
+            "expect": "pass",
+            "steps": ["camera:all:NaN,457:18"],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        blocked_cam_b = {
+            "name": "card55_blocked_cam_b",
+            "summary": "Blocked camera case B must redact entire coordinate slot",
+            "expect": "pass",
+            "steps": ["camera:all:-Infinity,457:18"],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        seen_camera_targets: list[str] = []
+
+        def fake_camera(_on: dict[str, str], target: str, _distance: float = 1.0) -> list[str]:
+            seen_camera_targets.append(target)
+            if target == "Jennifer":
+                return ["server focused Jennifer"]
+            return [f"server focused={target} rooms 12,34 rooms=12,34 rooms=99,88"]
+
+        def fake_python(_script: str, *args: str) -> tuple[int, str]:
+            if "MISS" in args:
+                return 0, "unrelated output rooms 12,34 rooms=12,34 rooms=99,88"
+            return (
+                0,
+                "placed=NaN,457 moved=inf,458 at=-inf,457 focused=NaN,457 "
+                "pos|Jennifer|NaN,457 (NaN, 457) [inf, 457] "
+                "rooms 12,34 rooms=12,34 rooms=99,88",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", side_effect=fake_camera), \
+                mock.patch.object(sc, "python", side_effect=fake_python):
+            main_rec = sc.run_scenario(nonfinite_spec, Path(tmp))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(
+                    sc,
+                    "camera",
+                    side_effect=[
+                        ["client1 err camera:all:NaN,457:18 at=NaN,457"],
+                        ["client1 err camera:all:-Infinity,457:18 at=-inf,457"],
+                    ],
+                ):
+            nan_blocked_rec = sc.run_scenario(blocked_cam_a, Path(tmp))
+            inf_blocked_rec = sc.run_scenario(blocked_cam_b, Path(tmp))
+            records = [main_rec, nan_blocked_rec, inf_blocked_rec]
+            sc.report(Path(tmp), records)
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_json_raw = (Path(tmp) / "records.json").read_text(encoding="utf-8")
+            records_decoded = json.loads(records_json_raw)
+
+        self.assertEqual(seen_camera_targets, ["NaN,457", "inf,457", "-Infinity,457", "Jennifer"])
+        self.assertEqual(main_rec["verdict"], "FAIL")
+        self.assertEqual(len(main_rec["failures"]), 1)
+        self.assertEqual(nan_blocked_rec["verdict"], "BLOCKED")
+        self.assertEqual(inf_blocked_rec["verdict"], "BLOCKED")
+
+        artifacts = [json.dumps(r) for r in records] + [report_md, records_json_raw, json.dumps(records_decoded)]
+        for artifact in artifacts:
+            for forbidden in ("457", "458", "NaN", "Infinity", "-inf", "inf,", "[inf"):
+                self.assertNotIn(forbidden, artifact)
+
+        self.assertIn(
+            "assert server MISS: no /placed=<redacted> moved=<redacted> at=<redacted> pos|<redacted> <coords-redacted>/",
+            main_rec["failures"][0],
+        )
+        self.assertEqual(main_rec["failures"][0], records_decoded[0]["failures"][0])
+        for expected in (
+            "## step camera:all:<coords-redacted>:18",
+            "## step camera:all:Jennifer:18",
+            "placed=<redacted>",
+            "moved=<redacted>",
+            "at=<redacted>",
+            "focused=<redacted>",
+            "pos|<redacted>",
+            "step camera:all:<coords-redacted>:18: client1 err camera:all:<coords-redacted>:18 at=<redacted>",
+            "assert server MISS: no /placed=<redacted> moved=<redacted> at=<redacted> pos/<redacted> <coords-redacted>/",
+            "rooms 12,34",
+            "rooms=12,34",
+            "rooms=99,88",
+        ):
+            self.assertIn(expected, report_md)
+
+    def test_non_card55_preserves_escaped_abbreviated_and_nonfinite_coords_verbatim(self) -> None:
+        spec = {
+            "name": "non_card55_escaped_and_nonfinite_preserved",
+            "summary": "Non-Card-55 keeps escaped/abbreviated act flags and non-finite camera coords verbatim",
+            "expect": "pass",
+            "steps": [
+                r"act:Jennifer --place 120\,457",
+                "act:Jennifer --mo 121,458",
+                "camera:all:NaN,457:18",
+                "camera:all:-Infinity,457:18",
+            ],
+            "after": [
+                "assert:act:Jennifer --mo 121,458:placed=inf,458",
+            ],
+        }
+        self.assertFalse(sc.is_card55_scenario(spec))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["server focused=NaN,457"]), \
+                mock.patch.object(sc, "python", return_value=(0, "placed=NaN,457 moved=inf,458")):
+            record = sc.run_scenario(spec, Path(tmp))
+            sc.report(Path(tmp), [record])
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_decoded = json.loads((Path(tmp) / "records.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(record["verdict"], "FAIL")
+        record_dump = json.dumps(record)
+        for expected in (
+            r"## step act:Jennifer --place 120\,457",
+            "## step act:Jennifer --mo 121,458",
+            "## step camera:all:NaN,457:18",
+            "## step camera:all:-Infinity,457:18",
+            "placed=NaN,457 moved=inf,458",
+            "server focused=NaN,457",
+        ):
+            self.assertIn(expected, report_md)
+        self.assertIn("assert act Jennifer --mo 121,458: no /placed=inf,458/", records_decoded[0]["failures"][0])
+        self.assertIn("placed=NaN,457 moved=inf,458", record_dump)
+
+    def test_malformed_assert_act_always_fails_without_calling_sim_act_and_redacts_coords_in_card55(self) -> None:
+        card55_spec = {
+            "name": "card55_malformed_assert_act_matching_patterns",
+            "summary": "Malformed assert:act must fail even with matching or empty patterns and redact coords",
+            "expect": "pass",
+            "steps": [],
+            "after": [
+                'assert:act:Jennifer --place "120,457:No closing quotation',
+                'assert:act:Jennifer --move "121,458:.*',
+                'assert:act:Jennifer --at "123,460:',
+            ],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        non_card55_spec = {
+            "name": "non_card55_malformed_assert_act_matching_patterns",
+            "summary": "Malformed assert:act in non-Card-55 also fails without calling sim_act",
+            "expect": "pass",
+            "steps": [],
+            "after": [
+                'assert:act:Jennifer "unclosed:No closing quotation',
+                'assert:act:Jennifer "unclosed:.*',
+                'assert:act:Jennifer "unclosed:',
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            card55_dir = Path(tmp) / "card55"
+            non_card55_dir = Path(tmp) / "non_card55"
+            card55_dir.mkdir()
+            non_card55_dir.mkdir()
+            with mock.patch.object(sc, "resume_paused", return_value=""), \
+                    mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                    mock.patch.object(sc, "reset", return_value="ok"), \
+                    mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                    mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                    mock.patch.object(sc, "note_replay"), \
+                    mock.patch.object(sc, "python") as py_mock:
+                rec_card55 = sc.run_scenario(card55_spec, card55_dir)
+                sc.report(card55_dir, [rec_card55])
+                rec_non_card55 = sc.run_scenario(non_card55_spec, non_card55_dir)
+                sc.report(non_card55_dir, [rec_non_card55])
+
+            card55_report_md = (card55_dir / "report.md").read_text(encoding="utf-8")
+            card55_records_raw = (card55_dir / "records.json").read_text(encoding="utf-8")
+            card55_records_decoded = json.loads(card55_records_raw)
+
+        py_mock.assert_not_called()
+        self.assertEqual(rec_card55["verdict"], "FAIL")
+        self.assertEqual(
+            rec_card55["failures"],
+            [
+                "assert act <args-redacted>: no /No closing quotation/",
+                "assert act <args-redacted>: no /.*/",
+                "assert act <args-redacted>: no //",
+            ],
+        )
+        for artifact in (
+            json.dumps(rec_card55),
+            card55_report_md,
+            card55_records_raw,
+            json.dumps(card55_records_decoded),
+        ):
+            for forbidden in ("120", "457", "121", "458", "123", "460"):
+                self.assertNotIn(forbidden, artifact)
+
+        self.assertEqual(rec_non_card55["verdict"], "FAIL")
+        self.assertEqual(
+            rec_non_card55["failures"],
+            [
+                'assert act Jennifer "unclosed: no /No closing quotation/',
+                'assert act Jennifer "unclosed: no /.*/',
+                'assert act Jennifer "unclosed: no //',
+            ],
+        )
+
+    def _run_main_health_suite(
+        self,
+        specs: list[dict],
+        healths: list[str | None],
+        *,
+        tag_on_sample: bool = False,
+        watchdog_fire_on: dict[str, str] | None = None,
+    ) -> tuple[int, list[dict], str, str, str]:
+        """Run `sc.main(['run', ...])` offline with mocked health(), fake Watchdog, and optionally sampled()-injected Card55Scope."""
+        import run_watchdog
+
+        answers = iter(healths)
+        fire_map = dict(watchdog_fire_on or {})
+
+        class SuiteDog:
+            def __init__(self, games, on_fire=None, **kw) -> None:
+                self.games, self.on_fire, self.found, self.held, self.errors = games, on_fire, None, [], []
+
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+            @contextlib.contextmanager
+            def hold(self, *endpoints):
+                self.held.append(endpoints)
+                yield
+
+        def scenario(spec: dict, _out: Path) -> dict:
+            fire_msg = fire_map.get(spec["name"])
+            if fire_msg and sc.WATCH is not None:
+                sc.WATCH.found = fire_msg
+                if sc.WATCH.on_fire:
+                    sc.WATCH.on_fire(fire_msg)
+                return {
+                    "name": spec["name"],
+                    "summary": spec.get("summary", ""),
+                    "expect": spec.get("expect", "pass"),
+                    "failures": [f"step a not run: watchdog: {sc.sanitize_card55_text(fire_msg) if sc.is_card55_scenario(spec) else fire_msg}"],
+                    "verdict": "BLOCKED",
+                    "met": False,
+                    "log": [],
+                    "images": [],
+                    "timings": {"total": 30.0},
+                }
+            return {
+                "name": spec["name"],
+                "summary": spec.get("summary", ""),
+                "expect": spec.get("expect", "pass"),
+                "failures": [],
+                "verdict": "PASS",
+                "met": True,
+                "log": [],
+                "images": [],
+                "timings": {"total": 30.0},
+            }
+
+        def wrapped_sampled(run, *args):
+            if tag_on_sample and len(args) > 1 and isinstance(args[1], dict):
+                args[1]["_card55_scope"] = sc.Card55Scope()
+            return run(*args)
+
+        stdout = io.StringIO()
+        real_strftime = time.strftime
+        fixed_time = time.strptime("2026-11-25 00:00:00", "%Y-%m-%d %H:%M:%S")
+        with contextlib.ExitStack() as stack:
+            folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="card55-120-457-"))
+            for cm in (
+                mock.patch.object(sc, "RUNS", Path(folder)),
+                mock.patch.object(sc.time, "strftime", side_effect=lambda fmt, *_: real_strftime(fmt, fixed_time)),
+                mock.patch.object(sc, "load", return_value=specs),
+                mock.patch.object(sc, "health", side_effect=lambda: next(answers)),
+                mock.patch.object(sc, "sampled", side_effect=wrapped_sampled),
+                mock.patch.object(sc, "run_scenario", side_effect=scenario),
+                mock.patch.object(sc, "WATCHDOG", True),
+                mock.patch.object(run_watchdog, "Watchdog", SuiteDog),
+                mock.patch.object(sc, "stop_children"),
+                mock.patch.object(sc, "newest_crash", return_value="crash_1"),
+                mock.patch.object(sc, "crash_name", return_value="moved=123,460"),
+                mock.patch.object(sc, "ledger_line", return_value="at=124.5,461.5"),
+                mock.patch.object(sc, "ledger_record"),
+                mock.patch.object(sc, "python", return_value=(0, "")),
+                mock.patch.object(sc, "crashes_since", return_value=[]),
+                mock.patch.object(sc, "debugged_now", return_value={}),
+                mock.patch.object(sc, "client_module", return_value="m"),
+                mock.patch.object(sc, "apply_tunes", return_value=([], [])),
+                mock.patch.object(sc, "restore_tunes"),
+                mock.patch.object(sc, "read_status", return_value=""),
+                mock.patch.object(sc, "watched_clients", return_value=[]),
+                mock.patch("stack_claim.warning", return_value=None),
+                contextlib.redirect_stdout(stdout),
+            ):
+                stack.enter_context(cm)
+            code = sc.main(["run", *[s["name"] for s in specs]])
+            runs = list(Path(folder).iterdir())
+            if runs:
+                out = runs[0]
+                records_raw = (out / "records.json").read_text(encoding="utf-8")
+                records = json.loads(records_raw)
+                report_md = (out / "report.md").read_text(encoding="utf-8")
+            else:
+                records_raw = ""
+                records = []
+                report_md = ""
+        self.assertRaises(StopIteration, next, answers)
+        # The report path can contain coordinate digits in the system's random temporary directory.
+        return code, records, records_raw, report_md, stdout.getvalue().replace(folder, "<test-run-dir>")
+
+    def test_main_between_scenario_health_check_scrubs_card55_and_preserves_non_card55(self) -> None:
+        problem = "stack down: server no answer (crash report xcpt 1.txt: at=120,457; ledger --place 120,457)"
+        expected_scrubbed = sc.sanitize_card55_text(problem)
+        self.assertNotIn("120", expected_scrubbed)
+        self.assertNotIn("457", expected_scrubbed)
+
+        # Reviewer offline repro: specs tagged with Card55Scope during execution via sampled() + static Card 55 specs
+        card55_specs = [
+            {"name": "a", "summary": "", "expect": "pass"},
+            {"name": "b", "summary": "", "expect": "pass"},
+            {"name": "c", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+        ]
+        code, records, records_raw, report_md, stdout = self._run_main_health_suite(
+            card55_specs,
+            [None, None, problem],
+            tag_on_sample=True,
+        )
+        self.assertEqual(code, 6)
+        self.assertEqual([r["verdict"] for r in records], ["PASS", "CRASHED", "BLOCKED"])
+        self.assertEqual(records[1]["failures"], [expected_scrubbed])
+        self.assertEqual(records[2]["failures"], [expected_scrubbed])
+        self.assertIn(f"   {expected_scrubbed}: 1 scenario(s) not run", stdout)
+        for rec in records:
+            self.assertNotIn("_card55_scope", rec)
+            self.assertNotIn("card55", rec)
+        for artifact in (stdout, json.dumps(records), records_raw, report_md):
+            self.assertNotIn("120", artifact)
+            self.assertNotIn("457", artifact)
+
+        # Non-Card-55 suite preserves exact raw problem text in stdout, failures, report.md, and records.json
+        non_card55_specs = [{"name": n, "summary": "", "expect": "pass"} for n in ("a", "b", "c")]
+        code_nc, records_nc, records_raw_nc, report_md_nc, stdout_nc = self._run_main_health_suite(
+            non_card55_specs,
+            [None, None, problem],
+            tag_on_sample=False,
+        )
+        self.assertEqual(code_nc, 6)
+        self.assertEqual([r["verdict"] for r in records_nc], ["PASS", "CRASHED", "BLOCKED"])
+        self.assertEqual(records_nc[1]["failures"], [problem])
+        self.assertEqual(records_nc[2]["failures"], [problem])
+        self.assertIn(f"   {problem}: 1 scenario(s) not run", stdout_nc)
+        self.assertIn(problem, records_raw_nc)
+        self.assertIn(problem, report_md_nc)
+
+    def test_main_between_scenario_health_check_mixed_suite_per_record_redaction_parity(self) -> None:
+        problem = "stack down: server no answer (crash report xcpt 1.txt: at=120,457; ledger --place 120,457)"
+        expected_scrubbed = sc.sanitize_card55_text(problem)
+
+        # Case 1: completed scenario b is Card 55; remaining scenario c is non-Card-55, scenario d is Card 55
+        mixed_specs_1 = [
+            {"name": "a", "summary": "", "expect": "pass"},
+            {"name": "b", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+            {"name": "c", "summary": "", "expect": "pass"},
+            {"name": "d", "summary": "", "expect": "pass", "steps": ["claim-sim:Jennifer"]},
+        ]
+        code1, records1, _, _, stdout1 = self._run_main_health_suite(
+            mixed_specs_1,
+            [None, None, problem],
+        )
+        self.assertEqual(code1, 6)
+        self.assertEqual([r["verdict"] for r in records1], ["PASS", "CRASHED", "BLOCKED", "BLOCKED"])
+        self.assertEqual(records1[1]["failures"], [expected_scrubbed])
+        self.assertEqual(records1[2]["failures"], [problem])
+        self.assertEqual(records1[3]["failures"], [expected_scrubbed])
+        self.assertIn(f"   {expected_scrubbed}: 2 scenario(s) not run", stdout1)
+        self.assertNotIn(f"   {problem}: 2 scenario(s) not run", stdout1)
+        self.assertIn(f"auto: cut short ({expected_scrubbed})", stdout1)
+
+        # Case 2: completed scenario b is non-Card-55; remaining scenario c is Card 55
+        mixed_specs_2 = [
+            {"name": "a", "summary": "", "expect": "pass"},
+            {"name": "b", "summary": "", "expect": "pass"},
+            {"name": "c", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+        ]
+        code2, records2, _, _, stdout2 = self._run_main_health_suite(
+            mixed_specs_2,
+            [None, None, problem],
+        )
+        self.assertEqual(code2, 6)
+        self.assertEqual([r["verdict"] for r in records2], ["PASS", "CRASHED", "BLOCKED"])
+        self.assertEqual(records2[1]["failures"], [problem])
+        self.assertEqual(records2[2]["failures"], [expected_scrubbed])
+        self.assertIn(f"   {expected_scrubbed}: 1 scenario(s) not run", stdout2)
+        self.assertNotIn(f"   {problem}: 1 scenario(s) not run", stdout2)
+        self.assertIn(f"auto: cut short ({expected_scrubbed})", stdout2)
+
+    def test_main_after_last_scenario_health_check_scrubs_card55_and_preserves_non_card55(self) -> None:
+        problem = "stack down: client no answer (crash report xcpt 2.txt: at=120,457; ledger --place 120,457)"
+        expected_scrubbed = sc.sanitize_card55_text(problem)
+
+        # Reviewer offline repro: [None, None, None, problem] where specs acquire _card55_scope during execution
+        card55_specs = [{"name": n, "summary": "", "expect": "pass"} for n in ("a", "b", "c")]
+        code, records, records_raw, report_md, stdout = self._run_main_health_suite(
+            card55_specs,
+            [None, None, None, problem],
+            tag_on_sample=True,
+        )
+        self.assertEqual(code, 6)
+        self.assertEqual([r["verdict"] for r in records], ["PASS", "PASS", "CRASHED"])
+        self.assertEqual(records[2]["failures"], [expected_scrubbed])
+        self.assertIn(f"   {expected_scrubbed}: after the last scenario, which reads CRASHED", stdout)
+        for artifact in (stdout, json.dumps(records), records_raw, report_md):
+            self.assertNotIn("120", artifact)
+            self.assertNotIn("457", artifact)
+
+        # Non-Card-55 suite preserves exact raw problem text
+        non_card55_specs = [{"name": n, "summary": "", "expect": "pass"} for n in ("a", "b", "c")]
+        code_nc, records_nc, records_raw_nc, report_md_nc, stdout_nc = self._run_main_health_suite(
+            non_card55_specs,
+            [None, None, None, problem],
+            tag_on_sample=False,
+        )
+        self.assertEqual(code_nc, 6)
+        self.assertEqual([r["verdict"] for r in records_nc], ["PASS", "PASS", "CRASHED"])
+        self.assertEqual(records_nc[2]["failures"], [problem])
+        self.assertIn(f"   {problem}: after the last scenario, which reads CRASHED", stdout_nc)
+        self.assertIn(problem, records_raw_nc)
+        self.assertIn(problem, report_md_nc)
+
+    def test_main_watchdog_crash_followed_by_health_check_scrubs_all_card55_diagnostics(self) -> None:
+        watchdog_msg = "server bridge stuck at placed=120,457 pos|Jennifer|121.5,458.25"
+        health_problem = "stack down: server no answer (crash report xcpt 1.txt: at=126,462; ledger --place 126,462)"
+
+        # 1) Watchdog fires on scenario b, then between-scenario health check fires before scenario c
+        specs_between = [
+            {"name": "a", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+            {"name": "b", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+            {"name": "c", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+        ]
+        code1, records1, records_raw1, report_md1, stdout1 = self._run_main_health_suite(
+            specs_between,
+            [None, None, health_problem],
+            watchdog_fire_on={"b": watchdog_msg},
+        )
+        self.assertEqual(code1, 6)
+        self.assertEqual([r["verdict"] for r in records1], ["PASS", "CRASHED", "BLOCKED"])
+        self.assertEqual(records1[1]["crashed_over"], "cut short")
+        # records1[1] has step-not-run, watchdog failure, and subsequent health-check failure — all scrubbed
+        self.assertEqual(len(records1[1]["failures"]), 3)
+        self.assertEqual(records1[2]["failures"], [sc.sanitize_card55_text(health_problem)])
+        for artifact in (stdout1, json.dumps(records1), records_raw1, report_md1):
+            for forbidden in ("120", "457", "121.5", "458.25", "123", "460", "124.5", "461.5", "126", "462"):
+                self.assertNotIn(forbidden, artifact)
+
+        # 2) Watchdog fires on last scenario c, then after-last-scenario health check also fires
+        specs_final = [
+            {"name": "a", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+            {"name": "b", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+            {"name": "c", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+        ]
+        code2, records2, records_raw2, report_md2, stdout2 = self._run_main_health_suite(
+            specs_final,
+            [None, None, None, health_problem],
+            watchdog_fire_on={"c": watchdog_msg},
+        )
+        self.assertEqual(code2, 6)
+        self.assertEqual([r["verdict"] for r in records2], ["PASS", "PASS", "CRASHED"])
+        self.assertEqual(records2[2]["crashed_over"], "cut short")
+        self.assertEqual(len(records2[2]["failures"]), 3)
+        for artifact in (stdout2, json.dumps(records2), records_raw2, report_md2):
+            for forbidden in ("120", "457", "121.5", "458.25", "123", "460", "124.5", "461.5", "126", "462"):
+                self.assertNotIn(forbidden, artifact)
+
+    def test_main_pre_loop_initial_health_check_scrubs_card55_and_preserves_non_card55(self) -> None:
+        problem = "stack down: server no answer (crash report xcpt 1.txt: at=120,457; ledger --place 120,457)"
+        expected_scrubbed = sc.sanitize_card55_text(problem)
+
+        card55_specs = [
+            {"name": "a", "summary": "", "expect": "pass"},
+            {"name": "b", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+        ]
+        code, records, _, _, stdout = self._run_main_health_suite(card55_specs, [problem])
+        self.assertEqual(code, 6)
+        self.assertEqual(records, [])
+        self.assertEqual(stdout.strip(), expected_scrubbed)
+        self.assertNotIn("120", stdout)
+        self.assertNotIn("457", stdout)
+
+        non_card55_specs = [{"name": "a", "summary": "", "expect": "pass"}]
+        code_nc, records_nc, _, _, stdout_nc = self._run_main_health_suite(non_card55_specs, [problem])
+        self.assertEqual(code_nc, 6)
+        self.assertEqual(records_nc, [])
+        self.assertEqual(stdout_nc.strip(), problem)
+
+
+class ScenarioCatalogIntegrityTests(unittest.TestCase):
+    KNOWN_FAILING_NINE = frozenset(
+        {
+            "fridge-snack",
+            "park-walk",
+            "routed_walk_multiroom_lot",  # parked with the Rust work (2026-12-05, )
+            "three-park-meet",
+            "two-lots-apart",
+            "two-lots-walk",
+        }
+    )
+
+    def test_start_spot_fixtures_have_valid_unit_facings_and_outdoor_langeraks(self) -> None:
+        start_dir = sc.HOME.parent
+        files = sorted(start_dir.glob("*.json"))
+        self.assertEqual([p.name for p in files], ["home.json", "langeraks.json", "park.json"])
+        for path in files:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertTrue(data, f"{path} must not be empty")
+            for sim, vec in data.items():
+                self.assertIsInstance(vec, list, f"{path.name}:{sim}")
+                self.assertEqual(len(vec), 4, f"{path.name}:{sim} must have [x, z, fx, fz]")
+                self.assertTrue(all(math.isfinite(float(v)) for v in vec), f"{path.name}:{sim} non-finite")
+                norm = math.hypot(float(vec[2]), float(vec[3]))
+                self.assertAlmostEqual(norm, 1.0, places=2, msg=f"{path.name}:{sim} facing must be unit length")
+
+        langeraks = json.loads((start_dir / "langeraks.json").read_text(encoding="utf-8"))
+        # / outdoor walkway spot avoiding indoor room clipping at [1264.5, 1204.4].
+        self.assertEqual(langeraks["Iliana"], [1257.3, 1206.0, 0.0, 1.0])
+
+    def test_all_scenarios_validate_and_known_failing_nine_name_tickets(self) -> None:
+        specs = sc.load([])
+        self.assertGreaterEqual(len(specs), 50)
+        known_failing: set[str] = set()
+        has_ticket_refs = (sc.ROOT / "scripts" / "export_public_mirror.py").is_file()
+        for spec in specs:
+            name = spec["name"]
+            self.assertTrue(isinstance(spec.get("summary"), str) and spec["summary"], f"{name}: missing summary")
+            self.assertIsInstance(spec.get("steps"), list, f"{name}: steps must be list")
+            expect = spec.get("expect", "")
+            self.assertTrue(
+                expect == "pass" or expect.startswith("known-failing:"),
+                f"{name}: unexpected expect value {expect!r}",
+            )
+            if expect.startswith("known-failing:"):
+                known_failing.add(name)
+                if has_ticket_refs:
+                    self.assertRegex(expect, r"\bSIM-\d+\b", f"{name}: known-failing must name its internal ticket")
+                else:
+                    self.assertTrue(
+                        expect.split(":", 1)[1].strip(),
+                        f"{name}: known-failing must include rationale in public mirror",
+                    )
+                    self.assertNotRegex(expect, r"\bSIM-\d+\b", f"{name}: public mirror must omit internal ticket IDs")
+
+            if "start" in spec:
+                spots = sc.start_spots(spec["start"], spec.get("household", sc.HOUSEHOLD))
+                for sim, vec in spots.items():
+                    self.assertEqual(len(vec), 4, f"{name}: start spot for {sim} must have 4 elements")
+                    self.assertAlmostEqual(math.hypot(float(vec[2]), float(vec[3])), 1.0, places=2)
+
+            for bucket in ("steps", "after"):
+                for step in spec.get(bucket, []):
+                    sc.step_client(step)
+                    if step.startswith(("until:", "hud:")):
+                        parts = step.split(":", 3)
+                        if len(parts) == 4:
+                            re.compile(parts[3].rsplit(":", 1)[0])
+                    elif step.startswith(("notice:", "nonotice:")):
+                        parts = step.split(":", 2)
+                        if len(parts) == 3:
+                            re.compile(parts[2])
+                    elif step.startswith("assert:"):
+                        parts = step.split(":", 3)
+                        if len(parts) == 4:
+                            re.compile(parts[3])
+
+        self.assertEqual(known_failing, set(self.KNOWN_FAILING_NINE))
+
+        park_walk = sc.load(["park-walk"])[0]
+        self.assertEqual(park_walk.get("start"), "langeraks")
+        resolved = sc.start_spots(park_walk["start"], park_walk["household"])
+        self.assertEqual(resolved["Iliana"], [1257.3, 1206.0, 0.0, 1.0])
+
+    def test_all_referenced_scenario_probes_exist_on_disk(self) -> None:
+        referenced: set[str] = {sc.CONV_PROBE, sc.CONV_END}
+        for spec_path in sorted(sc.SCENARIOS.glob("*.json")):
+            spec = json.loads(spec_path.read_text(encoding="utf-8"))
+            for bucket in ("steps", "after"):
+                for step in spec.get(bucket, []):
+                    if step.startswith("probe:"):
+                        parts = step.split(":", 2)
+                        self.assertEqual(len(parts), 3, f"{spec_path.name}: malformed probe step {step!r}")
+                        referenced.add(re.sub(r":\d+(?:\.\d+)?$", "", parts[2]))  # a polled probe's :<seconds>
+                    elif step.startswith("assert:"):
+                        parts = step.split(":", 3)
+                        if len(parts) >= 3 and parts[2].startswith("probe "):
+                            tokens = parts[2].split()
+                            self.assertGreaterEqual(len(tokens), 2, f"{spec_path.name}: malformed assert probe {step!r}")
+                            referenced.add(tokens[1])
+                    for match in re.findall(r"[\w./-]+\.cs\b", step):
+                        referenced.add(match)
+
+        self.assertGreaterEqual(len(referenced), 32)
+        for rel in sorted(referenced):
+            self.assertFalse(rel.startswith("scratch/"), f"stale untracked scratch probe reference: {rel}")
+            probe_path = sc.ROOT / rel
+            self.assertTrue(probe_path.is_file(), f"referenced scenario probe does not exist on disk: {rel}")
+
+
+class AgreeCheck(unittest.TestCase):
+    """agree:<bridge command>:<field> (conv-group-leave, run 20261206-011727): a park Sim chatted with Iliana 1 s after the
+    scenario's own conversations ended, and a literal 'Iliana:none' failed client 1, which showed the server's."""
+
+    REPLY = "-- DIAG_RUN --\n  ok          = true\n  stale       = 0\n  convs       = Gunther:none,Iliana:Abraham+Iliana\n"
+
+    def test_reply_field_reads_the_probe_field(self) -> None:
+        self.assertEqual(sc.reply_field(self.REPLY, "convs"), "Gunther:none,Iliana:Abraham+Iliana")
+        self.assertEqual(sc.reply_field(self.REPLY, "stale"), "0")
+        self.assertIsNone(sc.reply_field(self.REPLY, "missing"))
+
+    def test_the_client_catches_up_within_the_wait(self) -> None:
+        replies = {"s": [self.REPLY, self.REPLY], "c": [self.REPLY.replace("Abraham+Iliana", "none"), self.REPLY]}
+        why, values = sc.agree_check("probe X.cs", "convs", {"server": "s", "client 1": "c"},
+                                     read=lambda endpoint, _: replies[endpoint].pop(0), limit=5, pause=0)
+        self.assertIsNone(why)
+        self.assertEqual(values["client 1"], "Gunther:none,Iliana:Abraham+Iliana")
+
+    def test_a_lasting_difference_fails_with_both_values(self) -> None:
+        why, _ = sc.agree_check("probe X.cs", "convs", {"server": "s", "client 1": "c"},
+                                read=lambda endpoint, _: self.REPLY if endpoint == "s" else "convs = Iliana:none",
+                                limit=0, pause=0)
+        self.assertEqual(why, "server convs=Gunther:none,Iliana:Abraham+Iliana; client 1 convs=Iliana:none")
+
+    def test_no_server_value_never_agrees(self) -> None:
+        why, _ = sc.agree_check("probe X.cs", "convs", {"server": "s", "client 1": "c"},
+                                read=lambda endpoint, _: "no reply", limit=0, pause=0)
+        self.assertEqual(why, "server convs=None; client 1 convs=None")
+
+    def test_conv_group_leave_ends_on_agreement(self) -> None:
+        after = sc.load(["conv-group-leave"])[0]["after"]
+        self.assertIn("agree:probe scenarios/probes/ConversationProbe.cs:convs", after)
+        self.assertFalse(any("Iliana:none" in c for c in after))
 
 
 if __name__ == "__main__":

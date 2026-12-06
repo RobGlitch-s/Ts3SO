@@ -6,6 +6,7 @@ with bridgectl stubbed out (no game, no bridge).
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -193,6 +194,62 @@ class LabelWindowsTest(unittest.TestCase):
 
     def test_a_known_pid_with_no_window_is_missing(self):
         self.assertEqual(ts3_view.label_windows(self.WINDOWS[:1], self.GAMES, "client"), {"server": 11})
+
+    def test_candidate_desktops_and_fallback_enumeration(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(ts3_view._candidate_desktops(), ["Default"])
+        with mock.patch.dict(os.environ, {"SIMSONLINE_WINDOWS_DESKTOP": r"WinSta0\SimsLab"}):
+            self.assertEqual(ts3_view._candidate_desktops(), ["SimsLab", "Default"])
+        with mock.patch.dict(os.environ, {"SIMSONLINE_WINDOWS_DESKTOP": "inherit"}):
+            self.assertEqual(ts3_view._candidate_desktops(), ["Default"])
+
+        closed: list[int] = []
+        opened: list[str] = []
+
+        class FakeUser32:
+            def EnumWindows(self, cb, lparam):
+                return True  # caller desktop (e.g. exebox-*) has no TS3 windows
+
+            def OpenDesktopW(self, name, flags, inherit, access):
+                opened.append(name)
+                return 77
+
+            def EnumDesktopWindows(self, hdesk, cb, lparam):
+                for hwnd in (101, 202):
+                    cb(hwnd, lparam)
+                return True
+
+            def CloseDesktop(self, hdesk):
+                closed.append(hdesk)
+                return True
+
+            def IsWindowVisible(self, hwnd):
+                return True
+
+            def GetWindowTextLengthW(self, hwnd):
+                return len(titles[hwnd])
+
+            def GetWindowTextW(self, hwnd, buf, size):
+                buf.value = titles[hwnd]
+                return len(titles[hwnd])
+
+            def GetWindowThreadProcessId(self, hwnd, pid_ptr):
+                pid_ptr._obj.value = 1000 + hwnd
+                return 1
+
+        titles = {101: "The Sims 3", 202: "[#] The Sims 3 [#]"}
+
+        with mock.patch.object(ts3_view, "_user32", return_value=FakeUser32()), \
+                mock.patch.object(ts3_view, "_live_games", return_value={}), \
+                mock.patch.object(ts3_view, "client_side", return_value="client"), \
+                mock.patch.dict(os.environ, {}, clear=True):
+            wins = ts3_view.windows()
+        self.assertEqual(opened, ["Default"])
+        self.assertEqual(closed, [77])
+        self.assertEqual(wins, {"server": 101, "client": 202})
+
+        with mock.patch.dict(sys.modules, {"crash_catch": None}):
+            self.assertEqual(ts3_view._live_games(), {})
 
 
 class FocusSource(unittest.TestCase):

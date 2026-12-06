@@ -537,7 +537,7 @@ fn i5_history_then_held_keeps_duplicates_fresh_partition_and_one_recorder_gather
     let (mut server, mut stream, mut driver, mut now) = bootstrapped();
     add(&mut server, &mut stream, 2);
     driver.claims.push(66);
-    driver.pages.insert(55, 17);
+    driver.pages.insert(55, 16);
     driver.emit = true;
     driver.duplicate = true;
     let mut first = Vec::new();
@@ -572,10 +572,38 @@ fn i5_history_then_held_keeps_duplicates_fresh_partition_and_one_recorder_gather
     // records; the joiner's known-target history still precedes its held stream.
     let held: Vec<_> = second[16..].iter().filter(|line| *line != "0|H|66|0").cloned().collect();
     assert_eq!(held, driver.produced, "the joiner's complete held stream changed order");
-    assert_eq!(stream.history_trimmed[&ConnId(2)], 1);
+    assert_eq!(stream.history_trimmed[&ConnId(2)], 0);
     assert_eq!(stream.history_trimmed[&ConnId(1)], 0);
     let selects: Vec<_> = driver.requests.iter().filter(|args| args[0] == "snapshot").map(|args| args[1].as_str()).collect();
     assert_eq!(selects, ["55", "66", "55"]);
+}
+
+#[test]
+fn i5_history_exceeding_max_dump_pages_fails_closed_without_partial_history() {
+    let (mut server, mut stream, mut driver, mut now) = bootstrapped();
+    add(&mut server, &mut stream, 2);
+    driver.pages.insert(55, 17);
+    driver.emit = true;
+    let mut second = Vec::new();
+    let mut failure = None;
+    for _ in 0..200 {
+        match stream.pump(now, &mut server, &mut driver) {
+            Ok(events) => second.extend(lines(&events, 2)),
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+        now += 10;
+    }
+    let error = failure.expect("17-page driver history must fail closed");
+    assert!(error.0.contains("page limit"), "unexpected error: {}", error.0);
+    second.extend(lines(&stream.take_events(&mut driver), 2));
+    assert!(!second.iter().any(|line| line.starts_with("0|H|55|")), "partial driver history leaked on overflow: {second:?}");
+    assert!(second.iter().any(|line| line.starts_with("0|L|")), "held live lines were lost on fail-closed overflow");
+    assert_eq!(stream.history_trimmed.get(&ConnId(2)).copied().unwrap_or(0), 0);
+    assert_eq!(stream.history_failures, 1);
+    assert!(stream.report.iter().any(|line| line.contains("join_history_failed") && line.contains("page limit")));
 }
 
 #[test]

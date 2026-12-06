@@ -34,5 +34,5 @@
     "nonotice:1:Can't do",
     "nonotice:2:Can't do"
   ],
-  "expect": "pass"
+  "expect": "known-failing: parked with the Rust headless server and kernel work (user decision 2026-12-05): Card 55 executors (claim-sim, load-simnav, navigate_astar, rust-env, rust-evidence) are not built. Ticket: ."
 }

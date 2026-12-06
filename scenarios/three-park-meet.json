@@ -18,10 +18,10 @@
     "3": "Gunther"
   },
   "steps": [
-    "probe:server:scratch/ParkStrangersProbe.cs",
-    "probe:1:scratch/ParkStrangersProbe.cs",
-    "probe:2:scratch/ParkStrangersProbe.cs",
-    "probe:3:scratch/ParkStrangersProbe.cs",
+    "probe:server:scenarios/probes/ParkStrangersProbe.cs",
+    "probe:1:scenarios/probes/ParkStrangersProbe.cs",
+    "probe:2:scenarios/probes/ParkStrangersProbe.cs",
+    "probe:3:scenarios/probes/ParkStrangersProbe.cs",
     "until:server:Jennifer:^(?:[^|]*\\|){2}9038443088839058560\\|:30",
     "until:server:Iliana:^(?:[^|]*\\|){2}9038443088839058560\\|:30",
     "until:server:Gunther:^(?:[^|]*\\|){2}9038443088839058560\\|:30",
@@ -65,5 +65,5 @@
     "nonotice:3:Can't do",
     "drivers"
   ],
-  "expect": "known-failing: the relationship's long-term state is not carried live (run 20261022-051318): after the three Friendly Introductions the server reads each pair 2.1 Acquaintance and all three clients 2.1 Stranger (liking arrives, the state does not); every placement, shown/LOD, social, HUD and nonotice check passes on four games, and each client shows one client-only idle return (back to the standing idle 29-62 ms after it left it) Ticket: ."
+  "expect": "known-failing: the reset fails before any step (021809, 055605, 072806, 092025): a copy's start Pz stays Deferred/attachment-run. In suite 12 (20261206-092025) it was client 3's Gunther: his copy's walk had been stuck since stairs-sit, two scenarios earlier (the server's Gunther went into a pool). FollowRouteAction.PerformRoute never returned after the stop was asked, and the attachment run was never cancelled (order cancelled=0, stopSent=0), so GiveUpClientRoute waited on it. PR 424's 'walk stop unanswered' line names why in suite 13. The relationship's long-term state is carried (the Rl line, 2a693efa) and passed in 20261205-234018. Tickets: (reset, attachment-run hold), (benchmark)."
 }

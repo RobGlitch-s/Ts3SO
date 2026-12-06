@@ -41,7 +41,7 @@ jobs:
         run: dotnet publish DedicatedServer/SimsOnline.DedicatedServer.csproj -c Release -r linux-x64 --self-contained false -o ./dist/DedicatedServer-linux-x64
 
       - name: Upload .NET dist artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dotnet-dist
           path: ./dist
@@ -86,10 +86,25 @@ jobs:
           Copy-Item ./rust/simlink_headless_server/SYNC_POLICY.md ./dist/simlink_headless_server-win-x64/
 
       - name: Upload Rust headless server artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: simlink-headless-server-win-x64
           path: ./dist/simlink_headless_server-win-x64
+          if-no-files-found: error
+
+      - name: Test and build the Windows player launcher
+        shell: pwsh
+        working-directory: rust/sims3online_launcher
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --bin sims3online_launcher
+
+      - name: Upload Windows player launcher
+        uses: actions/upload-artifact@v7
+        with:
+          name: player-launcher-win-x64
+          path: ./rust/sims3online_launcher/target/release/sims3online_launcher.exe
           if-no-files-found: error
 
   package-and-release:
@@ -105,16 +120,22 @@ jobs:
           persist-credentials: false
 
       - name: Download .NET dist artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dotnet-dist
           path: ./dist
 
       - name: Download Rust headless server artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: simlink-headless-server-win-x64
           path: ./dist/simlink_headless_server-win-x64
+
+      - name: Download Windows player launcher
+        uses: actions/download-artifact@v8
+        with:
+          name: player-launcher-win-x64
+          path: ./dist
 
       - name: Package Release Archives
         # The tag name comes from whoever pushed the tag: pass it as data, never interpolate it into the script.
@@ -123,7 +144,10 @@ jobs:
         run: |
           mkdir -p ./release-artifacts
           cp LICENSE README.md ./dist/
-          (cd ./dist && zip -qr "../release-artifacts/Sims3Online-win-x64-${RELEASE_TAG}.zip" DedicatedServer-win-x64 SimsOnline.Client-win-x64 simlink_headless_server-win-x64 LICENSE README.md)
+          test -s ./dist/sims3online_launcher.exe
+          test -s ./dist/DedicatedServer-win-x64/SimsOnline.DedicatedServer.exe
+          test -s ./dist/SimsOnline.Client-win-x64/SimsOnline.Client.exe
+          (cd ./dist && zip -qr -MM "../release-artifacts/Sims3Online-win-x64-${RELEASE_TAG}.zip" sims3online_launcher.exe DedicatedServer-win-x64 SimsOnline.Client-win-x64 simlink_headless_server-win-x64 LICENSE README.md)
           (cd ./dist && zip -qr "../release-artifacts/simlink_headless_server-win-x64-${RELEASE_TAG}.zip" simlink_headless_server-win-x64 LICENSE README.md)
           tar -czvf "./release-artifacts/Sims3Online-linux-x64-${RELEASE_TAG}.tar.gz" -C ./dist DedicatedServer-linux-x64 LICENSE README.md
           (cd ./release-artifacts && sha256sum * > SHA256SUMS.txt)

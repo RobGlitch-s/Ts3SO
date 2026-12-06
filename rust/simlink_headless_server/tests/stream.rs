@@ -136,7 +136,7 @@ fn sparse_animation_during_join_does_not_count_empty_pumps_as_drops() {
         let events = stream.pump(now, &mut server, &mut source).unwrap();
         let has_presentation = events.iter().any(|event| event.event.kind == "SimAnimation");
         if has_presentation { sent.push(now); }
-        gap.observe(now, joining && has_presentation, 250);
+        gap.observe_pump(now, joining, has_presentation, 250);
     }
     assert_eq!(sent, [0, 1000], "scripted recorder traffic has three empty polls");
     assert_eq!((sent[1] - sent[0]) / 250, 4, "old send-to-send measurement fails Card 58");
@@ -153,4 +153,35 @@ fn join_gap_preserves_real_stalls_and_ignores_subwindow_jitter() {
     assert_eq!(gap.max_during_join, 2);
     assert_eq!(gap.observe(651, true, 50), 10);
     assert_eq!(gap.max_during_join, 10);
+}
+
+#[test]
+fn join_gap_charges_a_slow_empty_pump_to_the_next_animation_pump() {
+    for animation_at in [1100, 1250] {
+        let mut gap = simlink_headless_server::stream::JoinGap::default();
+        assert_eq!(gap.observe_pump(0, true, true, 250), 1);
+        assert_eq!(gap.observe_pump(1000, true, false, 250), 0);
+        assert_eq!(gap.max_during_join, 1, "an empty pump is not a gap by itself");
+        assert_eq!(gap.observe_pump(animation_at, true, true, 250), 4);
+        assert_eq!(gap.max_during_join, 4);
+        // The carry is spent: timely pumps afterwards are single windows.
+        assert_eq!(gap.observe_pump(animation_at + 250, true, true, 250), 1);
+        assert_eq!(gap.max_during_join, 4);
+    }
+}
+
+#[test]
+fn join_gap_ignores_stalls_outside_a_join() {
+    let mut gap = simlink_headless_server::stream::JoinGap::default();
+    gap.observe_pump(0, false, false, 250);
+    gap.observe_pump(5000, false, false, 250);
+    assert_eq!(gap.max_during_join, 0);
+    // A join that starts cleanly carries nothing from the idle stall.
+    assert_eq!(gap.observe_pump(5250, true, true, 250), 1);
+    assert_eq!(gap.max_during_join, 1);
+    // A non-joining pump between join pumps drops the carry.
+    gap.observe_pump(6500, true, false, 250);
+    gap.observe_pump(6750, false, false, 250);
+    assert_eq!(gap.observe_pump(7000, true, true, 250), 1);
+    assert_eq!(gap.max_during_join, 1);
 }

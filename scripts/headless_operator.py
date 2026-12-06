@@ -364,6 +364,11 @@ def admin_request(admin_ep: Endpoint, command: str, timeout: float = 5.0) -> dic
     return parsed
 
 
+def _admin_accepted(reply: dict[str, Any] | None) -> bool:
+    # The C# bootstrap can return ok=true for transport with accepted=false for an unknown Rust verb.
+    return reply is not None and reply.get("ok") is True and reply.get("accepted", True) is True
+
+
 def format_tester_join_command(
     public_ep: Endpoint,
     *,
@@ -729,8 +734,11 @@ def _wait_rust_ready(
         ok, welcome_or_err = hello_probe(public_ep)
         if ok and welcome_or_err is not None:
             state = admin_ask(admin_ep, "FRONT_DOOR_STATE")
-            return welcome_or_err, state
-        last_err = welcome_or_err
+            if _admin_accepted(state):
+                return welcome_or_err, state
+            last_err = str(state.get("reason") or "FRONT_DOOR_STATE refused")
+        else:
+            last_err = welcome_or_err
         sleeper(0.4)
     raise OperatorError("front_door_timeout", f"simlink_headless_server did not respond to HELLO in {timeout:.0f}s: {last_err}")
 
@@ -964,7 +972,7 @@ def run_start(
         ts3_pid = int(existing_ts3_pid)
         if port_open_fn(admin_ep):
             try:
-                front_door_live = bool(admin_ask(admin_ep, "FRONT_DOOR_STATE").get("ok"))
+                front_door_live = _admin_accepted(admin_ask(admin_ep, "FRONT_DOOR_STATE"))
             except OperatorError:
                 front_door_live = False
             if front_door_live:
@@ -1038,7 +1046,7 @@ def run_status(
             saved_state = None
 
     return {
-        "ok": bool(hello_ok and admin_error is None),
+        "ok": bool(hello_ok and admin_error is None and _admin_accepted(front_door_state)),
         "public": public_ep.canonical,
         "admin": admin_ep.canonical,
         "publicWelcomeOk": hello_ok,
