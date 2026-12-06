@@ -21856,6 +21856,17 @@ namespace SimsOnlineServerHost
                 + "," + pos.x.ToString("0.###", c) + "," + pos.y.ToString("0.###", c) + "," + pos.z.ToString("0.###", c)
                 + "," + fwd.x.ToString("0.###", c) + "," + fwd.y.ToString("0.###", c) + "," + fwd.z.ToString("0.###", c)
                 + "," + DragPlace(obj);
+            // The catalog PRODUCT of the object (the exact colour/pattern variation it was bought in), after the 19 fields.
+            try
+            {
+                ResourceKey product = World.ObjectGetProductKey(obj.ObjectId);
+                entry += "," + product.InstanceId.ToString(c) + "," + product.TypeId.ToString(c) + "," + product.GroupId.ToString(c);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
             return entry;
         }
 
@@ -21962,7 +21973,39 @@ namespace SimsOnlineServerHost
                 string how = "moved";
                 if (obj == null)
                 {
-                    GameObject copy = GlobalFunctions.CreateObjectOutOfWorld(key) as GameObject;
+                    GameObject copy = null;
+                    ulong pki;
+                    uint pkt, pkg;
+                    if (f.Length >= 22 && ulong.TryParse(f[19], out pki) && uint.TryParse(f[20], out pkt) && uint.TryParse(f[21], out pkg) && pki != 0)
+                    {
+                        // Made from the exact catalog product (the colour it was bought in); only kept when the game agrees
+                        // that the new object is that product, otherwise the model key below is used.
+                        try
+                        {
+                            ResourceKey productKey = new ResourceKey(pki, pkt, pkg);
+                            copy = GlobalFunctions.CreateObjectOutOfWorld(productKey) as GameObject;
+                            if (copy != null)
+                            {
+                                ResourceKey made = World.ObjectGetProductKey(copy.ObjectId);
+                                if (made.InstanceId != pki || made.TypeId != pkt || made.GroupId != pkg)
+                                {
+                                    copy.Destroy();
+                                    copy = null;
+                                }
+                            }
+                        }
+                        catch (Exception)
+                        {
+                            SwallowedErrors.Note();
+                            copy = null;
+                        }
+                    }
+
+                    if (copy == null)
+                    {
+                        copy = GlobalFunctions.CreateObjectOutOfWorld(key) as GameObject;
+                    }
+
                     if (copy == null)
                     {
                         sDragMissed++;
@@ -22867,9 +22910,13 @@ namespace SimsOnlineServerHost
         private static void MpOnUndoRedoChanged(object sender, EventArgs args)
         {
             uint undoLen;
-            if (args != null && uint.TryParse(MpReadMember(args, "UndoListLen"), out undoLen) && undoLen > 0 && sBuildWasBuilding)
+            if (args != null && sBuildWasBuilding)
             {
-                sBuildHadEdits = true;
+                sBuildLiveDirty = true;   // an undo or redo changes the lot too
+                if (uint.TryParse(MpReadMember(args, "UndoListLen"), out undoLen) && undoLen > 0)
+                {
+                    sBuildHadEdits = true;
+                }
             }
         }
 
@@ -22973,7 +23020,8 @@ namespace SimsOnlineServerHost
         }
 
 
-        // Journals the difference; returns how many entries (-1 = not possible, send the whole lot).
+        // Journals the difference since the last baseline and moves the baseline to now. Returns how many entries were
+        // journaled (0 = nothing changed), -1 = no baseline, -2 = more than loose objects changed (send the whole lot).
         private static int BuildJournalDelta(Lot lot)
         {
             if (sBuildSnap == null || lot == null)
@@ -22985,7 +23033,7 @@ namespace SimsOnlineServerHost
             List<string> after = BuildObjectEntries(lot, out skippedAfter);
             if (skippedAfter != sBuildSnapSkipped || World.GetEmptyLotWorth(lot.LotId) != sBuildSnapEmptyWorth)
             {
-                return -1;
+                return -2;
             }
 
             Dictionary<string, List<string[]>> before = BuildEntryIndex(sBuildSnap);
@@ -23050,9 +23098,14 @@ namespace SimsOnlineServerHost
                 }
             }
 
-            if (lines.Count == 0 || lines.Count > 60)
+            if (lines.Count == 0)
             {
-                return -1;
+                return 0;
+            }
+
+            if (lines.Count > 60)
+            {
+                return -2;
             }
 
             for (int i = 0; i < lines.Count; i++)
@@ -23066,7 +23119,43 @@ namespace SimsOnlineServerHost
                 sDragJournal.RemoveAt(0);
             }
 
+            sBuildSnap = after;   // the next difference is counted from here
             return lines.Count;
+        }
+
+        // While the player edits: a moment after each edit the difference goes out, so the others see it at once.
+        private static bool sBuildLiveDirty;
+        private static int sBuildLiveNext;
+        private static bool sBuildStructural;
+        private static int sBuildLiveSent;
+
+        private static void BuildLivePoll()
+        {
+            int now = System.Environment.TickCount;
+            if (!sBuildLiveDirty || sBuildStructural || sBuildSnap == null || now - sBuildLiveNext < 0)
+            {
+                return;
+            }
+
+            sBuildLiveDirty = false;
+            sBuildLiveNext = now + 600;
+            try
+            {
+                Lot lot = sBuildEntryLot == 0 ? null : LotManager.GetLot(sBuildEntryLot);
+                int sent = BuildJournalDelta(lot);
+                if (sent > 0)
+                {
+                    sBuildLiveSent += sent;
+                }
+                else if (sent == -2)
+                {
+                    sBuildStructural = true;   // walls/floors/roof changed: the whole lot goes when the player leaves
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
         }
 
 
@@ -23083,6 +23172,9 @@ namespace SimsOnlineServerHost
                 sBuildKind = state;
                 sBuildEntryLot = lot == null ? 0 : lot.LotId;
                 sBuildEntrySig = lot == null ? string.Empty : MpLotSignature(lot);
+                sBuildLiveDirty = false;
+                sBuildStructural = false;
+                sBuildLiveSent = 0;
                 sBuildSnap = null;
                 try
                 {
@@ -23104,19 +23196,20 @@ namespace SimsOnlineServerHost
                 sBuildChanged = sBuildHadEdits;
                 if (sBuildChanged)
                 {
+                    // The last edits (the ones after the last live difference) go out first.
                     int sent = -1;
                     try
                     {
-                        sent = BuildJournalDelta(lot);
+                        sent = sBuildStructural ? -2 : BuildJournalDelta(lot);
                     }
                     catch (Exception)
                     {
                         SwallowedErrors.Note();
                     }
 
-                    if (sent > 0)
+                    if (sent >= 0 && (sent > 0 || sBuildLiveSent > 0))
                     {
-                        sBuildChanged = false;   // only objects changed: they travel as a difference, no lot export
+                        sBuildChanged = false;   // only objects changed: they travelled as differences, no lot export
                         sBuildDeltaSent++;
                     }
                     else
@@ -23125,12 +23218,18 @@ namespace SimsOnlineServerHost
                     }
                 }
 
+                sBuildLiveDirty = false;
+
                 sBuildSnap = null;
                 sBuildLastLot = sBuildEntryLot;
                 sBuildSessions++;
             }
 
             sBuildWasBuilding = building;
+            if (building)
+            {
+                BuildLivePoll();
+            }
         }
 
 
