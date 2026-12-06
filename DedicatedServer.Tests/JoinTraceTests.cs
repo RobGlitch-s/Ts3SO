@@ -145,8 +145,8 @@ internal static partial class Program
             "The first joiner's targets are all fresh (broadcast to everyone), so its own history is empty: " + string.Join(" / ", traces));
         traces.Clear();
 
+        host.SetActiveSnapshot(index);
         session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 2, "bob"), CancellationToken.None).GetAwaiter().GetResult();
-        session.UpdateInterestLotIndex(index);
         session.PublishPresentationAsync(enqueue, CancellationToken.None, enqueueToPlayer).GetAwaiter().GetResult();
         Assert(traces.Count == 1, "One history block per joiner: " + string.Join(" / ", traces));
         string[] lines = traces[0].Split('\n');
@@ -160,6 +160,13 @@ internal static partial class Program
     // While it runs the stream goes on to everyone else; the joiner's share is held and sent after the history.
     [Test("AuthoritativeSession.HoldsTheJoinersStreamWhileItsHistoryGathers")]
     private static void AuthoritativeSessionHoldsTheJoinersStreamWhileItsHistoryGathers()
+        => JoinerHistoryCutover(false);
+
+    [Test("AuthoritativeSession.FrozenJoinIncludesFinalReadyTickInCutover")]
+    private static void AuthoritativeSessionFrozenJoinIncludesFinalReadyTickInCutover()
+        => JoinerHistoryCutover(true);
+
+    private static void JoinerHistoryCutover(bool frozen)
     {
         InMemoryAuthoritativeHost host = new InMemoryAuthoritativeHost();
         AuthoritativeSession session = new AuthoritativeSession(host);
@@ -167,6 +174,7 @@ internal static partial class Program
         session.TraceLog = traces.Add;
         using ManualResetEventSlim gate = new(initialState: true);
         Queue<string> dumps = new();
+        bool freezeJoin = false;
         string fromNow = PresentationStream.FromNowCursor.ToString(System.Globalization.CultureInfo.InvariantCulture);
         host.SacsRecorderHandler = args =>
         {
@@ -185,7 +193,8 @@ internal static partial class Program
                     gate.Wait(TimeSpan.FromSeconds(10)); // the slow bridge: one round trip per page
                     return "drivers=7";
                 case "snapshot-driver":
-                    return "lines=1;next=-1\n0|A|7|1|1|2|3|0";
+                    return "lines=1;next=-1" + (freezeJoin ? ";snapshot=" + args[3] + ";cursor=12" : "")
+                        + "\n0|A|7|1|1|2|3|0";
                 default:
                     return null;
             }
@@ -222,13 +231,17 @@ internal static partial class Program
         session.HandleCommandAsync(new ClientCommand.ClaimSim(Guid.NewGuid(), 1, 1uL), CancellationToken.None).GetAwaiter().GetResult();
         session.UpdateInterestLotIndex(index);
         Publish();
+        Assert(SpinWait.SpinUntil(() => !session.FreshTargetGatherRunning, TimeSpan.FromSeconds(5)),
+            "The first targets' background history finishes before establishing the second joiner fixture.");
+        if (broadcast.Count == 0) Publish();
         Assert(broadcast.Count == 1 && partial.Count == 0 && session.HeldJoinerCount == 0,
             "The first join gathers nothing of its own (every target is fresh, broadcast to all): nobody is held.");
         broadcast.Clear();
         traces.Clear();
 
+        freezeJoin = frozen;
+        host.SetActiveSnapshot(index);
         session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 2, "bob"), CancellationToken.None).GetAwaiter().GetResult();
-        session.UpdateInterestLotIndex(index); // the join refreshed the index from this host's empty snapshot
         gate.Reset();
         lock (dumps)
         {
@@ -259,17 +272,24 @@ internal static partial class Program
         }
         Publish();
         Assert(toPlayer.TryGetValue(2, out List<ServerEvent>? bobs) && bobs.Count == 1 && bobs[0] is ServerEvent.SimAnimation history
-                && history.Lines.SequenceEqual(new[] { "0|A|7|1|1|2|3|0", "11|P|7|4|5", "12|R|7|9|6|0|1" }),
+                && history.Lines.SequenceEqual(frozen
+                    ? new[] { "0|A|7|1|1|2|3|0", "13|X|7" }
+                    : new[] { "0|A|7|1|1|2|3|0", "11|P|7|4|5", "12|R|7|9|6|0|1" }),
             "Bob gets his history, then the lines held for him, in order. Got " + string.Join(" / ", bobs?.OfType<ServerEvent.SimAnimation>().SelectMany(a => a.Lines) ?? Array.Empty<string>()));
-        Assert(broadcast.Count == 1 && broadcast[0] is ServerEvent.SimAnimation after && after.Lines.SequenceEqual(new[] { "13|X|7" })
-                && partial.Count == 2 && session.HeldJoinerCount == 0,
-            "Then the stream goes to everyone again.");
+        Assert((frozen
+                ? broadcast.Count == 0 && partial.Count == 3 && partial[2].Except.SequenceEqual(new[] { 2 })
+                    && partial[2].Event is ServerEvent.SimAnimation final && final.Lines.SequenceEqual(new[] { "13|X|7" })
+                : broadcast.Count == 1 && broadcast[0] is ServerEvent.SimAnimation after && after.Lines.SequenceEqual(new[] { "13|X|7" }) && partial.Count == 2)
+                && session.HeldJoinerCount == 0,
+            "The final ready tick reaches the joiner exactly once; established players keep their original stream.");
         Assert(!toPlayer.ContainsKey(1), "Alice gets none of bob's history.");
         Assert(traces.Count == 1, "One history block for bob: " + string.Join(" / ", traces));
         string[] block = traces[0].Split('\n');
         Assert(Regex.IsMatch(block[0], @"^\[join\] player=2 presentation-history utc=\S+ total=\d+\.\d ms outcome=delivered$"), "Header: " + block[0]);
         Assert(block.Any(line => Regex.IsMatch(line, @"^\[join\] player=2 \+0\.0 gather \d+\.\d ms targets=2 drivers=1 pages=1 lines=1$"))
-                && block.Any(line => Regex.IsMatch(line, @"^\[join\] player=2 \+0\.0 hold \d+\.\d ms lines=2 ticks=2$")),
+                && block.Any(line => Regex.IsMatch(line, frozen
+                    ? @"^\[join\] player=2 \+0\.0 hold \d+\.\d ms lines=3 ticks=3$"
+                    : @"^\[join\] player=2 \+0\.0 hold \d+\.\d ms lines=2 ticks=2$")),
             "The block shows the gather and the hold: " + traces[0]);
     }
 }

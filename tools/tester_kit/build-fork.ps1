@@ -25,9 +25,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Kit = $PSScriptRoot
+. (Join-Path $Kit "install-record.ps1")
 $Builder = Join-Path $Kit "fork-builder"
 $Ts3Sha256 = "10b2423e2368e161774462b0ef1960231ad0af298d564a7bb6a6e78c5e880609"
-$BackupSuffix = ".simsonline-backup"
 $PackageName = "SimsOnlineGameplay02Cold.package"
 $Started = Get-Date
 
@@ -174,17 +174,7 @@ if (Test-Path -LiteralPath $RecordPath) {
 }
 foreach ($profileDir in $ProfileDir) {
     $target = Join-Path $profileDir "Mods\Packages\$PackageName"
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-    $how = "added"
-    if (Test-Path -LiteralPath $target) {
-        if ((Sha256 $target) -eq $forkHash) { $how = "kept" }
-        else {
-            if (-not $Record.Contains($target) -and -not (Test-Path -LiteralPath ($target + $BackupSuffix))) { Copy-Item -LiteralPath $target -Destination ($target + $BackupSuffix) }
-            $how = "replaced"
-        }
-    }
-    if ($how -ne "kept") { Copy-Item -LiteralPath $Package -Destination $target -Force }
-    if (-not $Record.Contains($target)) { $Record[$target] = $how }
+    $how = Install-RecoverableFile $Package $target $Record $RecordPath
     $cache = Join-Path $profileDir "scriptCache.package"
     if (Test-Path -LiteralPath $cache) {
         Move-Item -LiteralPath $cache -Destination (Join-Path $profileDir ("scriptCache.simsonline-aside-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".package")) -Force
@@ -192,8 +182,7 @@ foreach ($profileDir in $ProfileDir) {
     Say "profile: $profileDir  Mods\Packages\$PackageName $how; scriptCache.package moved aside"
 }
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-$rows = @($Record.Keys | Sort-Object | ForEach-Object { New-Object PSObject -Property ([ordered]@{ target = $_; how = $Record[$_] }) })
-ConvertTo-Json -InputObject $rows | Set-Content -Path $RecordPath -Encoding UTF8
+Save-InstallRecord $Record $RecordPath
 
 if (-not $KeepWork) { Remove-Item -LiteralPath $WorkDir -Recurse -Force; Say "work folder removed (it held the decompiled game code)" }
 Say "done in $([math]::Round(((Get-Date) - $Started).TotalSeconds))s. Next: join as usual."

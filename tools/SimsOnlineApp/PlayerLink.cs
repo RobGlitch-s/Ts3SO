@@ -55,7 +55,10 @@ public sealed class PlayerLink : IDisposable
         public SimPos? Remote;          // what its owner reported
         public bool AutonomyOff;
         public DateTime LastCommand = DateTime.MinValue;
-        public ulong GreetedLot;        // the lot it was last let into in this game
+        public (string Msg, DateTime Until)? RetryAct;      // an action whose object did not exist here: replayed once the object was made
+        public DateTime DivergeSince = DateTime.MinValue;  // owner and copy have been doing different things since…
+        public bool DivergeLogged;
+        public ulong GreetedLot;       // the lot it was last let into in this game
         public bool GreetedOnLot;       // that greeting happened with the copy already on the lot
         public DateTime LastGreet = DateTime.MinValue;
         public ulong InvitedLot;                            // the lot where a resident here already invited it in
@@ -63,6 +66,9 @@ public sealed class PlayerLink : IDisposable
         public DateTime InvitedAt = DateTime.MinValue;
         public DateTime RemoteBusyAt = DateTime.UtcNow;      // last time its owner reported it doing something
         public DateTime LastFinishCook = DateTime.MinValue;
+        public DateTime LastFollowTrace = DateTime.MinValue;
+        public DateTime HeldUntil = DateTime.MinValue;   // the owner eats its plate; the copy still has to hold its own
+        public DateTime HeldTry = DateTime.MinValue;
         public (string Line, DateTime Until)? PendingSeat;  // the owner is sitting down to eat (plain "sit" = part of it)
         public string? OwnerTable;                          // where the owner eats: table…
         public string OwnerChair = "0";                     // …and chair (0 = not known yet)
@@ -228,6 +234,7 @@ public sealed class PlayerLink : IDisposable
         Trace($"jogo pronto: {Sims.Count} Sims lidos");
         _ = Task.Run(SpeedLoopAsync);
         _ = Task.Run(ClockLoopAsync);
+        _ = Task.Run(WriteActionCatalogAsync);
         SimsReady?.Invoke();
         if (_pendingClaim != null)
         {
@@ -585,6 +592,23 @@ public sealed class PlayerLink : IDisposable
         foreach (string entry in parts.Skip(1))
         {
             string[] f = entry.Split(':');
+            // A teleport of my Sim (the testingcheatsenabled "Teleport Me Here", a genie, a teleporter) ended: its final
+            // position goes out at once (the game runs Terrain.TeleportMeHere, which is no walk on the other games).
+            if (f.Length >= 6 && f[2] == "E" && f[5] == "0" && IsTeleport(f[4]) && ulong.TryParse(f[1], out ulong tpDesc))
+            {
+                bool tpMine;
+                lock (_family) tpMine = _mine.Contains(tpDesc);
+                if (tpMine) await SendTeleportAsync(tpDesc, "interação " + ShortName(f[4]));
+                continue;
+            }
+            // The central record of my Sims' interactions (queued / started / ended, what it was on, how long it ran):
+            // one line each in the trace, to read what happened when two games disagree.
+            if (f.Length >= 8 && ulong.TryParse(f[1], out ulong rec))
+            {
+                bool recMine; lock (_family) recMine = _mine.Contains(rec);
+                if (recMine)
+                    Trace($"[interação] {rec} {(f[2] == "Q" ? "na fila" : f[2] == "S" ? "começou" : f[5] == "1" ? "CANCELADA" : "terminou")}: {ShortName(f[4])} em {f[6]}{(f[2] == "E" ? $" ({f[7]} ms)" : "")}");
+            }
             if (f.Length < 6 || f[2] != "E" || f[5] != "1") continue;
             if (!ulong.TryParse(f[1], out ulong d)) continue;
             bool mine;
@@ -594,6 +618,241 @@ public sealed class PlayerLink : IDisposable
             Trace($"cancelei {ShortName(f[4])} de {d} → avisar os outros jogos");
         }
         if (cancelled.Count > 0) SendRelay(new JsonObject { ["t"] = "life", ["cancel"] = cancelled });
+    }
+
+    // ---- lot reconcile (incremental): instead of re-importing the whole lot (what build/buy mode does, and why it
+    // "fixes" plates and trays), the owner of a Sim sends what is around it while it acts, and the other games move or
+    // create the missing objects (MP_LOT_NEAR → relay "recon" → MP_RECONCILE). Sent after each new action of the Sim
+    // (when the props have appeared), when another game asked ("reconreq": its copy found no equal object), and only
+    // when what is around the Sim changed since the last time.
+    readonly List<(ulong Desc, DateTime Due)> _reconDue = new();
+    readonly Dictionary<ulong, string> _reconLast = new();
+    int _reconSent, _reconApplied, _reconFailed;
+
+    void ScheduleRecon(ulong d, params double[] afterSeconds)
+    {
+        lock (_reconDue)
+            foreach (double s in afterSeconds) _reconDue.Add((d, DateTime.UtcNow.AddSeconds(s)));
+    }
+
+    async Task SyncReconcileAsync()
+    {
+        List<ulong> due = new();
+        lock (_reconDue)
+        {
+            DateTime now = DateTime.UtcNow;
+            foreach (var item in _reconDue) if (item.Due <= now) due.Add(item.Desc);
+            _reconDue.RemoveAll(x => x.Due <= now);
+        }
+        foreach (ulong d in due.Distinct())
+        {
+            if (_lotBusy) continue;
+            bool mine; lock (_family) mine = _mine.Contains(d);
+            if (!mine) continue;
+            (bool ok, string rep) = await _admin!.SendAsync($"MP_LOT_NEAR {d} 5");
+            int bar = rep.IndexOf('|');
+            if (!ok || bar < 0) continue;
+            // The game lists the objects in no fixed order: sorted, so the same surroundings give the same text.
+            string[] entries = rep[(bar + 1)..].Split(';', StringSplitOptions.RemoveEmptyEntries);
+            if (entries.Length == 0) continue;
+            Array.Sort(entries, StringComparer.Ordinal);
+            string body = string.Join(";", entries);
+            lock (_reconLast)
+            {
+                if (_reconLast.TryGetValue(d, out string? last) && last == body) continue;   // nothing changed around it
+                _reconLast[d] = body;
+            }
+            var arr = new JsonArray();
+            foreach (string e in entries) arr.Add(e);
+            SendRelay(new JsonObject { ["t"] = "recon", ["d"] = d.ToString(C), ["entries"] = arr });
+            _reconSent++;
+            Trace($"conciliar lote: {arr.Count} objetos perto de {d} → enviar aos outros jogos");
+        }
+    }
+
+    // Every action class of the game (expansions included) into logs\acoes-catalogo.txt, once per start: what exists,
+    // so what the copies replay by themselves and what they do not can be checked against the [interação] lines.
+    async Task WriteActionCatalogAsync()
+    {
+        try
+        {
+            var all = new List<string>();
+            int offset = 0;
+            for (int page = 0; page < 200; page++)
+            {
+                (bool ok, string rep) = await _admin!.SendAsync($"MP_ACTION_CATALOG {offset}");
+                int bar = rep.IndexOf('|');
+                if (!ok || bar < 0) break;
+                all.AddRange(rep[(bar + 1)..].Split(';', StringSplitOptions.RemoveEmptyEntries));
+                int ni = rep.IndexOf("next=", StringComparison.Ordinal);
+                if (ni < 0 || !int.TryParse(rep[(ni + 5)..bar], out int next) || next <= offset) break;
+                offset = next;
+                if (rep.Contains($"total={offset};")) break;
+            }
+            var sb = new System.Text.StringBuilder();
+            foreach (string n in all)
+            {
+                string kind = IsResponse(n) ? "reação/resposta" : IsRouting(n) ? "rota" : IsVehicleRide(n) ? "veículo" : IsMeal(n) ? "refeição" : "ação";
+                sb.Append(kind).Append('\t').Append(n).Append('\n');
+            }
+            File.WriteAllText(Path.Combine(AppPaths.LogsDir, "acoes-catalogo.txt"), sb.ToString());
+            Trace($"catálogo de ações: {all.Count} tipos gravados em acoes-catalogo.txt");
+        }
+        catch (Exception e) { Trace("catálogo de ações: " + e.Message); }
+    }
+
+    // Services (police, maid, pizza ...): a worker that arrives on a household lot here is told to the other games, which
+    // make the same request to their own service so a copy of the worker comes too.
+    long _svcSeq = -1;
+
+    async Task SyncServicesAsync()
+    {
+        (bool ok, string rep) = await _admin!.SendAsync($"MP_SVC_JOURNAL {Math.Max(_svcSeq, 0)}");
+        int bar = rep.IndexOf('|');
+        if (!ok || bar < 0 || !rep.StartsWith("seq=")) return;
+        long seq = long.TryParse(rep[4..rep.IndexOf('|')], out long sv) ? sv : 0;
+        bool first = _svcSeq < 0;
+        _svcSeq = seq;
+        if (first) return;   // what was there before this game was connected is not news
+        foreach (string e in rep[(bar + 1)..].Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string[] f = e.Split(',');
+            if (f.Length < 3) continue;
+            SendRelay(new JsonObject { ["t"] = "svc", ["type"] = f[1], ["lot"] = f[2] });
+            Trace($"serviço {f[1]} chegou ao lote {f[2]} aqui → avisar os outros jogos");
+        }
+    }
+
+    async Task ApplyServiceAsync(JsonObject msg)
+    {
+        string type = msg["type"]?.GetValue<string>() ?? "", lot = msg["lot"]?.GetValue<string>() ?? "";
+        if (type.Length == 0 || lot.Length == 0 || _lotBusy) return;
+        (bool ok, string rep) = await _admin!.SendAsync($"MP_SERVICE_REQUEST {type} {lot}");
+        Trace($"serviço {type} no lote {lot} (de outro jogo) → {(ok ? rep : "FALHOU " + rep)}");
+    }
+
+    // Inventory of my Sims, live: MP_INV_GET each second; when it changed, the other games match their copy (MP_INV_SET).
+    readonly Dictionary<ulong, string> _invLast = new();
+
+    async Task SyncInventoryAsync()
+    {
+        List<ulong> mineIds;
+        lock (_family) mineIds = _mine.ToList();
+        foreach (ulong d in mineIds)
+        {
+            (bool ok, string rep) = await _admin!.SendAsync($"MP_INV_GET {d}");
+            int bar = rep.IndexOf('|');
+            if (!ok || bar < 0 || rep.StartsWith("n=-1")) continue;
+            string body = rep[(bar + 1)..];
+            if (_invLast.TryGetValue(d, out string? last) && last == body) continue;
+            bool first = !_invLast.ContainsKey(d);
+            _invLast[d] = body;
+            if (first && body.Length == 0) continue;   // nothing to say about an empty inventory at the start
+            SendRelay(new JsonObject { ["t"] = "inv", ["d"] = d.ToString(C), ["g"] = body });
+            Trace($"inventário de {d} mudou → avisar os outros jogos ({rep[..bar]})");
+        }
+    }
+
+    async Task ApplyInventoryAsync(JsonObject msg)
+    {
+        if (_lotBusy || !ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong d)) return;
+        string g = msg["g"]?.GetValue<string>() ?? "";
+        (bool ok, string rep) = await _admin!.SendAsync($"MP_INV_SET {d} {g}");
+        Trace($"inventário de {d} (de outro jogo) → {(ok ? rep : "FALHOU " + rep)}");
+    }
+
+    async Task ApplyReconcileAsync(JsonObject msg)
+    {
+        if (_lotBusy || msg["entries"] is not JsonArray arr) return;
+        // A copy that is cooking or eating here is left alone: the objects it uses (tray, processor, plate) are its own
+        // and moving them stops the preparation. The owner sends them again later.
+        bool cooking;
+        lock (_local) cooking = _local.Values.Any(p => p.Present && _puppets.ContainsKey(p.Desc) &&
+            (p.Running.Contains("Prepare") || p.Running.Contains("Cook") || p.Running.Contains("FoodTray") || p.Running.Contains("Eat") || p.Running.Contains("Serve")));
+        if (cooking) { lock (_reconLast) _reconLast.Remove(ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong od) ? od : 0); return; }
+        int moved = 0, cloned = 0, already = 0, skipped = 0, failed = 0;
+        foreach (JsonNode? n in arr)
+        {
+            string e = n?.GetValue<string>() ?? "";
+            if (e.Length == 0) continue;
+            (bool ok, string rep) = await _admin!.SendAsync("MP_RECONCILE " + e);
+            if (!ok) failed++;
+            else if (rep.Contains("done=moved")) moved++;
+            else if (rep.Contains("done=cloned")) cloned++;
+            else if (rep.Contains("done=already")) already++;
+            else if (rep.Contains("done=skipped")) skipped++;
+            else failed++;
+        }
+        _reconApplied += moved + cloned; _reconFailed += failed;
+        if ((moved + cloned) > 0 && ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong rd2))
+        {
+            Puppet? rp; lock (_puppets) _puppets.TryGetValue(rd2, out rp);
+            if (rp?.RetryAct is { } retry)
+            {
+                rp.RetryAct = null;
+                if (DateTime.UtcNow <= retry.Until && JsonNode.Parse(retry.Msg) is JsonObject act)
+                {
+                    Trace($"conciliar lote: o objeto que faltava agora existe → repetir a ação de {rd2}");
+                    await HandleRelayAsync(act);
+                }
+            }
+        }
+        if (moved + cloned + failed > 0)
+            Trace($"conciliar lote (de {msg["d"]}): {moved} movidos, {cloned} criados, {already} já iguais, {skipped} ignorados, {failed} falharam");
+    }
+
+    // ---- teleport (testingcheatsenabled "Teleport Me Here", genie, teleporter). In the game it is the interaction
+    // Terrain.TeleportMeHere: Run() calls Terrain.Teleport(actor, destination…), which moves the Sim in one step, not a route.
+    // The other games used to get a "go" with the clicked point and WALKED the copy there (or left it where it was when
+    // the point was near), then the position stream corrected it late. Now the owner says "tp" with the final position and
+    // the copy is moved there at once; a jump of more than TeleportJumpMeters between two readings counts as one too.
+    const double TeleportJumpMeters = 20;
+    readonly Dictionary<ulong, DateTime> _tpSentAt = new();
+    readonly Dictionary<ulong, (double X, double Z)> _prevOwnPos = new();
+
+    static bool IsTeleport(string interaction) =>
+        interaction.Contains("TeleportMeHere") || interaction.Contains("TeleporterTeleportMe") || interaction.Contains("WaitBeforeTeleport");
+
+    async Task SendTeleportAsync(ulong d, string why)
+    {
+        (bool ok, string rep) = await _admin!.SendAsync($"MP_STATUS {d}");
+        string[] f = rep.Split(':');
+        if (!ok || f.Length < 7 ||
+            !double.TryParse(f[2], System.Globalization.NumberStyles.Float, C, out double x) ||
+            !double.TryParse(f[3], System.Globalization.NumberStyles.Float, C, out double y) ||
+            !double.TryParse(f[4], System.Globalization.NumberStyles.Float, C, out double z)) { Trace($"teleporte de {d}: não consegui ler a posição ({rep})"); return; }
+        lock (_local) if (_local.TryGetValue(d, out SimPos? p)) { p.X = x; p.Y = y; p.Z = z; }
+        SendTeleport(d, x, y, z, f[6], why);
+    }
+
+    void SendTeleport(ulong d, double x, double y, double z, string lot, string why)
+    {
+        lock (_tpSentAt)
+        {
+            if (_tpSentAt.TryGetValue(d, out DateTime at) && (DateTime.UtcNow - at).TotalSeconds < 2) return;   // already told
+            _tpSentAt[d] = DateTime.UtcNow;
+        }
+        Trace(string.Format(C, "teleporte de {0} ({1}) → {2:F1},{3:F1},{4:F1}: avisar os outros jogos", d, why, x, y, z));
+        SendRelay(new JsonObject { ["t"] = "tp", ["d"] = d.ToString(C), ["x"] = x, ["y"] = y, ["z"] = z, ["lot"] = lot });
+    }
+
+    async Task ApplyTeleportAsync(JsonObject msg)
+    {
+        if (!ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong d)) return;
+        Puppet? pup;
+        lock (_puppets) _puppets.TryGetValue(d, out pup);
+        SimPos? local;
+        lock (_local) _local.TryGetValue(d, out local);
+        if (pup == null || local == null || !local.Present) { Trace($"teleporte de {d} ignorado: não é Sim de outro jogador no mundo deste jogo"); return; }
+        double x = msg["x"]!.GetValue<double>(), y = msg["y"]!.GetValue<double>(), z = msg["z"]!.GetValue<double>();
+        // What the copy was walking to (a replayed "go") is dropped first, so nothing pulls it back.
+        await _admin!.SendAsync($"MP_CLEAR {local.LocalId}");
+        (bool ok, string why) = await _admin.SendAsync(string.Format(C, "MP_SET_POSITION {0} {1} {2} {3}", local.LocalId, x, y, z));
+        if (pup.Remote != null) { pup.Remote.X = x; pup.Remote.Y = y; pup.Remote.Z = z; }
+        pup.LastCommand = DateTime.UtcNow;
+        pup.RemoteBusyAt = DateTime.UtcNow;
+        pup.MarkAt = DateTime.UtcNow; pup.MarkX = x; pup.MarkZ = z;
+        Trace(string.Format(C, "teleporte de {0} → copiar em {1:F1},{2:F1},{3:F1}: {4}", d, x, y, z, ok ? "ok" : "FALHOU " + why));
     }
 
     // ---------------------------------------------------------------- Needs online (live)
@@ -869,17 +1128,48 @@ public sealed class PlayerLink : IDisposable
             int comma = item.IndexOf(',');
             if (comma < 0 || !long.TryParse(item[..comma], out long seq) || seq <= _dragSeen) continue;
             _dragSeen = seq;
-            SendRelay(new JsonObject { ["t"] = "drag", ["e"] = item[(comma + 1)..] });
+            string entry = PackDragDesign(item[(comma + 1)..], out int designBytes);
+            SendRelay(new JsonObject { ["t"] = "drag", ["e"] = entry });
             _dragSentCount++;
-            Trace($"objeto arrastado aqui (nº {seq}) → enviado aos outros jogos");
+            string kind = entry.Split(',').ElementAtOrDefault(4) switch { "0" => "novo", "1" => "movido", "2" => "apagado", "3" => "recolorido", _ => "?" };
+            Trace($"objeto arrastado aqui (nº {seq}, {kind}{(designBytes > 0 ? $", com cores: {designBytes} bytes" : "")}) → enviado aos outros jogos");
         }
         _dragSeen = Math.Max(_dragSeen, top);
+    }
+
+    // The colours and patterns of an object (its "design preset", XML) ride in field 22 of a drag entry. They are several KB
+    // of hex: compressed between the apps ("z" + base64 of gzip), and put into the game in pieces that fit a bridge frame
+    // (MP_DRAG_STAGE, then "@" in the entry).
+    static string PackDragDesign(string entry, out int designBytes)
+    {
+        designBytes = 0;
+        string[] f = entry.Split(',');
+        if (f.Length < 23 || f[22].Length < 2 || f[22] == "-" || f[22][0] == 'z') return entry;
+        try
+        {
+            designBytes = f[22].Length / 2;
+            f[22] = "z" + PackRecipe(f[22]);
+        }
+        catch { f[22] = "-"; designBytes = 0; }
+        return string.Join(",", f);
     }
 
     async Task ApplyDragAsync(JsonObject msg)
     {
         string entry = msg["e"]?.GetValue<string>() ?? "";
         if (entry.Length == 0) return;
+        string[] f = entry.Split(',');
+        if (f.Length >= 23 && f[22].Length > 1 && f[22][0] == 'z')
+        {
+            string hex;
+            try { hex = UnpackRecipe(f[22][1..]); } catch { hex = ""; }
+            bool staged = hex.Length > 0;
+            if (staged) (staged, _) = await _admin!.SendAsync("MP_DRAG_STAGE clear");
+            for (int o = 0; staged && o < hex.Length; o += OutfitPiece)
+                (staged, _) = await _admin!.SendAsync($"MP_DRAG_STAGE {hex.Substring(o, Math.Min(OutfitPiece, hex.Length - o))}");
+            f[22] = staged ? "@" : "-";
+            entry = string.Join(",", f);
+        }
         (bool ok, string rep) = await _admin!.SendAsync("MP_DRAG_APPLY " + entry);
         if (!ok) { _dragFailedCount++; Trace("objeto arrastado por outro jogador: FALHOU ao aplicar: " + rep); return; }
         if (rep.Contains("cloned")) _dragClonedCount++; else if (rep.Contains("moved")) _dragAppliedCount++;
@@ -947,9 +1237,10 @@ public sealed class PlayerLink : IDisposable
             try { await SyncDragsAsync(); } catch (Exception e) { Trace("erro ao ler objetos arrastados: " + e); }
             try { await SyncWorldAsync(); } catch (Exception e) { Trace("erro ao sincronizar habilidades/clima/ladrão: " + e); }
             try { await CorrectPuppetsAsync(); } catch (Exception e) { Trace("erro ao corrigir os outros Sims: " + e); }
+            try { await SyncReconcileAsync(); } catch (Exception e) { Trace("erro ao conciliar o lote: " + e); }
             if (++round % 4 == 0)
                 try { await FollowSelectionAsync(); } catch (Exception e) { Trace("erro ao ler o Sim selecionado: " + e); }
-            try { await Task.Delay(200, _cts.Token); } catch { return; }
+            try { await Task.Delay(60, _cts.Token); } catch { return; }   // was 200: less wait between rounds
         }
     }
 
@@ -962,6 +1253,8 @@ public sealed class PlayerLink : IDisposable
             // The part that makes the other games react (read my Sims, send what they do, move the copies) runs in its
             // own fast loop (FastLoopAsync); this slower one holds the rest, so a round of ten admin calls no longer
             // sits between my click and the other game seeing it.
+            try { await SyncServicesAsync(); } catch (Exception e) { Trace("erro ao sincronizar serviços: " + e); }
+            try { await SyncInventoryAsync(); } catch (Exception e) { Trace("erro ao sincronizar o inventário: " + e); }
             try { await SyncDevicesAsync(); } catch (Exception e) { Trace("erro ao ler os aparelhos: " + e); }
             try { await SyncFiresAsync(); } catch (Exception e) { Trace("erro ao ler o fogo: " + e); }
             try { await SyncRelationshipsAsync(); } catch (Exception e) { Trace("erro ao ler relacionamentos: " + e); }
@@ -970,7 +1263,7 @@ public sealed class PlayerLink : IDisposable
             try { await SyncFundsAsync(); } catch (Exception e) { Trace("erro ao sincronizar o dinheiro: " + e); }
             try { await SyncPregnancyAsync(); } catch (Exception e) { Trace("erro ao sincronizar a gravidez: " + e); }
             try { await SyncNewbornsAsync(); } catch (Exception e) { Trace("erro ao sincronizar o recém-nascido: " + e); }
-            try { await Task.Delay(1000, _cts.Token); } catch { return; }
+            try { await Task.Delay(500, _cts.Token); } catch { return; }   // was 1000
         }
     }
 
@@ -1051,6 +1344,7 @@ public sealed class PlayerLink : IDisposable
                     // A conversation is sent once it has really started: then its game has picked how it goes
                     // (accepted or not, which animation) and the other games play that same one.
                     bool socialNotStarted = p.Social.Length > 0 && p.SocialEffect < 0;
+                    if (isNew && p.TargetId != 0) ScheduleRecon(d, 1.2, 4, 9);   // props appear a moment after the action starts
                     if (isNew && p.TargetId != 0 && !IsResponse(p.Running) && !socialNotStarted)
                     {
                         // A pick on an object or another Sim (a conversation, use the fridge…): the other games
@@ -1081,6 +1375,11 @@ public sealed class PlayerLink : IDisposable
                             ["t"] = "go", ["d"] = d.ToString(C), ["x"] = p.Tx, ["y"] = p.Ty, ["z"] = p.Tz, ["act"] = p.Running,
                         });
                     }
+                    // A jump no walk or car can make between two readings is a teleport that no interaction showed.
+                    if (_prevOwnPos.TryGetValue(d, out var prev) && !IsVehicleRide(p.Running) &&
+                        Math.Sqrt(Math.Pow(p.X - prev.X, 2) + Math.Pow(p.Z - prev.Z, 2)) > TeleportJumpMeters)
+                        SendTeleport(d, p.X, p.Y, p.Z, p.Lot.ToString(C), "salto de posição");
+                    _prevOwnPos[d] = (p.X, p.Z);
                     sims.Add(new JsonObject
                     {
                         ["d"] = d.ToString(C), ["x"] = p.X, ["y"] = p.Y, ["z"] = p.Z, ["run"] = p.Running, ["lot"] = p.Lot.ToString(C),
@@ -1114,6 +1413,23 @@ public sealed class PlayerLink : IDisposable
             SimPos? local;
             lock (_local) _local.TryGetValue(pup.Desc, out local);
             if (local == null || !local.Present || pup.Remote == null) continue;
+
+            // Divergence log: the owner's Sim and its copy do different actions for 8 s (not walking, not a reaction):
+            // written once per episode, with both names, to find where the replay failed.
+            {
+                string ro = pup.Remote.Running, lo = local.Running;
+                bool differs = ShortName(ro) != ShortName(lo) && !IsRouting(ro) && !IsRouting(lo) && !IsResponse(ro) && !IsResponse(lo);
+                if (!differs) { pup.DivergeSince = DateTime.MinValue; pup.DivergeLogged = false; }
+                else
+                {
+                    if (pup.DivergeSince == DateTime.MinValue) pup.DivergeSince = DateTime.UtcNow;
+                    if (!pup.DivergeLogged && (DateTime.UtcNow - pup.DivergeSince).TotalSeconds >= 8)
+                    {
+                        pup.DivergeLogged = true;
+                        Trace($"[divergência] {pup.Desc}: o dono faz \"{ShortName(ro)}\" e a cópia \"{(lo.Length == 0 ? "nada" : ShortName(lo))}\" há 8 s");
+                    }
+                }
+            }
 
             // In its owner's game this Sim is on that lot (let in there): let it in here too, or the house keeps it
             // outside as an uninvited visitor.
@@ -1163,6 +1479,21 @@ public sealed class PlayerLink : IDisposable
                 pup.LastFinishCook = DateTime.UtcNow;
                 (bool fOk, string fWhy) = await _admin!.SendAsync($"MP_FINISHCOOK {local.LocalId}");
                 Trace($"corrigir {pup.Desc}: a comida do dono ficou pronta, terminar a da cópia já → {(fOk ? fWhy : "FALHOU " + fWhy)}");
+            }
+
+            if (pup.HeldUntil != DateTime.MinValue)
+            {
+                if (DateTime.UtcNow > pup.HeldUntil) pup.HeldUntil = DateTime.MinValue;
+                else if ((DateTime.UtcNow - pup.HeldTry).TotalSeconds >= 1.5)
+                {
+                    pup.HeldTry = DateTime.UtcNow;
+                    (bool hOk, string hWhy) = await _admin!.SendAsync($"MP_EAT_HELD {local.LocalId}");
+                    if (hOk && hWhy.Contains("eat=1"))
+                    {
+                        pup.HeldUntil = DateTime.MinValue;
+                        Trace($"corrigir {pup.Desc}: a cópia pegou o prato → comer o que tem na mão: {hWhy}");
+                    }
+                }
             }
 
             if (pup.PendingSeat is { } seat && DateTime.UtcNow > seat.Until) pup.PendingSeat = null;
@@ -1217,6 +1548,29 @@ public sealed class PlayerLink : IDisposable
             }
 
             double dist = Math.Sqrt(Math.Pow(local.X - pup.Remote.X, 2) + Math.Pow(local.Z - pup.Remote.Z, 2));
+            // The owner is riding in a car: the copy has no route to follow (the ride has no destination point), so it
+            // glides along the owner's reported position in small steps, every cycle, instead of waiting until it is
+            // 12 m behind and jumping there in one teleport.
+            if (IsVehicleRide(pup.Remote.Running))
+            {
+                if (dist > 1.5)
+                {
+                    // Half of the way each cycle (all of it when far): a car report that jumps 80 m becomes a glide.
+                    double k = dist > 150 ? 1.0 : 0.6;
+                    (bool fOk, string fWhy) = await _admin!.SendAsync(string.Format(C, "MP_SET_POSITION {0} {1} {2} {3}",
+                        local.LocalId, local.X + (pup.Remote.X - local.X) * k, local.Y + (pup.Remote.Y - local.Y) * k,
+                        local.Z + (pup.Remote.Z - local.Z) * k));
+                    if (!fOk && (DateTime.UtcNow - pup.LastFollowTrace).TotalSeconds >= 5)
+                    {
+                        pup.LastFollowTrace = DateTime.UtcNow;
+                        Trace($"corrigir {pup.Desc}: seguir o carro do dono: FALHOU {fWhy}");
+                    }
+                }
+                pup.MarkAt = DateTime.UtcNow;
+                pup.MarkX = local.X;
+                pup.MarkZ = local.Z;
+                continue;
+            }
             if ((DateTime.UtcNow - pup.LastCommand).TotalSeconds < 3) continue;
 
             // Its owner's Sim stopped (the player cancelled it) and stands idle there, while the copy here still
@@ -1627,7 +1981,9 @@ public sealed class PlayerLink : IDisposable
         interaction.Contains("InteractionB") || interaction.Contains("+Reaction") || interaction.Contains("ReactionInteraction");
 
     static bool IsVehicleRide(string interaction) =>
-        interaction.Contains("Vehicles.") || interaction.Contains("GoHereWith") || interaction.Contains("MeetUpAtPoint");
+        interaction.Contains("Vehicles.") || interaction.Contains("GoHereWith") || interaction.Contains("MeetUpAtPoint") ||
+        interaction.Contains("Carpool") || interaction.Contains("GetInCar") || interaction.Contains("GoHome") ||
+        interaction.Contains("GoToWork") || interaction.Contains("Taxi") || interaction.Contains("DriveTo");
 
     static bool IsRouting(string interaction) =>
         interaction.Contains("GoHere") || interaction.Contains("GoHome") || interaction.Contains("GoToLot") ||
@@ -1888,6 +2244,25 @@ public sealed class PlayerLink : IDisposable
             case "life":
                 if (msg["cancel"] is JsonArray lifeCancel) await ApplyCancelAsync(lifeCancel);
                 break;
+            case "tp":
+                await ApplyTeleportAsync(msg);
+                break;
+            case "recon":
+                await ApplyReconcileAsync(msg);
+                break;
+            case "inv":
+                await ApplyInventoryAsync(msg);
+                break;
+            case "svc":
+                await ApplyServiceAsync(msg);
+                break;
+            case "reconreq":
+                if (ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong rd))
+                {
+                    bool rMine; lock (_family) rMine = _mine.Contains(rd);
+                    if (rMine) { lock (_reconLast) _reconLast.Remove(rd); ScheduleRecon(rd, 0, 1.5); }
+                }
+                break;
             case "drag":
                 await ApplyDragAsync(msg);
                 break;
@@ -1999,6 +2374,11 @@ public sealed class PlayerLink : IDisposable
                 SimPos? local;
                 lock (_local) _local.TryGetValue(d, out local);
                 string act = msg["act"]?.GetValue<string>() ?? "";
+                if (IsTeleport(act))
+                {
+                    Trace($"go {d} ({ShortName(act)}) ignorado: é teleporte, a posição final chega em \"tp\"");
+                    break;
+                }
                 if (pup == null || local == null || !local.Present)
                 {
                     Trace($"go {d} ({act}) ignorado: {(pup == null ? "não é Sim de outro jogador aqui" : "o Sim não está no mundo deste jogo")}");
@@ -2079,7 +2459,8 @@ public sealed class PlayerLink : IDisposable
                 lock (_local) _local.TryGetValue(d, out local);
                 if (pup == null || local == null || !local.Present)
                 {
-                    Trace($"act {d} ({run}) ignorado: {(pup == null ? "não é Sim de outro jogador aqui" : "o Sim não está no mundo deste jogo")}");
+                    // Nothing here is read or synced until this app has taken a family (the loops start at the claim).
+                    Trace($"act {d} ({run}) ignorado: {(pup == null ? "não é Sim de outro jogador aqui" : !_syncStarted ? "este app ainda não assumiu uma família (clique em Assumir família)" : "o Sim não está no mundo deste jogo")}");
                     break;
                 }
                 // A social: started straight from its action key (this game's menu for a Sim of another household
@@ -2159,6 +2540,31 @@ public sealed class PlayerLink : IDisposable
                         Dash(msg["name"]?.GetValue<string>()), Dash(msg["path"]?.GetValue<string>()));
                 (bool ok, string why) = await _admin!.SendAsync(line);
                 Trace($"act {d}: {run} em {tgt} → {(ok ? "ok" : "FALHOU " + why)}");
+                // The owner eats its plate ("EatHeldFood") but this copy does not offer that on the target (it holds
+                // another plate, or none): eat what it holds; failing that, pick the plate up and eat it ("Eat").
+                if (!ok && social.Length == 0 && run.Contains("EatHeldFood") && why.Contains("No matching interaction") &&
+                    pup != null && IsEatingNow(local.Running))
+                {
+                    // The copy is still walking to / picking up its plate (slower than the owner, who already eats):
+                    // keep trying to make it eat what it holds as soon as it holds it.
+                    pup.HeldUntil = DateTime.UtcNow.AddSeconds(25);
+                    Trace($"act {d}: a cópia ainda está pegando o prato → comer assim que estiver na mão");
+                }
+                else if (!ok && social.Length == 0 && run.Contains("EatHeldFood") && why.Contains("No matching interaction") &&
+                    !IsEatingNow(local.Running))
+                {
+                    (bool hOk0, string hWhy0) = await _admin!.SendAsync($"MP_EAT_HELD {local.LocalId}");
+                    Trace($"act {d}: a cópia não tem esse prato → comer o que tem na mão: {(hOk0 ? hWhy0 : "FALHOU " + hWhy0)}");
+                    if (hOk0 && hWhy0.Contains("eat=1")) ok = true;
+                    else
+                    {
+                        string dishId = pup != null && pup.MyDish != null ? pup.MyDish : tgt;
+                        (bool eOk0, string eWhy0) = await _admin!.SendAsync(string.Format(C, "QUEUE_INTERACTION {0} {1} {2} 0 0 0 0 - - - -",
+                            local.LocalId, AdminClient.Hex("Sims3.Gameplay.Objects.CookingObjects.Eat+Definition"), dishId));
+                        Trace($"act {d}: pegar e comer o prato {dishId}: {(eOk0 ? "ok" : "FALHOU " + eWhy0)}");
+                        if (eOk0) ok = true;
+                    }
+                }
                 // An object made during play in the owner's game (the dish, the cutting board…) has another id here:
                 // use this game's object of the same type at that spot (the copy's own dish), with the same quality.
                 string ttype = msg["ttype"]?.GetValue<string>() ?? "";
@@ -2191,6 +2597,13 @@ public sealed class PlayerLink : IDisposable
                             Dash(msg["name"]?.GetValue<string>()), Dash(msg["path"]?.GetValue<string>()));
                         (ok, why) = await _admin!.SendAsync(line2);
                         Trace($"act {d}: {ShortName(run)} no objeto equivalente daqui {twin} → {(ok ? "ok" : "FALHOU " + why)}");
+                        // The copy sits holding its own plate: eat THAT one (the "equivalent" object is not what it holds).
+                        if (!ok && run.Contains("EatHeldFood"))
+                        {
+                            (bool hOk, string hWhy) = await _admin!.SendAsync($"MP_EAT_HELD {local.LocalId}");
+                            Trace($"act {d}: a cópia come o prato que tem na mão → {(hOk ? hWhy : "FALHOU " + hWhy)}");
+                            if (hOk && hWhy.Contains("eat=1")) ok = true;
+                        }
                         // The owner eats from its plate; the copy has not picked its own up (it is still on the
                         // counter): "Eat" on the copy's plate, so it takes it, sits down and eats too.
                         if (!ok && (run.Contains("EatHeldFood") || run.Contains("ForEating")) && !local.Running.Contains("Eat") &&
@@ -2206,6 +2619,20 @@ public sealed class PlayerLink : IDisposable
                     else
                     {
                         Trace($"act {d}: nenhum objeto equivalente aqui ainda (a cópia segue com o dela)");
+                        if (run.Contains("EatHeldFood"))
+                        {
+                            (bool hOk2, string hWhy2) = await _admin!.SendAsync($"MP_EAT_HELD {local.LocalId}");
+                            Trace($"act {d}: a cópia come o prato que tem na mão → {(hOk2 ? hWhy2 : "FALHOU " + hWhy2)}");
+                        }
+                        // Ask the owner's game for what is around its Sim now: the missing plate/tray/object is sent and made here.
+                        SendRelay(new JsonObject { ["t"] = "reconreq", ["d"] = d.ToString(C) });
+                        // …and do this action again as soon as that object (a pot, a bowl, a plate) exists here.
+                        if (pup != null && !msg.ContainsKey("retried"))
+                        {
+                            var again = (JsonObject)msg.DeepClone();
+                            again["retried"] = true;
+                            pup.RetryAct = (again.ToJsonString(), DateTime.UtcNow.AddSeconds(10));
+                        }
                         int tq = msg["tq"]?.GetValue<int>() ?? -1;
                         if (tq >= 0)
                         {

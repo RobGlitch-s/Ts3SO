@@ -7,14 +7,14 @@ The release workflow is tag-triggered and creates a draft rather than publishing
 1. Build the client and the .NET test project with the .NET 8 SDK.
 2. Run the custom .NET test runner with `--filter all`.
 3. Publish the dedicated server for `win-x64` and `linux-x64`, and the client for `win-x64`, using `--self-contained false`.
-4. Package the selected outputs with `LICENSE` and `README.md`.
+4. Test and build the Windows Rust headless server and player launcher. Package the launcher at the root of the full Windows ZIP, alongside the controller directories. The headless server also has a standalone ZIP.
 5. Generate `SHA256SUMS.txt` and create a GitHub draft release with generated release notes.
 
 The exact workflow is `.github/workflows/release.yml`. The repository does not enforce a SemVer parser for tag names: the trigger is the `v*` pattern. Do not claim that a tag is a compatible release merely because it matches the trigger.
 
 ## What the tag does not build
 
-The workflow builds managed server/client products. It does not build the legacy game mod or SimLink native sidecar, and it does not run an in-game acceptance test. Those need their own checks. The published managed artifacts are framework-dependent; consumers need the matching .NET runtime installed.
+The legacy game mod, SimLink native sidecar, and in-game acceptance have separate build and verification steps. The published managed artifacts are framework-dependent; consumers need the matching .NET runtime installed.
 
 ## Release evidence
 

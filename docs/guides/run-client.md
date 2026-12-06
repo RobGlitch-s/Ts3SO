@@ -49,6 +49,35 @@ Record the last confirmed stage: local host ready (when used), transport connect
 player joined, baseline received, and mirror applied. For logs, capture both sides
 around the same join attempt. The server may reject a join or command even when transport succeeds.
 
+### Hold client2 between a downloaded checkpoint and gameplay Join
+
+For a cold client2 checkpoint replay experiment, prebuild the updated client controller or install a build slot containing it. Use a running server and a stopped client2. The hold begins after the game loads the downloaded save and opens its local admin listener. It expires after 120 seconds by default. `--client2-checkpoint-gate-timeout-s` accepts 1–600 seconds.
+
+```powershell
+$env:SIMSONLINE_WORLD_FROM_SERVER = '1'
+$gate = Join-Path (Resolve-Path '.omo/run') ('c2-checkpoint-' + [guid]::NewGuid().ToString('N'))
+python scripts/stackctl.py launch-client2 --client2-checkpoint-gate-dir $gate
+if ($LASTEXITCODE) { throw 'client2 launch failed' }
+$limit = [DateTime]::UtcNow.AddMinutes(10)
+while (!(Test-Path -LiteralPath "$gate/held.json")) {
+    if ([DateTime]::UtcNow -ge $limit) { throw 'No checkpoint receipt within 10 minutes. Inspect .omo/run/client2.log and client2.log.err.' }
+    Start-Sleep -Milliseconds 250
+}
+$held = Get-Content -Raw -LiteralPath "$gate/held.json" | ConvertFrom-Json
+$held | Format-List
+$c2 = if ($env:SIMSONLINE_CLIENT2_BRIDGECTL) { $env:SIMSONLINE_CLIENT2_BRIDGECTL } else { '127.0.0.1:34031' }
+python scripts/bridgectl.py --endpoint $c2 --json DIAG_STATE
+```
+
+Use a new directory name with an existing parent for each run. The receipt identifies the controller and game PIDs, player, checkpoint folder, original RequestWorld command, UTC hold time and token. On Linux/Wine, set `SIMSONLINE_CLIENT_SAVES_DIR` to client2's isolated Saves directory. For a departure replay check, resolve the candidate on the held client using `DIAG_RESOLVE <objectId>`, induce the departure on the server and capture its event on the already joined client. Then release this exact checkpoint.
+
+```powershell
+python scripts/stackctl.py release-client2-checkpoint --client2-checkpoint-gate-dir $gate --gate-token $held.token
+if ($LASTEXITCODE) { throw 'The checkpoint release request failed' }
+```
+
+The controller writes its final disposition to `outcome.json`. A timeout, cancellation or native game exit ends startup before gameplay Join. After a release, verify `session_joined` and baseline receipt in `.omo/run/client2.log`, then repeat the candidate probe on client2. `boot-client2` accepts the same gate options and waits for the released receipt and ordinary readiness. Run the release from a second shell when using that verb.
+
 ## Multiple clients
 
 Assign distinct player IDs and isolated game processes/profiles. Use `stackctl boot-client2` or `boot-client3` rather than launching a second controller with copied state files. Check each role's player identity and bridge endpoint. A two-client test is only valid if both joins are visible on the same intended server.

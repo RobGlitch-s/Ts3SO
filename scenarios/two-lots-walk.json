@@ -32,5 +32,5 @@
     "nonotice:2:Can't do",
     "drivers"
   ],
-  "expect": "known-failing: GoToLot drives: the server's Pablo gets in a vehicle (GetInVehicleRouteAction, SittingInVehicle.Idle) and moves at 15 to 26 m/s, and the client's copy jumps up to 145 m in half a second by 'mirror posture snap' during the drive (run 20261021-222834, scenarios.py explain two-lots-walk, 2026-10-21) Tickets: (vehicle presentation), ."
+  "expect": "known-failing: GoToLot drives and the client's copy still jumps on the vehicle machine f974c01809e2e249:577793763 (SittingInVehicle) after closed (20261206-055605: 20 events on client 1, up to 5.30 m and 61 deg; client 2 11.5 m jumps and movement reversed 6 times). Tickets: (vehicle jumps), ."
 }

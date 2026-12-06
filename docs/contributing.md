@@ -16,6 +16,12 @@ and present the host's results.
 - Do not include game binaries, saves, packages, decompiled game source, credentials, or personal
   machine paths.
 
+## Writing documentation pages
+
+Open each page with one or two plain sentences that say what the page covers. The site build uses
+that first paragraph as the page's description in search results and link previews. To word the
+description differently from the opening paragraph, set `description:` in the page's front matter.
+
 Run the relevant checks from the [testing guide](testing.md). In a pull request, summarize the
 change, note any known limitations, and include the commands and results for checks you ran.
 

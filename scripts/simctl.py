@@ -90,6 +90,7 @@ _COMMAND_FIELDS = {
     "SetGameSpeed": "speed:enum", "SetWorldTime": "time:WorldTime",
     "RequestSnapshot": "sinceTick:int?", "SetClientRole": "role:enum", "SaveGame": "saveName:str",
     "AckSnapshot": "tick:int", "SubmitLotExport": "bundle:LotExportBundle clientLastReconciledVersion:int",
+    "RequestEntityBaseline": "entityObjectId:int",
 }
 _EVENT_FIELDS = {
     "SessionJoined": "playerId:int displayName:str notice:str? capabilities:str[]?",
@@ -456,6 +457,8 @@ class Conn:
             t = msg.get("$type")
             if t == "command_accepted" and msg.get("commandId") == cid:
                 accepted = True
+                if wait_for == "command_accepted":
+                    extra = msg
             elif t == "command_rejected" and msg.get("commandId") == cid:
                 return False, msg.get("reason", "(no reason)"), None
             elif t == "server_error":
@@ -676,15 +679,17 @@ def cmd_worldtime(conn, args):
                  "via `bridgectl DIAG_STATE` for the live clock)")
 
 
+def gohere_request(actor, x, y, z):
+    return {"actorObjectId": actor, "interactionKey": "Terrain.GoHere", "targetObjectId": None,
+            "targetPosition": {"x": x, "y": y, "z": z}, "parameters": {}}
+
+
 def cmd_gohere(conn, args):
     sims = resolve_sims(conn, [args.sim], refresh=args.refresh)
     if len(sims) != 1:
         sys.exit(f"'{args.sim}' matched {len(sims)} Sims — be more specific for gohere")
     sim = sims[0]
-    interaction = {"actorObjectId": sim["objectId"], "interactionKey": "Terrain.GoHere",
-                   "targetObjectId": None,
-                   "targetPosition": {"x": args.x, "y": args.y, "z": args.z},
-                   "parameters": {}}
+    interaction = gohere_request(sim["objectId"], args.x, args.y, args.z)
     ok, reason, _ = conn.command("queue_interaction", playerId=conn.player_id, interaction=interaction)
     if ok:
         print(f"queued Terrain.GoHere on {sim['name']} -> ({args.x}, {args.y}, {args.z})")

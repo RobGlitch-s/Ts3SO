@@ -127,3 +127,14 @@ fn join_counter_rejects_a_stalled_pump_with_animation_pending() {
     assert!(report.contains("presentation_sent_gap_max_during_join=4|"), "{report}");
     assert!(!report.contains("presentation_sent_gap_max_during_join=1|"), "Card 58 H7 must fail: {report}");
 }
+
+#[test]
+fn join_counter_keeps_a_slow_empty_pump_before_a_timely_animation_pump() {
+    // The 1000 ms pump returns no animation, so the stall is carried into the
+    // next animation pump instead of reading as one window.
+    for animation_at in [1100, 1250] {
+        let report = scripted_join_counter(&[(0, Some(0)), (1000, None), (animation_at, Some(1000))]);
+        assert!(report.contains("presentation_sent_gap_max_during_join=4|"), "{report}");
+        assert!(!report.contains("presentation_sent_gap_max_during_join=1|"), "{report}");
+    }
+}

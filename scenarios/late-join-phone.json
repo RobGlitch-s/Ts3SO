@@ -18,5 +18,5 @@
     "sims:Jennifer --machines --props",
     "capture:Jennifer:2"
   ],
-  "expect": "known-failing: the late-join history carries the server's finished phone driver (unreleased, alive, in NormalExit): a warm joiner replays it and its idle restarts twice; a cold joiner shows no phone machine while the server still holds one (2026-10-21) Ticket: ."
+  "expect": "pass"
 }

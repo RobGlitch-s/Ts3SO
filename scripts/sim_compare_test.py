@@ -117,6 +117,47 @@ class KnownFieldTest(unittest.TestCase):
         self.assertIn(" ! interaction", text)
 
 
+class HeldIdentityTest(unittest.TestCase):
+    """rightHandWho/leftHandWho (phone-seated, suite 20261205-222342): which object a hand holds, by identity. Shown
+    with a verdict, never counted; the type field (rightHand) still counts."""
+
+    SERVER_HELD = "id:4100 for:- sent:2"
+
+    def test_the_clients_copy_of_the_servers_object(self) -> None:
+        self.assertEqual(sim_compare.held_identity(self.SERVER_HELD, "id:77 for:4100 sent:never"),
+                         "same object (the client's copy of the server's)")
+
+    def test_another_copy(self) -> None:
+        self.assertEqual(sim_compare.held_identity(self.SERVER_HELD, "id:78 for:3900 sent:never other:4100>77 hidden 3 loose"),
+                         "another copy (server 3900), not the server's 4100")
+
+    def test_the_clients_own_object(self) -> None:
+        self.assertEqual(sim_compare.held_identity(self.SERVER_HELD, "id:79 for:- sent:never"),
+                         "the client's own object, no server id")
+
+    def test_an_empty_hand(self) -> None:
+        self.assertEqual(sim_compare.held_identity("-", "id:79 for:- sent:never"), "one hand empty")
+
+    def test_report_shows_it_and_does_not_count_it(self) -> None:
+        server = {("Pablo", "rightHand"): ["PhoneSmart(hidden 2)"], ("Pablo", "rightHandWho"): [self.SERVER_HELD],
+                  ("Pablo", "leftHandWho"): ["-"]}
+        client = {("Pablo", "rightHand"): ["PhoneSmart(hidden 2)"], ("Pablo", "rightHandWho"): ["id:78 for:3900 sent:never"],
+                  ("Pablo", "leftHandWho"): ["-"]}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            n = sim_compare.report(server, client)
+        text = out.getvalue()
+        self.assertEqual(n, 0)
+        self.assertIn("rightHandWho", text)
+        self.assertIn("another copy (server 3900), not the server's 4100", text)
+        self.assertNotIn("leftHandWho", text)
+
+    def test_the_probe_reads_both_maps(self) -> None:
+        self.assertIn('HostMap("sObjectAliases")', sim_compare.TEMPLATE)
+        self.assertIn('HostMap("sPropHidden")', sim_compare.TEMPLATE)
+        self.assertIn("rightHandWho|", sim_compare.TEMPLATE)
+
+
 class MachinesConfirmTest(unittest.TestCase):
     """A machines difference is read again after CONFIRM_S: one gone by then (a release in flight between the games,
     shower 2026-10-31) is shown and not counted; one in both reads is compared and fails."""
@@ -642,6 +683,78 @@ class SettledMmAndE5BracketTest(unittest.TestCase):
         )
         self.assertEqual(single["verdict"], "BLOCKED")
         self.assertIn("missing client2", single["reason"])
+
+
+class ConfirmPropsTest(unittest.TestCase):
+    """phone-seated, suite 20261206-123506: the server's SkillMeter ended between its read and client 1's. A prop
+    difference is read again after CONFIRM_S; only one in both reads counts."""
+
+    PROBE = Path("probe.cs")
+
+    def confirm(self, server: dict, client: dict, again: dict) -> tuple[bool, int, str, list[str]]:
+        reads: list[str] = []
+
+        def read(endpoint: str, probe: Path) -> dict:
+            reads.append(endpoint)
+            return dict(again[endpoint])
+
+        clients = {"c1": client}
+        with mock.patch.dict(sim_compare.ENDPOINTS, {"server": "srv"}):
+            taken = sim_compare.confirm_props(server, clients, self.PROBE, read=read, wait=lambda s: None)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            n = sim_compare.report(server, client)
+        return taken, n, out.getvalue(), reads
+
+    METER = ("Pablo", "prop:SkillMeter")
+    PHONE = ("Pablo", "prop:PhoneSmart")
+
+    def test_an_object_ended_between_the_reads_is_shown_not_counted(self) -> None:
+        taken, n, text, reads = self.confirm({self.METER: ["hidden=0 parent=this Sim"], self.PHONE: ["hidden=2"]},
+                                             {self.PHONE: ["hidden=2"]},
+                                             {"srv": {self.PHONE: ["hidden=2"]}, "c1": {self.PHONE: ["hidden=2"]}})
+        self.assertTrue(taken)
+        self.assertEqual(reads, ["srv", "c1"])
+        self.assertEqual(n, 0)
+        self.assertIn("prop SkillMeter (first read)", text)
+        self.assertNotIn(" ! prop SkillMeter", text)
+
+    def test_a_prop_missing_in_both_reads_fails(self) -> None:
+        meter = {self.METER: ["hidden=0 parent=this Sim"]}
+        taken, n, text, _ = self.confirm(dict(meter), {}, {"srv": dict(meter), "c1": {}})
+        self.assertTrue(taken)
+        self.assertEqual(n, 1)
+        self.assertIn(" ! prop SkillMeter", text)
+
+    def test_equal_props_are_read_once(self) -> None:
+        taken, n, _, reads = self.confirm({self.PHONE: ["hidden=2"]}, {self.PHONE: ["hidden=2"]}, {})
+        self.assertFalse(taken)
+        self.assertEqual(reads, [])
+        self.assertEqual(n, 0)
+
+    def test_the_plumbbob_alone_is_no_reason_to_read_again(self) -> None:
+        taken, _, _, reads = self.confirm({("Pablo", "prop:PlumbBob"): ["hidden=0 parent=this Sim"]}, {}, {})
+        self.assertFalse(taken)
+        self.assertEqual(reads, [])
+
+
+class PropPlacesTest(unittest.TestCase):
+    """A prop difference names where each game's object stands; the place alone never counts."""
+
+    def test_a_differing_prop_row_prints_each_sides_place(self) -> None:
+        import contextlib
+        import io
+        server = {("Jennifer", "propat:Bowl"): ["1132.68,987.66"]}
+        client = {("Jennifer", "prop:Bowl"): ["hidden=0 parent=CounterCountrySuite"], ("Jennifer", "propat:Bowl"): ["1128.90,989.10"]}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            count = sim_compare.report(server, client)
+        self.assertEqual(count, 1)
+        self.assertIn("parent=CounterCountrySuite at 1128.90,989.10", out.getvalue())
+        self.assertNotIn("propat", out.getvalue())
+
+    def test_the_probe_writes_the_place(self) -> None:
+        self.assertIn('sb.Append("\\npropat:")', sim_compare.TEMPLATE)
 
 
 if __name__ == "__main__":

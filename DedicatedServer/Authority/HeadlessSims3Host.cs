@@ -3,6 +3,7 @@ using System.IO;
 using System.Text.Json;
 using SimsOnline.DedicatedServer.HostBridge;
 using SimsOnline.DedicatedServer.Mirroring;
+using SimsOnline.DedicatedServer.Persistence;
 using SimsOnline.DedicatedServer.Protocol;
 
 namespace SimsOnline.DedicatedServer.Authority;
@@ -148,7 +149,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
     public async Task LoadSaveAsync(string saveName, CancellationToken cancellationToken)
     {
         EnsureStarted();
-        CheckBootSave(saveName);
+        CheckBootSaveIn(saveName, BootSaveRoots(_config.ClientSavesDirectory));
         _reusableWorld = null; // a load replaces the world the last save held
         BridgeResponse response = await SendBridgeCommandAsync(new BridgeCommand.LoadSave(Guid.NewGuid(), saveName), cancellationToken);
         if (!response.IsAccepted)
@@ -180,7 +181,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
                 Path.GetFileNameWithoutExtension(saveName), CheckpointSaveId(), StringComparison.OrdinalIgnoreCase);
             bool fingerprint = checkpointSave && await ArmJoinFingerprintAsync(cancellationToken);
             Stopwatch watch = Stopwatch.StartNew();
-            await SaveGameCoreAsync(saveName, cancellationToken);
+            await SaveGameWithError16RecoveryAsync(saveName, IsSeparateCheckpointSlot(saveName), cancellationToken);
             double savedMs = watch.Elapsed.TotalMilliseconds;
             string? fingerprintReport = fingerprint ? await TrySacsRecorderAsync(cancellationToken, "fingerprint-saved") : null;
             string? folder = FindNewestSaveFolder(Path.GetFileNameWithoutExtension(saveName));
@@ -795,16 +796,93 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         return response.ProbeReport ?? string.Empty;
     }
 
+    private bool _reportedBulkReplay;
+    public bool SupportsBulkReplay => MaxBulkReplayBatches > 0;
+    public int MaxBulkReplayBatches => _bridge.MaxBulkReplayBatches;
+
     /// <summary>SACS_REPLAY (client role; see IMirrorHost.SacsReplayAsync).</summary>
     public async Task<string?> SacsReplayAsync(IReadOnlyList<string> lines, CancellationToken cancellationToken)
     {
         EnsureStarted();
-        BridgeResponse response = await SendBridgeCommandAsync(new BridgeCommand.SacsReplay(Guid.NewGuid(), lines), cancellationToken);
-        if (!response.IsAccepted)
+        return await SendReplayAsync(new BridgeCommand.SacsReplay(Guid.NewGuid(), lines), cancellationToken);
+    }
+
+    private bool _reportedReplayFallback;
+
+    public async Task<string?> SacsReplayGroupAsync(string[][] batches, CancellationToken cancellationToken)
+    {
+        EnsureStarted();
+        var (report, bulk) = await DeliverReplayGroupAsync(batches, SendBridgeCommandAsync, cancellationToken);
+        if (bulk && !_reportedBulkReplay)
         {
-            throw new InvalidOperationException($"SACS_REPLAY rejected: {response.RejectionReason}");
+            _reportedBulkReplay = true;
+            Console.WriteLine($"[presentation] native bulk replay acknowledged: frames={batches.Length} lines={batches.Sum(frame => frame.Length)}");
+        }
+        else if (!bulk && !_reportedReplayFallback)
+        {
+            _reportedReplayFallback = true;
+            Console.WriteLine("[presentation] bulk replay slot unavailable; acknowledged history on ordinary bridge frames");
+        }
+        return report;
+    }
+
+    internal static async Task<(string? Report, bool Bulk)> DeliverReplayGroupAsync(string[][] batches,
+        Func<BridgeCommand, CancellationToken, Task<BridgeResponse>> send, CancellationToken cancellationToken)
+    {
+        async Task<BridgeResponse> SendOrderedAsync(BridgeCommand command)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return await send(command, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (HostBridgeServer.ReplaySlotUnavailableException) { throw; }
+            catch (Exception ex)
+            {
+                throw new ReplayAcknowledgementException("Native replay acknowledgement lost; closing the presentation connection.", ex);
+            }
         }
 
+        BridgeResponse? receipt = null;
+        try
+        {
+            receipt = await SendOrderedAsync(new BridgeCommand.SacsReplayGroup(Guid.NewGuid(), batches));
+        }
+        catch (HostBridgeServer.ReplaySlotUnavailableException) { /* No BULK_REF was submitted. */ }
+        if (receipt is { IsAccepted: true })
+        {
+            if (receipt.ProbeReport == null)
+                throw new ReplayAcknowledgementException("Native replay acknowledgement is missing its completion report.");
+            return (receipt.ProbeReport, true);
+        }
+        if (receipt?.RejectionReason == "World changed during SACS replay.")
+            throw new ReplayAcknowledgementException("The native world changed during replay; closing the old presentation connection.");
+        if (receipt != null && receipt.RejectionReason != "SACS replay not started: invalid bulk slot")
+            throw new InvalidOperationException($"SACS replay rejected: {receipt.RejectionReason}");
+
+        // Only a known pre-apply refusal can use the fallback. Preserve ordinary dispatch's
+        // per-frame failure isolation; a missing receipt still ends the session.
+        List<Exception>? failures = null;
+        string? lastReport = null;
+        foreach (var frame in batches)
+        {
+            var response = await SendOrderedAsync(new BridgeCommand.SacsReplay(Guid.NewGuid(), frame));
+            if (response.IsAccepted)
+                lastReport = response.ProbeReport ?? throw new ReplayAcknowledgementException(
+                    "Ordinary replay acknowledgement is missing its completion report.");
+            else
+                (failures ??= new()).Add(new InvalidOperationException($"SACS_REPLAY rejected: {response.RejectionReason}"));
+        }
+        if (failures != null) throw new AggregateException("One or more ordinary replay frames failed.", failures);
+        return (lastReport, false);
+    }
+
+    private async Task<string?> SendReplayAsync(BridgeCommand command, CancellationToken cancellationToken)
+    {
+        BridgeResponse response = await SendBridgeCommandAsync(command, cancellationToken);
+        if (!response.IsAccepted)
+            throw new InvalidOperationException($"SACS_REPLAY rejected: {response.RejectionReason}");
         return response.ProbeReport ?? "(no report)";
     }
 
@@ -908,11 +986,13 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         bool fingerprint = await ArmJoinFingerprintAsync(cancellationToken);
         DateTime started = DateTime.UtcNow;
         int refusals = 0;
+        bool recoveredFromBad = false;
         while (true)
         {
             try
             {
-                await SaveGameCoreAsync(saveName, cancellationToken);
+                SaveGameOutcome outcome = await SaveGameWithError16RecoveryAsync(saveName, IsSeparateCheckpointSlot(saveName), cancellationToken);
+                recoveredFromBad = outcome.RecoveredFromBad;
                 break;
             }
             catch (InvalidOperationException ex) when (IsNotReadyToSave(ex.Message) && DateTime.UtcNow - started < CheckpointReadyWait)
@@ -930,11 +1010,16 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         double savedMs = (DateTime.UtcNow - started).TotalMilliseconds;
         JoinReuse.RecordSave(savedMs, joinCheckpoint: true);
         Console.WriteLine($"[world] checkpoint saved in {savedMs:F0} ms after {refusals} not-ready refusal(s).");
-        string? fingerprintReport = fingerprint ? await TrySacsRecorderAsync(cancellationToken, "fingerprint-saved") : null;
+        string? fingerprintReport = (fingerprint && !recoveredFromBad)
+            ? await TrySacsRecorderAsync(cancellationToken, "fingerprint-saved")
+            : null;
 
         string? folder = FindNewestSaveFolder(saveName);
         if (folder == null)
         {
+            // The game answered OK and its folder is not there (run 20261205-074503, 21:24:04Z: the join was refused
+            // with "no world save to send" and nothing said why). Say what is there instead.
+            Console.WriteLine($"[world] checkpoint NOT FOUND after the save answered OK: no {EnsureSims3Extension(saveName)} with an .nhd; the Saves folders hold: {SaveFoldersNamed(saveName)}");
             return null;
         }
 
@@ -1084,7 +1169,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
     private readonly SemaphoreSlim _lastGoodGate = new(1, 1);
 
     /// <summary>after a save that answered OK, keep what TS3 wrote (read right after the save) as the save's
-    /// last good copy (LastGoodSave). Off the game's thread; one at a time; a failure is logged and never fails the
+    /// last good copy (SaveRollbackGuard). Off the game's thread; one at a time; a failure is logged and never fails the
     /// save.</summary>
     private async Task KeepLastGoodAsync(string folder, WorldSave save)
     {
@@ -1092,7 +1177,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         try
         {
             Stopwatch watch = Stopwatch.StartNew();
-            string kept = await Task.Run(() => LastGoodSave.Keep(folder, save, DateTimeOffset.UtcNow));
+            string kept = await Task.Run(() => SaveRollbackGuard.CommitLastGood(folder, save, DateTimeOffset.UtcNow));
             Console.WriteLine($"[save] last good copy kept: {Path.GetFileName(kept)} in {watch.ElapsedMilliseconds} ms.");
         }
         catch (Exception ex)
@@ -1105,28 +1190,363 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         }
     }
 
-    /// <summary>before the server loads its save, restore the last good copy if the save is missing or not
-    /// whole (LastGoodSave.EnsureBootable). Logged either way; a failure here never stops the load.</summary>
-    private static void CheckBootSave(string saveName)
+    /// <summary>Before the server loads its save, recovers any Window-2 <c>.lastgood.old</c> backup and checks or
+    /// restores the save via <see cref="SaveRollbackGuard.EnsureBootableOrFailClosed"/>. Fails closed if the save on
+    /// disk is broken and no valid last-good copy exists.</summary>
+    private static void CheckBootSave(string saveName) => CheckBootSaveIn(saveName, SaveRoots());
+
+    /// <summary>Where the save this host loads is: a client's own saves folder when it has one, else the server's
+    /// roots. A client's controller runs outside its game's sandbox, so the server's roots resolve to the real
+    /// Documents folder: on one computer that is the server's Saves, where the world the client downloaded has a
+    /// namesake, the server's live checkpoint. Run 20261205-074503: each joining client checked that folder, and when
+    /// it judged it not whole it moved the server's checkpoint aside and put an older copy in its place.</summary>
+    internal static List<string> BootSaveRoots(string? clientSavesDirectory) =>
+        string.IsNullOrWhiteSpace(clientSavesDirectory) ? SaveRoots() : new List<string> { clientSavesDirectory };
+
+    internal static void CheckBootSaveIn(string saveName, IReadOnlyList<string> roots)
     {
-        string folderName = saveName.EndsWith(".sims3", StringComparison.OrdinalIgnoreCase) ? saveName : saveName + ".sims3";
-        string? folder = SaveRoots()
+        string folderName = EnsureSims3Extension(saveName);
+        string? folder = roots
             .Select(root => Path.Combine(root, folderName))
-            .FirstOrDefault(f => Directory.Exists(f) || Directory.Exists(LastGoodSave.FolderFor(f)));
+            .FirstOrDefault(f =>
+                Directory.Exists(f)
+                || Directory.Exists(LastGoodSave.FolderFor(f))
+                || Directory.Exists(LastGoodSave.FolderFor(f) + SaveRollbackGuard.OldSuffix));
         if (folder == null)
         {
             Console.WriteLine($"[save] boot save {folderName}: not found in the Saves folders, nor a last good copy.");
             return;
         }
 
+        BootRecoveryResult check = SaveRollbackGuard.EnsureBootableOrFailClosed(folder, DateTimeOffset.UtcNow);
+        string window2Note = check.RecoveredWindow2Backup ? " (recovered Window-2 .lastgood.old)" : string.Empty;
+        Console.WriteLine($"[save] boot save {folder}: {check.Detail}{window2Note}");
+        if (!check.CanBoot)
+        {
+            throw new InvalidDataException(check.Detail);
+        }
+    }
+
+    internal readonly record struct SaveGameOutcome(bool RecoveredFromBad);
+
+    internal static bool IsSaveError16(string? reason) =>
+        reason != null && reason.Contains("SaveGame error code 16", StringComparison.OrdinalIgnoreCase);
+
+    private bool IsSeparateCheckpointSlot(string saveName)
+    {
+        string targetStem = Path.GetFileNameWithoutExtension(saveName);
+        string bootStem = Path.GetFileNameWithoutExtension(_config.SaveName);
+        return string.Equals(targetStem, CheckpointSaveId(), StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(targetStem, bootStem, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task<SaveGameOutcome> SaveGameWithError16RecoveryAsync(
+        string saveName,
+        bool isolateSeparateCheckpoint,
+        CancellationToken cancellationToken)
+    {
+        List<string> roots = SaveRoots();
+        using PreparedSaveTargets prepared = PrepareSaveTargets(saveName, isolateSeparateCheckpoint, roots);
         try
         {
-            LastGoodSave.BootCheck check = LastGoodSave.EnsureBootable(folder, DateTimeOffset.UtcNow);
-            Console.WriteLine($"[save] boot save {folder}: {check.Detail}");
+            await SaveGameCoreAsync(saveName, cancellationToken);
+            prepared.OnSuccess();
+            return new SaveGameOutcome(RecoveredFromBad: false);
         }
-        catch (Exception ex)
+        catch (InvalidOperationException ex) when (IsSaveError16(ex.Message))
         {
-            Console.WriteLine($"[save] boot save {folder}: CHECK FAILED: {ex.GetType().Name}: {ex.Message}");
+            Console.WriteLine($"[save] SaveGame error code 16 for '{saveName}'; cleaning ReadOnly/.bad/.backup and retrying once.");
+            List<string> preservedBad = PreserveWholeBadSaves(saveName, roots);
+            try
+            {
+                CleanSaveArtifactsForRetry(saveName, isolateSeparateCheckpoint, roots, prepared);
+                try
+                {
+                    await SaveGameCoreAsync(saveName, cancellationToken);
+                    DeleteFolders(preservedBad);
+                    prepared.OnSuccess();
+                    return new SaveGameOutcome(RecoveredFromBad: false);
+                }
+                catch (InvalidOperationException retryEx) when (IsSaveError16(retryEx.Message))
+                {
+                    if (TryPromoteWholeBadSave(saveName, roots, preservedBad))
+                    {
+                        DeleteFolders(preservedBad);
+                        prepared.OnSuccess();
+                        Console.WriteLine($"[save] Recovered whole save for '{saveName}' from verified .bad output after repeated error code 16.");
+                        return new SaveGameOutcome(RecoveredFromBad: true);
+                    }
+
+                    DeleteFolders(preservedBad);
+                    prepared.OnFailure();
+                    throw;
+                }
+            }
+            catch
+            {
+                DeleteFolders(preservedBad);
+                prepared.OnFailure();
+                throw;
+            }
+        }
+        catch
+        {
+            prepared.OnFailure();
+            throw;
+        }
+    }
+
+    internal sealed class PreparedSaveTargets : IDisposable
+    {
+        private readonly List<(string Target, string Aside)> _movedAside = new();
+        private bool _completed;
+
+        internal void AddMovedAside(string target, string aside) => _movedAside.Add((target, aside));
+
+        public void OnSuccess()
+        {
+            _completed = true;
+            foreach ((_, string aside) in _movedAside)
+            {
+                LastGoodSave.DeleteIfPresent(aside);
+            }
+        }
+
+        public void OnFailure()
+        {
+            if (_completed)
+            {
+                return;
+            }
+
+            _completed = true;
+            foreach ((string target, string aside) in _movedAside)
+            {
+                if (!Directory.Exists(aside))
+                {
+                    continue;
+                }
+
+                if (!Directory.Exists(target) || Directory.GetFiles(target, "*.nhd").Length == 0)
+                {
+                    LastGoodSave.DeleteIfPresent(target);
+                    LastGoodSave.ClearReadOnlyAttributes(aside);
+                    Directory.Move(aside, target);
+                }
+                else
+                {
+                    LastGoodSave.DeleteIfPresent(aside);
+                }
+            }
+        }
+
+        public void Dispose() => OnFailure();
+    }
+
+    internal static PreparedSaveTargets PrepareSaveTargets(
+        string saveName,
+        bool isolateSeparateCheckpoint,
+        IEnumerable<string> roots)
+    {
+        PreparedSaveTargets prepared = new();
+        string canonicalName = EnsureSims3Extension(Path.GetFileName(saveName));
+        string stem = Path.GetFileNameWithoutExtension(canonicalName);
+
+        foreach (string root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            {
+                continue;
+            }
+
+            string target = Path.Combine(root, canonicalName);
+            string extensionless = Path.Combine(root, stem);
+            string backup = target + ".backup";
+            string bad = target + ".bad";
+            string extBackup = extensionless + ".backup";
+            string extBad = extensionless + ".bad";
+
+            foreach (string path in new[] { target, extensionless, backup, bad, extBackup, extBad })
+            {
+                LastGoodSave.ClearReadOnlyAttributes(path);
+            }
+
+            LastGoodSave.DeleteIfPresent(bad);
+            LastGoodSave.DeleteIfPresent(extBad);
+            LastGoodSave.DeleteIfPresent(extBackup);
+
+            if (Directory.Exists(backup)
+                && (isolateSeparateCheckpoint
+                    || Directory.GetFileSystemEntries(backup).Length == 0
+                    || IsFolderWhole(target)))
+            {
+                LastGoodSave.DeleteIfPresent(backup);
+            }
+
+            if (isolateSeparateCheckpoint && Directory.Exists(target))
+            {
+                string aside = target + ".pre-save-aside";
+                LastGoodSave.DeleteIfPresent(aside);
+                Directory.Move(target, aside);
+                prepared.AddMovedAside(target, aside);
+            }
+
+            if (isolateSeparateCheckpoint && Directory.Exists(extensionless))
+            {
+                LastGoodSave.DeleteIfPresent(extensionless);
+            }
+        }
+
+        return prepared;
+    }
+
+    private static void CleanSaveArtifactsForRetry(
+        string saveName,
+        bool isolateSeparateCheckpoint,
+        IEnumerable<string> roots,
+        PreparedSaveTargets prepared)
+    {
+        string canonicalName = EnsureSims3Extension(Path.GetFileName(saveName));
+        string stem = Path.GetFileNameWithoutExtension(canonicalName);
+
+        foreach (string root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            {
+                continue;
+            }
+
+            string target = Path.Combine(root, canonicalName);
+            string extensionless = Path.Combine(root, stem);
+            foreach (string path in new[] { target, extensionless, target + ".backup", target + ".bad", extensionless + ".backup", extensionless + ".bad" })
+            {
+                LastGoodSave.ClearReadOnlyAttributes(path);
+            }
+
+            LastGoodSave.DeleteIfPresent(target + ".bad");
+            LastGoodSave.DeleteIfPresent(target + ".backup");
+            LastGoodSave.DeleteIfPresent(extensionless + ".bad");
+            LastGoodSave.DeleteIfPresent(extensionless + ".backup");
+
+            if (isolateSeparateCheckpoint && Directory.Exists(target))
+            {
+                string aside = target + ".pre-save-aside";
+                if (!Directory.Exists(aside))
+                {
+                    Directory.Move(target, aside);
+                    prepared.AddMovedAside(target, aside);
+                }
+                else
+                {
+                    LastGoodSave.DeleteIfPresent(target);
+                }
+            }
+        }
+    }
+
+    private static List<string> PreserveWholeBadSaves(string saveName, IEnumerable<string> roots)
+    {
+        List<string> preserved = new();
+        string canonicalName = EnsureSims3Extension(Path.GetFileName(saveName));
+        string stem = Path.GetFileNameWithoutExtension(canonicalName);
+
+        foreach (string root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            {
+                continue;
+            }
+
+            foreach (string bad in new[] { Path.Combine(root, canonicalName + ".bad"), Path.Combine(root, stem + ".bad") })
+            {
+                if (!IsFolderWhole(bad))
+                {
+                    continue;
+                }
+
+                string recovery = bad + "-recovery";
+                LastGoodSave.DeleteIfPresent(recovery);
+                LastGoodSave.ClearReadOnlyAttributes(bad);
+                Directory.Move(bad, recovery);
+                preserved.Add(recovery);
+            }
+        }
+
+        return preserved;
+    }
+
+    private static bool TryPromoteWholeBadSave(string saveName, IEnumerable<string> roots, IReadOnlyList<string> preservedBad)
+    {
+        string canonicalName = EnsureSims3Extension(Path.GetFileName(saveName));
+        string stem = Path.GetFileNameWithoutExtension(canonicalName);
+
+        List<string> candidates = new();
+        foreach (string root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            {
+                continue;
+            }
+
+            candidates.Add(Path.Combine(root, canonicalName + ".bad"));
+            candidates.Add(Path.Combine(root, stem + ".bad"));
+        }
+
+        candidates.AddRange(preservedBad);
+
+        foreach (string candidate in candidates)
+        {
+            if (!IsFolderWhole(candidate))
+            {
+                continue;
+            }
+
+            string? parent = Path.GetDirectoryName(candidate);
+            if (string.IsNullOrEmpty(parent))
+            {
+                continue;
+            }
+
+            string target = Path.Combine(parent, canonicalName);
+            if (Directory.Exists(target))
+            {
+                LastGoodSave.ClearReadOnlyAttributes(target);
+                string brokenAside = $"{target}.broken-err16-{DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture)}";
+                LastGoodSave.DeleteIfPresent(brokenAside);
+                Directory.Move(target, brokenAside);
+            }
+
+            LastGoodSave.ClearReadOnlyAttributes(candidate);
+            Directory.Move(candidate, target);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsFolderWhole(string folder)
+    {
+        if (!Directory.Exists(folder))
+        {
+            return false;
+        }
+
+        try
+        {
+            WorldSave save = WorldSave.ReadFolder(folder, Path.GetFileName(folder));
+            return LastGoodSave.Problem(save.Files) == null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void DeleteFolders(IEnumerable<string> folders)
+    {
+        foreach (string folder in folders)
+        {
+            LastGoodSave.DeleteIfPresent(folder);
         }
     }
 
@@ -1161,6 +1581,20 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         saveName.EndsWith(".sims3", StringComparison.OrdinalIgnoreCase) ? saveName : saveName + ".sims3";
 
     private static string? FindNewestSaveFolder(string saveName) => FindNewestSaveFolder(saveName, SaveRoots());
+
+    // Every folder in the save roots whose name starts with the save's, with whether it has an .nhd: for the log line
+    // of a save that answered OK and left no folder.
+    private static string SaveFoldersNamed(string saveName)
+    {
+        string stem = Path.GetFileNameWithoutExtension(EnsureSims3Extension(saveName));
+        List<string> found = SaveRoots()
+            .Where(Directory.Exists)
+            .SelectMany(root => Directory.GetDirectories(root, stem + "*"))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(folder => $"{Path.GetFileName(folder)}{(Directory.GetFiles(folder, "*.nhd").Length > 0 ? string.Empty : " (no .nhd)")}")
+            .ToList();
+        return found.Count == 0 ? "none of that name" : string.Join(", ", found);
+    }
 
     internal static string? FindNewestSaveFolder(string saveName, IEnumerable<string> roots)
     {
@@ -1474,6 +1908,62 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         }
     }
 
+    public bool SupportsAutonomyBatch => _bridge.SupportsAutonomyBatch;
+
+    public async Task ApplyGuardedPositionsAsync(IReadOnlyList<(ulong SimObjectId, Vector3Dto Position)> positions, CancellationToken token)
+    {
+        EnsureStarted();
+        if (!SupportsAutonomyBatch) throw new NotSupportedException("Snapshot guards were not negotiated.");
+        foreach (var chunk in positions.Chunk(SimsOnline.Handlers.SnapshotAutonomyBatch.MaxIds))
+        {
+            var reply = await SendBridgeCommandAsync(new BridgeCommand.GuardedPositions(Guid.NewGuid(), chunk), token);
+            if (!reply.IsAccepted) throw new InvalidOperationException(reply.RejectionReason);
+        }
+    }
+
+    public async Task ReleaseSnapshotGuardAsync(ulong id, CancellationToken token)
+    {
+        EnsureStarted();
+        if (!SupportsAutonomyBatch) throw new NotSupportedException("Snapshot guards were not negotiated.");
+        var reply = await SendBridgeCommandAsync(new BridgeCommand.ReleaseSnapshotGuard(Guid.NewGuid(), id), token);
+        if (!reply.IsAccepted) throw new InvalidOperationException(reply.RejectionReason);
+    }
+
+    public async Task<IReadOnlyList<AutonomySuppressionOutcome>> SuppressAutonomyBatchAsync(IReadOnlyList<ulong> simObjectIds, CancellationToken cancellationToken)
+    {
+        EnsureStarted();
+        if (!SupportsAutonomyBatch) throw new NotSupportedException("The native host did not negotiate snapshot autonomy batches.");
+        if (simObjectIds.Count is 0 or > SimsOnline.Handlers.SnapshotAutonomyBatch.MaxIds
+            || simObjectIds.Contains(0UL) || simObjectIds.Distinct().Count() != simObjectIds.Count)
+            throw new ArgumentException("Invalid snapshot autonomy batch.", nameof(simObjectIds));
+
+        var command = new BridgeCommand.SuppressAutonomyBatch(Guid.NewGuid(), simObjectIds);
+        bool published = false;
+        try
+        {
+            BridgeResponse response = await SendBridgeCommandAsync(command, cancellationToken, () => published = true);
+            if (!response.IsAccepted) throw new AutonomyBatchRejectedException($"APPLY_AUTONOMY batch rejected: {response.RejectionReason}");
+            return ParseAutonomyBatchReport(response.ProbeReport, simObjectIds.Count);
+        }
+        catch (Exception ex) when (published && ex is not AutonomyBatchRejectedException)
+        {
+            throw new AutonomyBatchUnacknowledgedException($"APPLY_AUTONOMY batch outcome unknown: {ex.Message}", ex);
+        }
+    }
+
+    internal static IReadOnlyList<AutonomySuppressionOutcome> ParseAutonomyBatchReport(string? report, int expectedCount)
+    {
+        if (report is null || report.Length != expectedCount)
+            throw new InvalidDataException("APPLY_AUTONOMY batch reply has the wrong number of results.");
+        return report.Select(status => status switch
+        {
+            'A' => AutonomySuppressionOutcome.Applied,
+            'M' => AutonomySuppressionOutcome.Missing,
+            'F' => AutonomySuppressionOutcome.Failed,
+            _ => throw new InvalidDataException("APPLY_AUTONOMY batch reply has an unknown result.")
+        }).ToArray();
+    }
+
     /// <summary>P5.0: time/speed authority — typed IMirrorHost surface for the existing SET_GAME_SPEED bridge command. Used by the client-role mirror loop to sync the local TS3 to the server-decided speed.</summary>
     public async Task SetGameSpeedAsync(GameSpeed speed, CancellationToken cancellationToken)
     {
@@ -1699,7 +2189,10 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         };
     }
 
-    private async Task<BridgeResponse> SendBridgeCommandAsync(BridgeCommand command, CancellationToken cancellationToken)
+    private Task<BridgeResponse> SendBridgeCommandAsync(BridgeCommand command, CancellationToken cancellationToken) =>
+        SendBridgeCommandAsync(command, cancellationToken, null);
+
+    private async Task<BridgeResponse> SendBridgeCommandAsync(BridgeCommand command, CancellationToken cancellationToken, Action? published)
     {
         TimeSpan commandTimeout = CommandTimeoutFor(command, _config.HostBridgeTimeout, _config.EffectivePlayerCommandTimeout);
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1707,7 +2200,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
 
         try
         {
-            return await _bridge.SendAsync(command, timeout.Token);
+            return await _bridge.SendAsync(command, timeout.Token, published);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
@@ -1865,6 +2358,9 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         return process;
     }
 
+    /// <summary>Seam for launching child Windows processes (defaults to <see cref="DesktopProcessLauncher.StartProcess"/>).</summary>
+    internal Func<ProcessStartInfo, Process> StartProcess { get; set; } = DesktopProcessLauncher.StartProcess;
+
     private Process LaunchHostProcess(CancellationToken cancellationToken)
     {
         if (!string.IsNullOrEmpty(_config.Ts3SandboxieBoxName))
@@ -1888,7 +2384,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
             return LaunchWineHostProcess(startInfo, cancellationToken);
         }
 
-        Process process = Process.Start(startInfo) ?? throw new InvalidOperationException("TS3W.exe did not start.");
+        Process process = StartProcess(startInfo);
         _ownsHostProcess = true;
         return process;
     }
@@ -2028,8 +2524,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         HashSet<int> existingProcessIds = SnapshotProcessIds(processName);
         ProcessStartInfo startInfo = BuildSandboxieStartInfo(sandboxieStartPath, boxName, _config.Ts3ExecutablePath);
 
-        using Process launcher = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Sandboxie Start.exe did not start.");
+        using Process launcher = StartProcess(startInfo);
 
         Process? process = WaitForNewHostProcess(processName, _config.Ts3ExecutablePath, existingProcessIds, SandboxieProcessDiscoveryTimeout, cancellationToken);
         if (process == null)

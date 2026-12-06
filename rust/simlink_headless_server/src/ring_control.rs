@@ -207,6 +207,7 @@ mod tests {
             "watch",
             "watch-dump",
             "sidecar-status",
+            "tune",
             "probe",
             "stalls",
             "peek",

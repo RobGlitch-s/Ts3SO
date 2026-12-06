@@ -23,9 +23,20 @@ constexpr uint32_t kLayoutVersion = 1;
 constexpr uint32_t kHeaderSize = 256;
 constexpr uint32_t kDefaultRingSize = 4u << 20;  // 4 MB, a power of two
 constexpr uint32_t kRecordHeader = 24;
-constexpr int32_t kNativeVersion = 17;  // 17: sequence-list exhaustion precheck
-                                       // 16: read-only SACS finished-machine predicate
-                                       // 2: SacsReadSeed / SacsWriteSeeds (tier 1); 3: tier 3 picks;
+// What the shared header reports at off::NativeVersion. A ring reader pins it: the Rust front door attaches its page
+// reader only when it reads exactly this value (rust/simlink_headless_server/src/bridge_driver.rs, attach_pid) and
+// otherwise serves from dumps, seconds behind (serve_report ring_unavailable reason=native_version_not_17, seen live
+// on 2026-11-16 with 18 here). It moves only when something a ring reader depends on changes: the region, the ring
+// records or what produces them. kNativeVersion below is the internal-call set the mod reads through
+// SimLinkNative::Version; 18 to 21 added calls and nothing a reader sees, so this stays 17.
+constexpr int32_t kRingNativeVersion = 17;
+constexpr int32_t kNativeVersion = 21;  // 16: finished-machine predicate; 17: read-only actor-state snapshots and
+                                        // sequence-list exhaustion precheck;
+                                        // 18: the inactive-window idle, the initobj size, the stall watch;
+                                        // 19: the pacing switches (SacsPacing: TIMERQOS, PACEPROBE);
+                                        // 20: the main loop's draw-and-present skip (SacsNoPresent);
+                                        // 21: the root-motion switch (RootMotion, registered in every game).
+                                        // 2: SacsReadSeed / SacsWriteSeeds (tier 1); 3: tier 3 picks;
                                        // 4: site A' order log; 5: item 3 keyed Random draw (SacsRandomCounter);
                                        // 6: item 3's input log (SacsRandomCount, SacsRandomWord);
                                        // 7: GC rate gate (SacsGcCounter, SacsGcInterval);

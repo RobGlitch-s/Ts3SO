@@ -40,6 +40,21 @@ python scripts/stackctl.py logs
 Starting, restarting, or stopping game processes can affect an active local session. Do that
 only in an environment you control.
 
+Two `stackctl.py` flags: `--keep-server-quality` leaves the server's `Options.ini` as is (by default
+`simquality` and `texturequality` are set to 1 before the server game starts), and `--windows-desktop`
+selects the Windows desktop the game windows are launched on.
+
+## Mod checks and capture analysis
+
+| Tool | Purpose |
+|---|---|
+| `scripts/check-mod-runtime-api.ps1` | Look up every framework type and member the built mod DLLs reference in the game's own `mscorlib`/`System` (`refs/sims3/simcore_*`). The host compiler targets the full .NET 2.0 profile, but the game's embedded Mono is a trimmed one, and a missing API (for example `System.Diagnostics.Stopwatch`) crashes the interpreter natively instead of throwing. `make-mod.ps1` and `check-mod-compile.ps1` run it. |
+| `scripts/void_attrib.py` | Name the bridge commands that ran during each frame gap of a recorded ride, to tell a gap our own tools caused from one the game made itself. |
+| `scripts/gap_attrib.py` | Give each frame gap of a ride one cause (the mod's own work, a bridge command, or a game-side class such as routing, Mono, lock, GC or resource). |
+| `scripts/presentation_status.py` | Read the loaded presentation module's report and session counters without replaying or resetting them. |
+| `scripts/snapshot_field_index.py` | Offline index of snapshot fields and where the source references them; a lead for research, not proof that a field reaches a game. |
+| `tools/route_attachment_contract` | Runs the source-linked contract tests on the rig without the engine inputs, an installed game or the controller build. |
+
 ## Live scenarios
 
 `python scripts/scenarios.py --help` lists the scenario runner's operations. Start with

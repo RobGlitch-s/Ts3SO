@@ -21,6 +21,9 @@ namespace SimsOnlineServerHost
         }
 
         private readonly Dictionary<uint, Entry> mStates = new Dictionary<uint, Entry>();
+        // Server drivers whose machine left for its exit state on the server (an Xe line) with no state since: no
+        // longer current there, so nothing re-enters their last state (the reconcile resync, a re-resolve).
+        private readonly Dictionary<uint, bool> mExited = new Dictionary<uint, bool>();
         private long mOrder;
 
         internal int Count
@@ -51,16 +54,48 @@ namespace SimsOnlineServerHost
             entry.State = state;
             entry.Order = ++mOrder;
             mStates[serverDriver] = entry;
+            mExited.Remove(serverDriver);
         }
 
         internal void Forget(uint serverDriver)
         {
             mStates.Remove(serverDriver);
+            mExited.Remove(serverDriver);
+        }
+
+        // Xe|driver|state: the server's machine entered its exit state by its own flow. Its last state is forgotten
+        // and the driver reads as exited until the stream gives it a state again (Set). Returns the state the client
+        // last had for it (0: none), and its actor.
+        internal uint Exit(uint serverDriver, out uint actor)
+        {
+            Entry entry;
+            uint was = 0u;
+            actor = 0u;
+            if (mStates.TryGetValue(serverDriver, out entry))
+            {
+                was = entry.State;
+                actor = entry.Actor;
+                mStates.Remove(serverDriver);
+            }
+
+            if (mExited.Count < Capacity || mExited.ContainsKey(serverDriver))
+            {
+                mExited[serverDriver] = true;
+            }
+
+            return was;
+        }
+
+        // True when the server's machine for this driver has exited and the stream has given it no state since.
+        internal bool IsExited(uint serverDriver)
+        {
+            return mExited.ContainsKey(serverDriver);
         }
 
         internal void Clear()
         {
             mStates.Clear();
+            mExited.Clear();
         }
 
         internal bool TryGet(uint serverDriver, out uint actor, out uint state)

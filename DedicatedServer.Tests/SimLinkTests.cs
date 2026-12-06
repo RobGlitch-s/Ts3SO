@@ -449,7 +449,7 @@ internal static partial class Program
             "push-on" => (pushOn = true) ? "push=on,cursor=" + args[1] : null,
             "dump" when !pushOn && dumpReplies.Count > 0 => dumpReplies.Dequeue(),
             "push-off" => (pushOn = false) ? null : "push=off",
-            "push-targets" => "push=" + (pushOn ? "on" : "off"),
+            "push-targets" => "push=" + (pushOn ? "on" : "off") + ",cursor=10,sequence=12,targets=" + (args[1] == "-" ? 0 : args[1].Split(',').Length),
             "dump" when pushOn => null, // the mod refuses dumps while pushing
             "dump" when args[1] == fromNow => "seq=10;more=0\n",
             "dump" => "seq=" + args[1] + ";more=0\n",
@@ -479,7 +479,7 @@ internal static partial class Program
             Assert(writer.Publish(6, 12, "seq=12;more=0\n11|P|7|4|5\n12|R|7|9|6|0|1", 1), "page 12");
             session.WaitForPresentationWorkAsync(TimeSpan.FromSeconds(5), CancellationToken.None).GetAwaiter().GetResult();
             int lines = session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
-            Assert(host.SacsRecorderCalls.SequenceEqual(new[] { "push-targets 1,2", "snapshot 1,2", "snapshot-driver 7 0" }),
+            Assert(host.SacsRecorderCalls.Where(call => !call.StartsWith("snapshot-drivers ", StringComparison.Ordinal) /* this host answers one driver a call */).Select(call => call.StartsWith("snapshot-driver ", StringComparison.Ordinal) ? string.Join(" ", call.Split(' ').Take(3)) : call).SequenceEqual(new[] { "push-targets 1,2 posture-entry=1,2", "snapshot 1,2", "snapshot-driver 7 0" }),
                 "Targets, then history; no dump while pushing. Got " + string.Join(" / ", host.SacsRecorderCalls));
             Assert(lines == 3 && sent.Count == 1 && sent[0] is ServerEvent.SimAnimation animation
                 && animation.Lines.SequenceEqual(new[] { "0|A|7|1|1|2|3|0", "11|P|7|4|5", "12|R|7|9|6|0|1" }), "History then the pushed page's lines.");
@@ -684,13 +684,16 @@ internal static partial class Program
         SimLinkShadowReader inbound = SimLinkShadowReader.TryOpenByName(inName, out string reason) ?? throw new InvalidOperationException(reason);
         SimLinkShadowReader outbound = SimLinkShadowReader.TryOpenByName(outName, out reason) ?? throw new InvalidOperationException(reason);
         var sent = new List<string>();
+        var logged = new List<string>();
         bool modAccepts = true;
         Func<string, CancellationToken, Task<string?>> send = (subcommand, _) =>
         {
             sent.Add(subcommand);
-            return Task.FromResult<string?>(modAccepts ? "sidecar=off,client=off,ring=on" : "sidecar=off,client=off,ring=off");
+            return Task.FromResult<string?>(modAccepts
+                ? "sidecar=off,client=off,ring=on;recorder=on;stall=ringQuietMs:8120/ringStage:drain/slowMax:8100ms(yield)~line~0/O/1"
+                : "sidecar=off,client=off,ring=off");
         };
-        using SimLinkClientShadowSession session = SimLinkClientShadowSession.ForTest(outbound, inbound, _ => { }, send);
+        using SimLinkClientShadowSession session = SimLinkClientShadowSession.ForTest(outbound, inbound, logged.Add, send);
         using SimLinkShadowReader game = SimLinkShadowReader.TryOpenByName(inName, out reason) ?? throw new InvalidOperationException(reason);
         session.RingRearmDelay = TimeSpan.FromMilliseconds(300);
 
@@ -699,6 +702,11 @@ internal static partial class Program
         Assert(!session.MaybeRearmAsync(CancellationToken.None).GetAwaiter().GetResult(), "not before the delay");
         Thread.Sleep(400);
         Assert(session.MaybeRearmAsync(CancellationToken.None).GetAwaiter().GetResult() && sent.SequenceEqual(new[] { "sidecar-client-ring" }), "re-armed with the backlog held");
+        Assert(logged.Any(l => l.Contains("re-arm: the ring is the path again", StringComparison.Ordinal)
+                && l.EndsWith("the mod's tasks when it answered: ringQuietMs:8120/ringStage:drain/slowMax:8100ms(yield)~line~0/O/1", StringComparison.Ordinal)),
+            "the re-arm names what the mod's tasks were doing");
+        Assert(SimLinkClientShadowSession.StallWords("sidecar=off,ring=on") == "-" && SimLinkClientShadowSession.StallWords(null) == "-",
+            "a mod without the word");
         var read = new List<SimLinkShadowReader.Record>();
         game.Drain(read);
         Assert(read.Where(r => r.Lane == SimLinkShadowReader.LaneReplayLine).Select(r => r.Payload).SequenceEqual(new[] { "5|R|1|2|0" }),
@@ -784,6 +792,106 @@ internal static partial class Program
             Assert(writer.Publish(6, 14, "seq=14;more=0\n14|P|7|4|4", 4), "page 14");
             session.WaitForPresentationWorkAsync(TimeSpan.FromSeconds(5), CancellationToken.None).GetAwaiter().GetResult();
             Assert(clock.ElapsedMilliseconds < 300, "no interval: no hold: " + clock.ElapsedMilliseconds + " ms");
+        }
+        finally
+        {
+            SimLinkShadowSession.ServerRingOverride = null;
+        }
+    }
+
+    // Server ring path, the target lane: with an audience established, a target change's bridge round trips
+    // (push-targets, the fresh target's history snapshot) don't hold the pages. shower, suite 5: two town Sims joined
+    // the targets and every client's animation waited 640 ms behind push-targets on the serial bridge. While the
+    // change is in flight, an established driver's lines go out; a new driver's wait, and follow its history.
+    [Test("SimLink.TargetChangeDoesNotHoldPages")]
+    private static void AuthoritativeSessionTargetChangeDoesNotHoldPages()
+    {
+        SkipUnlessWindows();
+        const int ringSize = 65536;
+        string name = @"Local\SimsOnline.SimLink.test-targetlane-" + Guid.NewGuid().ToString("N");
+        using MemoryMappedFile file = MemoryMappedFile.CreateNew(name, SimLinkShadowReader.HeaderSize + ringSize);
+        using MemoryMappedViewAccessor view = file.CreateViewAccessor();
+        WriteTestHeader(view, ringSize);
+        using SimLinkShadowReader writer = SimLinkShadowReader.TryOpenByName(name, out string reason)
+            ?? throw new InvalidOperationException("open failed: " + reason);
+        SimLinkShadowReader reader = SimLinkShadowReader.TryOpenByName(name, out reason)
+            ?? throw new InvalidOperationException("open failed: " + reason);
+        using SimLinkShadowSession pages = SimLinkShadowSession.ForTest(reader, mirror: false);
+
+        InMemoryAuthoritativeHost host = new InMemoryAuthoritativeHost();
+        AuthoritativeSession session = new AuthoritativeSession(host) { SimLinkSessionOverride = pages };
+        string fromNow = PresentationStream.FromNowCursor.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        host.SacsRecorderHandler = args => args[0] switch
+        {
+            "ring-on" => "recorder=on;ring=on",
+            "push-on" => "push=on,cursor=" + args[1],
+            "push-off" => "push=off",
+            "push-targets" => "push=on,cursor=10,sequence=12,targets=" + (args[1] == "-" ? 0 : args[1].Split(',').Length),
+            "dump" when args[1] == fromNow => "seq=10;more=0\n",
+            "snapshot" when args[1] == "1" => "drivers=7",
+            "snapshot" when args[1] == "2" => "drivers=9",
+            "snapshot-driver" => "lines=1;next=-1\n0|A|" + args[1] + "|1|1|2|3|0",
+            _ => null
+        };
+        // The bridge is busy (another command holds it): the change's push-targets waits for this.
+        TaskCompletionSource<string?> bridgeFree = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.SacsRecorderAsyncHandler = (args, _) => args[0] == "push-targets" && args[1] == "1,2"
+            ? bridgeFree.Task.ContinueWith(_ => host.SacsRecorderHandler?.Invoke(args), TaskScheduler.Default)
+            : Task.FromResult(host.SacsRecorderHandler?.Invoke(args));
+        List<string> sent = new List<string>();
+        Func<IReadOnlyList<ServerEvent>, CancellationToken, Task<bool>> enqueue = (events, _) =>
+        {
+            lock (sent) sent.AddRange(events.OfType<ServerEvent.SimAnimation>().SelectMany(e => e.Lines));
+            return Task.FromResult(true);
+        };
+        SimSnapshot owner = new SimSnapshot(1uL, "Owner", 0uL, new Vector3Dto(0f, 0f, 0f), null, 1, null, 1000uL);
+        SimLinkShadowSession.ServerRingOverride = true;
+        try
+        {
+            session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
+            session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 1, "alice"), CancellationToken.None).GetAwaiter().GetResult();
+            session.HandleCommandAsync(new ClientCommand.ClaimSim(Guid.NewGuid(), 1, 1uL), CancellationToken.None).GetAwaiter().GetResult();
+            session.UpdateInterestLotIndex(new SimulationSnapshot(5L, "W", "S", GameSpeed.Normal, new List<SimSnapshot> { owner }, Array.Empty<ObjectSnapshot>()));
+            Assert(writer.Publish(6, 11, "seq=11;more=0\n11|P|7|1|1", 1), "page 11");
+            session.WaitForPresentationWorkAsync(TimeSpan.FromSeconds(5), CancellationToken.None).GetAwaiter().GetResult();
+            session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
+            Assert(sent.SequenceEqual(new[] { "0|A|7|1|1|2|3|0", "11|P|7|1|1" }), "The first audience: targets and history inline. Got " + string.Join(" / ", sent));
+
+            // A town Sim joins the targets while the bridge is busy.
+            sent.Clear();
+            session.UpdateInterestLotIndex(new SimulationSnapshot(6L, "W", "S", GameSpeed.Normal, new List<SimSnapshot>
+            {
+                owner,
+                new SimSnapshot(2uL, "Visitor", 0uL, new Vector3Dto(0f, 0f, 0f), null, null, null, 1000uL)
+            }, Array.Empty<ObjectSnapshot>()));
+            Assert(writer.Publish(6, 12, "seq=12;more=0\n12|P|7|2|2", 2), "page 12");
+            session.WaitForPresentationWorkAsync(TimeSpan.FromSeconds(5), CancellationToken.None).GetAwaiter().GetResult();
+            Task<int> tick = session.PublishPresentationAsync(enqueue, CancellationToken.None);
+            Assert(tick.Wait(TimeSpan.FromSeconds(2)), "The tick doesn't wait for the bridge.");
+            Assert(session.TargetChangeInFlight && sent.SequenceEqual(new[] { "12|P|7|2|2" }),
+                "An established driver's page goes out while push-targets waits. Got " + string.Join(" / ", sent));
+
+            // The mod already pushes the new target (its driver 9) before the history snapshot names it: held.
+            Assert(writer.Publish(6, 13, "seq=13;more=0\n13|P|9|1|1\n13|P|7|3|3", 3), "page 13");
+            session.WaitForPresentationWorkAsync(TimeSpan.FromSeconds(5), CancellationToken.None).GetAwaiter().GetResult();
+            Assert(session.PublishPresentationAsync(enqueue, CancellationToken.None).Wait(TimeSpan.FromSeconds(2)), "Still not waiting.");
+            Assert(sent.SequenceEqual(new[] { "12|P|7|2|2", "13|P|7|3|3" }), "Driver 7 goes on, driver 9 is held. Got " + string.Join(" / ", sent));
+
+            // The bridge frees: push-targets, then the history snapshot, on the lane; the held line follows its history.
+            bridgeFree.SetResult(null);
+            DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (!sent.Contains("13|P|9|1|1") && DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(20);
+                session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
+            }
+
+            Assert(sent.SequenceEqual(new[] { "12|P|7|2|2", "13|P|7|3|3", "0|A|9|1|1|2|3|0", "13|P|9|1|1" }),
+                "The new target's history, then its held line. Got " + string.Join(" / ", sent));
+            List<string> calls = host.SacsRecorderCalls.Where(call => !call.StartsWith("snapshot-driver", StringComparison.Ordinal)).ToList();
+            int pushed = calls.FindIndex(call => call.StartsWith("push-targets 1,2", StringComparison.Ordinal));
+            Assert(pushed >= 0 && calls.IndexOf("snapshot 2") > pushed, "Targets, then the history snapshot. Got " + string.Join(" / ", calls));
+            Assert(!session.TargetChangeInFlight, "nothing left in flight");
         }
         finally
         {

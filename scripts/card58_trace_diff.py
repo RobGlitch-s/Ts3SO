@@ -199,6 +199,10 @@ def fixture_rows():
         {"op": "diag", "report": "clockDay=0;clockHours=12;clockMinutes=2", "now": 29999},
         {"op": "diag", "report": "clockDay=0;clockHours=12;clockMinutes=2", "now": 30000},
         {"op": "history", "connection": 2, "drivers": "drivers=1,2",
+         "pages": [{"report": f"lines=1;next={i + 1}\n0|opaque|{i}"} for i in range(15)]
+                  + [{"report": "lines=1;next=-1\n0|opaque|15"},
+                     {"report": "lines=1;next=-1\n0|opaque|end"}]},
+        {"op": "history", "connection": 2, "drivers": "drivers=1,2",
          "pages": [{"report": f"lines=1;next={i + 1}\n0|opaque|{i}"} for i in range(16)]
                   + [{"report": "lines=1;next=-1\n0|opaque|end"}]},
         {"op": "presentation", "report": "seq=999;more=0\n" + "\n".join(f"{i}|opaque|line" for i in range(401)), "tick": 5},
@@ -300,6 +304,8 @@ def main(argv=None):
                "equal": all(row["equal"] for row in evidence), "unavailable_bulk_parts": unavailable,
                "history_trimmed": sum(row.get("history_trimmed", 0) for row in all_actual),
                "history_trimmed_oracle": sum(row.get("history_trimmed", 0) for row in all_expected),
+               "history_failed": sum(1 for row in all_actual if row.get("history_failed") is True),
+               "history_failed_oracle": sum(1 for row in all_expected if row.get("history_failed") is True),
                "real_captures": len(records),
                "full_recorded_snapshot_parity": unavailable == 0 and bool(records) and all(row["equal"] for row in evidence)}
     (args.artifact_dir / "trace_diff.jsonl").write_text(

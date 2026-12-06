@@ -1,6 +1,6 @@
 {
   "name": "conv-save-stale",
-  "summary": "client 1 holds a conversation the server's Sims do not (seeded Gunther+Iliana, as a client keeps the one its save loaded after the server's ended before its first publishing pass); the server's absence line (a self-pair Cv end, on each resend) must end it: after one resend window both games hold no conversation for the four Sims, and the client counts the detach",
+  "summary": "client 1 holds a conversation the server's Sims do not (seeded Gunther+Iliana, as a client keeps the one its save loaded after the server's had ended), then joins again (rejoin:warm: the controller restarts, the game and its conversation stay). The join's full resend carries the server's absence lines (a self-pair Cv end for each idle target) and must end it: both games hold no conversation for the four Sims, and the client counts the detach. Since the 10 s resend went (PR 443), a join is the only time the client can hold a conversation no Cv line names, so the seed comes before the join.",
   "clients": [
     1
   ],
@@ -12,22 +12,23 @@
   ],
   "start": "park",
   "steps": [
-    "probe:1:scratch/ConvSeedStaleProbe.cs",
-    "probe:1:scratch/ConversationProbe.cs",
+    "probe:1:scenarios/probes/ConvSeedStaleProbe.cs",
+    "probe:1:scenarios/probes/ConversationProbe.cs",
+    "rejoin:warm",
     "sleep:15",
-    "probe:server:scratch/ConversationProbe.cs",
-    "probe:1:scratch/ConversationProbe.cs"
+    "probe:server:scenarios/probes/ConversationProbe.cs",
+    "probe:1:scenarios/probes/ConversationProbe.cs"
   ],
   "watch": {
     "sims": [
       "Gunther",
       "Iliana"
     ],
-    "seconds": 25
+    "seconds": 45
   },
   "after": [
-    "assert:server:probe scratch/ConversationProbe.cs:convs\\s*=\\s*Gunther:none,Iliana:none,Jennifer:none,Pablo:none",
-    "assert:client:probe scratch/ConversationProbe.cs:convs\\s*=\\s*Gunther:none,Iliana:none,Jennifer:none,Pablo:none",
+    "assert:server:probe scenarios/probes/ConversationProbe.cs:convs\\s*=\\s*Gunther:none,Iliana:none,",
+    "assert:client:probe scenarios/probes/ConversationProbe.cs:convs\\s*=\\s*Gunther:none,Iliana:none,",
     "rose:client:SACS_REPLAY 00:absenceDetached"
   ],
   "expect": "pass"

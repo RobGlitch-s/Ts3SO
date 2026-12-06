@@ -155,6 +155,9 @@ jobs:
         shell: pwsh
         run: |
           $required = @(
+            "refs/sims3/simcore_00.dll",
+            "refs/sims3/simcore_01.dll",
+            "refs/sims3/simcore_02.dll",
             "refs/sims3/scripts_00.dll",
             "refs/sims3/scripts_01.dll",
             "refs/sims3/scripts_02.dll",
@@ -205,8 +208,7 @@ jobs:
     # Builds the SimLink sidecar (native x86, CMake + MSVC) with the repo's own build command, then runs the
     # SimLink cases of the .NET suite, which skip on Linux: named memory maps, and the native ring code
     # (SimLink/build/Release/simlink_selftest.exe) against the .NET reader. --fail-on-skip fails the job if a
-    # case still skips here. windows-latest has Visual Studio 2026 only, hence the generator (sidecar.py's
-    # default is Visual Studio 2022).
+    # case still skips here.
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
@@ -235,3 +237,26 @@ jobs:
 
       - name: Run the SimLink cases, failing on any skip
         run: dotnet run --project DedicatedServer.Tests/SimsOnline.DedicatedServer.Tests.csproj -- --filter SimLink --fail-on-skip
+
+  launcher-windows:
+    # The player launcher's own tests and lints. release.yml runs them only when a release is cut, so a pull request
+    # that changes host selection, claims or the updater was never tested before this job.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the Windows player launcher
+        shell: pwsh
+        working-directory: rust/sims3online_launcher
+        run: cargo test --locked
+
+      - name: Lint the Windows player launcher
+        shell: pwsh
+        working-directory: rust/sims3online_launcher
+        run: cargo clippy --locked --all-targets -- -D warnings

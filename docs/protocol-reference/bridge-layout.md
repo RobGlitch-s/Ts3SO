@@ -35,7 +35,7 @@ The bulk sub-region begins at byte 65,600. Its first 32 bytes are a distinct mar
 
 A single 4 KiB ping-pong slot forced the producer to wait on each consumed marker. With eight host-to-controller slots and eight controller-to-host slots, control lines can be pipelined independently in each direction while the command writer remains serialized. The bulk area prevents megabyte snapshots and diagnostic blobs from being encoded as huge control strings. A normal control payload that exceeds 4,080 bytes must be chunked or moved to bulk; it is not safe to increase the slot size unilaterally.
 
-`DefaultHelloCaps` is `multi-slot=16,bulk=4x512k,layout=11,snapshot2=1`. The hello advertises those local bridge capabilities; it is not the public socket `HELLO|1`.
+`DefaultHelloCaps` is `multi-slot=16,bulk=4x512k,layout=11,snapshot2=1`. The hello advertises those local bridge capabilities; it is not the public socket `HELLO|1`. A mod that accepts grouped animation replay appends `sacs-replay-bulk=1`. For those clients, one `BULK_REF` of kind `sacs-replay` carries up to eight ordinary replay frames. Its acknowledgement follows application of the last frame.
 
 ## Host outbound queue
 

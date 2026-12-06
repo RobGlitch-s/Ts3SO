@@ -12,6 +12,14 @@ namespace SimsOnlineServerHost
     {
         public const int MaxEntriesPerReply = 24;
 
+        // Both IDs identify a native Sim instance. The engine can reuse an ObjectId.
+        public static bool ContainsInstance(System.Collections.Generic.Dictionary<ulong, ulong> actors,
+            ulong objectId, ulong simDescriptionId)
+        {
+            ulong currentDescription;
+            return actors.TryGetValue(objectId, out currentDescription) && currentDescription == simDescriptionId;
+        }
+
         public static string FormatSpawn(ulong objectId, ulong simDescriptionId, ulong lotId, float x, float y, float z)
         {
             System.Globalization.CultureInfo c = System.Globalization.CultureInfo.InvariantCulture;

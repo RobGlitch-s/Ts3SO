@@ -16,5 +16,5 @@
     "sims:Jennifer --machines --props",
     "capture:Jennifer:2"
   ],
-  "expect": "known-failing: the food props near Jennifer differ (FoodProp in a bowl/plate set; walk start, end and facing were fixed 2026-10-15) Ticket: ."
+  "expect": "known-failing: client copies jump 1.2-2.1 m and turn 67 deg while standing at the fridge, on every client, still in suite 12 (20261206-092025, with PRs 407/408 in: walking=0, standing idle machine e9a2077ed45629ff:2689084685; suite 11 0.8-1.7 m). So it is not the door hand-off that 407 fixed; the writer is unnamed. Ticket: ."
 }

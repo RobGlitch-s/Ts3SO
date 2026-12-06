@@ -6,18 +6,18 @@
     2
   ],
   "steps": [
-    "probe:server:scratch/PaperPlaceProbe.cs",
+    "probe:server:scenarios/probes/PaperPlaceProbe.cs",
     "sleep:3",
-    "probe:server:scratch/PaperStateProbe.cs",
+    "probe:server:scenarios/probes/PaperStateProbe.cs",
     "cpick:2:id:{paper} GetNewspaperChooser --name Weather",
     "notice:2:20:Can't do",
     "sleep:3",
     "menudiff:2:Pablo:id:{paper}:only=Weather",
     "menudiff:2:Pablo:id:{paper}",
-    "probe:server:scratch/PaperFreshProbe.cs",
+    "probe:server:scenarios/probes/PaperFreshProbe.cs",
     "sleep:6",
     "menudiff:2:Pablo:id:{paper}",
-    "probe:server:scratch/PaperOldProbe.cs"
+    "probe:server:scenarios/probes/PaperOldProbe.cs"
   ],
   "watch": {
     "sims": [

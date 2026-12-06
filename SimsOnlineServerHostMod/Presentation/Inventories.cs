@@ -16,14 +16,13 @@ namespace SimsOnline.Presentation
     // unhidden), and an item that left on the server is not dropped on the lot here. An item the server's owner holds
     // that the copy does not comes out of any other inventory it is in on this client and goes in with
     // TryToAddTemporary: TryToAdd destroys an item added to an NPC Sim's inventory (Inventory.AddInternal's purge,
-    // Inventory.cs:1199), and on a client the other player's Sims can be NPCs. An item this client has no object for is
-    // counted, not made, and one in use here (its own copy's interaction) stays until the next set. Never ForceAdd:
+    // Inventory.cs:1199), and on a client the other player's Sims can be NPCs. An item without a usable object
+    // description is counted, not made, and one in use here (its own copy's interaction) stays until the next set. Never ForceAdd:
     // when the add is refused it places the item in the world (PlaceAtGoodLocation).
     // Items the server made at runtime have ids no client has, and the client's copy of the owner holds its own object
     // instead (Milton Tong's BookGeneral, 2026-10-21): taking that out left it in neither the inventory nor the scene.
-    // Only an item some server set named comes out. The client's own item (never named) is paired with a missing server
-    // item of the same type (InventorySet.Pair, the line's types) and becomes that item's alias (PresentationApi.MatchObject,
-    // as the stream pairs placed furniture), or else stays where it is (ownKept).
+    // Object descriptions normally create/alias the server item before membership replay. Only a unique type match is
+    // used as a fallback; ambiguous same-type objects stay unmapped rather than receiving arbitrary identities.
     internal static class Inventories
     {
         private const int NamedCapacity = 50000;
@@ -44,8 +43,11 @@ namespace SimsOnline.Presentation
         // This client's object ids that a server set has named (its copy of a server item).
         private static readonly Dictionary<ulong, bool> sNamed = new Dictionary<ulong, bool>();
 
+        // A presentation reset destroys the copies made here and unpairs this client's own items, so none of them is a
+        // server item's copy any more: the next session's sets name them again (or pair them again) as they come.
         internal static void Reset()
         {
+            sNamed.Clear();
         }
 
         internal static string Report()

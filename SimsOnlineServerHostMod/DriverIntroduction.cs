@@ -120,5 +120,14 @@ namespace SimsOnlineServerHost
 
             return late ? CopyOnSeeds : CopyOnSpare;
         }
+
+        // Whether an AS| line sent now falls in the copy-on window: the server's copy is on, but the switch has not been
+        // seen yet (switchSeen false: CopyOnTick takes its list on the next tick) or its resend has not gone out
+        // (resendPending). The clients turn their copy on after the server, so one may skip that line; the resend
+        // covers the driver (SacsRecorder.SendSeeds marks it MetWithoutSeeds).
+        internal static bool InCopyOnWindow(bool switchSeen, bool resendPending)
+        {
+            return !switchSeen || resendPending;
+        }
     }
 }

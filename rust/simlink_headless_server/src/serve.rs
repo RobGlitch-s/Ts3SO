@@ -173,6 +173,8 @@ struct Peer {
     output: Vec<u8>,
     written: usize,
     welcomed: bool,
+    /// The public protocol version this peer's hello declared (and its WELCOME echoed).
+    version: u64,
     close: bool,
     hello_deadline: Instant,
     admin: bool,
@@ -329,7 +331,7 @@ fn run_actor<D: GameDriver>(
                             if admin { server.set_admin(ConnId(token.0 as u64)); }
                             peers.insert(token, Peer {
                                 socket, input: Vec::new(), cr_at_cap: false, output: Vec::new(), written: 0,
-                                welcomed: false, close: false,
+                                welcomed: false, version: 0, close: false,
                                 hello_deadline: Instant::now() + PEER_TIMEOUT,
                                 admin, relay: false, remote, last_seq: 0,
                                 presentation_sent: 0, presentation_lines: 0, presentation_attempt: 0,
@@ -423,8 +425,8 @@ fn run_actor<D: GameDriver>(
             // Card 10 measures stalled pump windows, not time between sparse
             // recorder events. Empty pumps still advance the observation.
             let pump_end_ms = clock();
-            let gap = presentation_gap.observe(pump_end_ms, joining
-                && routed_events.iter().any(|event| event.event.kind == "SimAnimation"),
+            let gap = presentation_gap.observe_pump(pump_end_ms, joining,
+                routed_events.iter().any(|event| event.event.kind == "SimAnimation"),
                 stream.options.presentation_poll_ms);
             if cfg!(feature = "join-gap-trace") && gap > 1 {
                 eprintln!("serve_report|presentation_join_gap|windows={gap}|pump_ms={}|joined={}|start_ms={pump_start_ms}|end_ms={pump_end_ms}",
@@ -728,7 +730,7 @@ fn read_peer<D: GameDriver>(peer: &mut Peer, id: ConnId, server: &mut Server, dr
                 } else if bridge_exited && peer.welcomed {
                     (err(0, RefusalCode::NotRun, "-", &hex_encode("process_exited")), false)
                 } else if peer.welcomed {
-                    dispatch(server, driver, id, &peer.input, stream)
+                    dispatch(server, driver, id, &peer.input, stream, peer.version)
                 } else {
                     resume_hello(peer, id, server, driver, stream, now_ms)
                 };
@@ -754,7 +756,7 @@ fn read_peer<D: GameDriver>(peer: &mut Peer, id: ConnId, server: &mut Server, dr
 fn resume_hello<D: GameDriver>(peer: &mut Peer, id: ConnId, server: &mut Server,
     driver: &mut D, stream: &mut Stream, now_ms: u64) -> (Vec<u8>, bool) {
     let epoch = server.epoch;
-    let (welcome, close) = hello(&peer.input, epoch, &mut peer.welcomed, peer.admin);
+    let (welcome, close) = hello(&peer.input, epoch, &mut peer.welcomed, &mut peer.version, peer.admin);
     if close { return (welcome, close); }
     let declaration = w::decode_hello(&w::split(&peer.input).expect("accepted hello")).expect("accepted hello");
     let Some(cap) = declaration.caps.get("resume") else { return (welcome, false); };
@@ -789,7 +791,7 @@ fn resume_hello<D: GameDriver>(peer: &mut Peer, id: ConnId, server: &mut Server,
     (reply, false)
 }
 
-fn hello(raw: &[u8], epoch: u32, welcomed: &mut bool, admin: bool) -> (Vec<u8>, bool) {
+fn hello(raw: &[u8], epoch: u32, welcomed: &mut bool, version: &mut u64, admin: bool) -> (Vec<u8>, bool) {
     match w::split(raw) {
         Ok(_) => match w::judge_hello(raw).or_else(|error| {
             if admin && matches!(error, w::HelloRefusal::Rejected(w::HelloToken::MissingSimlinkRing | w::HelloToken::MissingWorldFromServer)) {
@@ -797,9 +799,10 @@ fn hello(raw: &[u8], epoch: u32, welcomed: &mut bool, admin: bool) -> (Vec<u8>, 
                 w::decode_hello(&fields).map_err(|_| w::HelloRefusal::BadLine)
             } else { Err(error) }
         }) {
-            Ok(_) => {
+            Ok(hello) => {
                 *welcomed = true;
-                (w::encode_welcome(&Welcome { version: 1, epoch, server_caps: String::new() })
+                *version = hello.version;
+                (w::encode_welcome(&Welcome { version: hello.version, epoch, server_caps: String::new() })
                     .expect("validated welcome").into_bytes(), false)
             }
             Err(w::HelloRefusal::Rejected(token)) => (
@@ -815,7 +818,28 @@ fn err(corr: u64, code: RefusalCode, verb: &str, detail: &str) -> Vec<u8> {
         .expect("validated refusal").into_bytes()
 }
 
-fn dispatch<D: GameDriver>(server: &mut Server, driver: &mut D, id: ConnId, raw: &[u8], stream: &mut Stream) -> (Vec<u8>, bool) {
+/// `RequestEntityBaseline <entityWireId>` (public protocol v2): a fresh history baseline of one
+/// streamed entity for the requesting connection alone, answered at once with an ACK or a named
+/// refusal. A v1 session never had the verb, so it gets the v1 answer for an unknown verb.
+fn entity_baseline<D: GameDriver>(cmd: &Command, version: u64, target: Option<ConnId>, stream: &mut Stream,
+    driver: &D) -> Vec<u8> {
+    if version < crate::messages::ENTITY_BASELINE_PROTOCOL_VERSION {
+        return err(cmd.corr, RefusalCode::BadLine, &cmd.verb, "");
+    }
+    let [entity] = cmd.args.as_slice() else { return err(cmd.corr, RefusalCode::BadLine, &cmd.verb, ""); };
+    let Some(entity) = entity.parse::<u64>().ok().filter(|_| !entity.starts_with(['+', '0'])) else {
+        return err(cmd.corr, RefusalCode::BadLine, &cmd.verb, "");
+    };
+    let Some(conn) = target else { return err(cmd.corr, RefusalCode::NotJoined, &cmd.verb, ""); };
+    match stream.request_entity_baseline(conn, entity, driver) {
+        Ok(()) => w::encode_ack(&crate::messages::Ack { corr: cmd.corr, verb: cmd.verb.clone(), fields: vec![entity.to_string()] })
+            .expect("validated ack").into_bytes(),
+        Err(reason) => err(cmd.corr, RefusalCode::NotRun, &cmd.verb, &hex_encode(reason)),
+    }
+}
+
+fn dispatch<D: GameDriver>(server: &mut Server, driver: &mut D, id: ConnId, raw: &[u8], stream: &mut Stream,
+    version: u64) -> (Vec<u8>, bool) {
     let fields = match w::split(raw) {
         Ok(fields) => fields, Err(_) => return (err(0, RefusalCode::BadLine, "-", ""), false),
     };
@@ -837,9 +861,13 @@ fn dispatch<D: GameDriver>(server: &mut Server, driver: &mut D, id: ConnId, raw:
     let requester_id = server.connection(id).map_or(id, |connection| connection.event_id);
     let tick = stream.last_tick.max(0) as u64;
     let mut driver_failure = None;
+    let baseline_target = if admin { server.active_connection(cmd.player_id) } else { Some(id) };
     let result = server.handle_command(id, &cmd, |cmd: &Command| {
         if admin && cmd.verb == "JoinSession" { return err(cmd.corr, RefusalCode::UnauthorizedClientInsertion, &cmd.verb, ""); }
         if duplicate_join { return err(cmd.corr, RefusalCode::BadLine, &cmd.verb, ""); }
+        if cmd.verb == crate::wire_v1::TAG_REQUEST_ENTITY_BASELINE {
+            return entity_baseline(cmd, version, baseline_target, stream, &*driver);
+        }
         driver.adjudicate_for(requester_id, cmd).unwrap_or_else(|error| {
             eprintln!("serve_report|command_driver_failure|verb={}|{error}", cmd.verb);
             driver_failure = Some(error.0.clone());
@@ -1104,7 +1132,7 @@ mod tests {
         stream.joined(old);
         stream.history_trimmed.insert(old, 3);
         server.connect(new);
-        let (reply, close) = dispatch(&mut server, &mut driver, new, b"CMD|1|JoinSession|1|7|61|~", &mut stream);
+        let (reply, close) = dispatch(&mut server, &mut driver, new, b"CMD|1|JoinSession|1|7|61|~", &mut stream, 1);
         assert!(reply.starts_with(b"ACK|1|JoinSession|ok|resume_token="));
         assert!(!close);
         assert!(server.connection(old).is_none());
@@ -1122,7 +1150,7 @@ mod tests {
         socket.set_nonblocking(true).unwrap();
         (Peer {
             socket: mio::net::TcpStream::from_std(socket), input: raw.into(),
-            cr_at_cap: false, output: vec![], written: 0, welcomed: false, close: false,
+            cr_at_cap: false, output: vec![], written: 0, welcomed: false, version: 0, close: false,
             hello_deadline: Instant::now(), admin: false, relay: false, remote, last_seq: 0,
             presentation_sent: 0, presentation_lines: 0, presentation_attempt: 0, presentation_last_queued: 0,
             relay_gaps: 0, presentation_kinds: std::collections::BTreeMap::new(),
@@ -1198,8 +1226,8 @@ mod tests {
         let id = ConnId(1);
         server.connect(id);
         let raw = b"CMD|1|JoinSession|1|7|61|~";
-        let first = dispatch(&mut server, &mut driver, id, raw, &mut stream).0;
-        assert_eq!(dispatch(&mut server, &mut driver, id, raw, &mut stream).0, first);
+        let first = dispatch(&mut server, &mut driver, id, raw, &mut stream, 1).0;
+        assert_eq!(dispatch(&mut server, &mut driver, id, raw, &mut stream, 1).0, first);
         assert_eq!(driver.sent_count(), 1);
         let issued = String::from_utf8(first).unwrap().split("resume_token=").nth(1).unwrap().to_owned();
         assert!(w::valid_resume_token(&issued));
@@ -1211,7 +1239,7 @@ mod tests {
         }
         server.leave(id);
         assert_eq!(server.disconnected_session(&issued), None);
-        let second = dispatch(&mut server, &mut driver, id, b"CMD|2|JoinSession|2|7|61|~", &mut stream).0;
+        let second = dispatch(&mut server, &mut driver, id, b"CMD|2|JoinSession|2|7|61|~", &mut stream, 1).0;
         let second = String::from_utf8(second).unwrap().split("resume_token=").nth(1).unwrap().to_owned();
         assert_ne!(issued, second);
         server.connection_mut(id).unwrap().ring.mark_disconnected(0, 100);
@@ -1220,7 +1248,7 @@ mod tests {
         server.join(ConnId(2), 7);
         assert_eq!(server.disconnected_session(&second), None, "cold join retires old credential");
         server.connect(ConnId(3));
-        let third = dispatch(&mut server, &mut driver, ConnId(3), b"CMD|1|JoinSession|1|8|61|~", &mut stream).0;
+        let third = dispatch(&mut server, &mut driver, ConnId(3), b"CMD|1|JoinSession|1|8|61|~", &mut stream, 1).0;
         let third = String::from_utf8(third).unwrap().split("resume_token=").nth(1).unwrap().to_owned();
         server.connection_mut(ConnId(3)).unwrap().ring.mark_disconnected(0, 100);
         server.epoch = 8;
@@ -1234,12 +1262,12 @@ mod tests {
         let mut stream = Stream::new(StreamOptions::default());
         let id = ConnId(1);
         server.connect(id);
-        assert!(dispatch(&mut server, &mut driver, id, b"CMD|1|JoinSession|1|7|61|~", &mut stream).0.starts_with(b"ACK|1|JoinSession|ok|resume_token="));
+        assert!(dispatch(&mut server, &mut driver, id, b"CMD|1|JoinSession|1|7|61|~", &mut stream, 1).0.starts_with(b"ACK|1|JoinSession|ok|resume_token="));
         let after_join = server.connection(id).unwrap().next_seq;
-        assert_eq!(dispatch(&mut server, &mut driver, id, b"CMD|2|LeaveSession|2|7", &mut stream).0, b"ACK|2|LeaveSession|ok");
+        assert_eq!(dispatch(&mut server, &mut driver, id, b"CMD|2|LeaveSession|2|7", &mut stream, 1).0, b"ACK|2|LeaveSession|ok");
         let after_leave = server.connection(id).unwrap().next_seq;
         assert!(after_leave > after_join);
-        assert!(dispatch(&mut server, &mut driver, id, b"CMD|3|JoinSession|3|7|61|~", &mut stream).0.starts_with(b"ACK|3|JoinSession|ok|resume_token="));
+        assert!(dispatch(&mut server, &mut driver, id, b"CMD|3|JoinSession|3|7|61|~", &mut stream, 1).0.starts_with(b"ACK|3|JoinSession|ok|resume_token="));
         assert!(server.connection(id).unwrap().next_seq > after_leave);
     }
 }

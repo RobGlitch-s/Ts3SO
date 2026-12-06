@@ -1,0 +1,27 @@
+[package]
+name = "sims3online_launcher"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Fast-compiling pure-std player and host launcher for Sims3Online"
+
+# Independent workspace so building never triggers rebuilds of other crates in rust/.
+[workspace]
+
+[[bin]]
+name = "sims3online_launcher"
+path = "src/main.rs"
+
+# Zero external dependencies — pure Rust std only.
+[dependencies]
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

@@ -1,12 +1,13 @@
 {
   "name": "two-same-chair",
-  "summary": "Both players pick the same dining chair at once: the server seats Jennifer, and player 2 is told Pablo can't",
+  "summary": "Both players pick the same dining chair, player 2 while the server's Jennifer is already on her way to it: the server seats Jennifer, and player 2 is told Pablo can't. The picks are ordered because two picks made at once reach the server through two games in no fixed order, and the game gives the chair to whichever Sim gets there first (suites 20261205-183930 and -204954: Pablo's Sit started 28 ms before Jennifer's and he sat)",
   "clients": [
     1,
     2
   ],
   "steps": [
     "cpick:1:ChairDining Sit --near Jennifer",
+    "until:server:Jennifer:^(?:[^|]*\\|){9}[^|]*Sit:20",
     "cpick:2:ChairDining Sit --near Jennifer",
     "until:server:Jennifer:SittingPosture:45",
     "notice:2:45:Can't do .Sit",

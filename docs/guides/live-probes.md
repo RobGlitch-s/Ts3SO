@@ -23,6 +23,21 @@ To compile those rendered templates, omit `--render-only` after supplying the le
 toolchain and permitted local reference assemblies. The final command lists the bridge
 command vocabulary; it does not mutate the game.
 
+For scratch probes, stage all ten local reference DLLs listed in the
+[setup guide](easy-setup.md#cleanroom-boundaries-and-supplying-refssims3-locally), or set `SIMSONLINE_GAME_ASSEMBLIES`
+to a directory containing that set. `probe_check.py` and `bridgectl.py probe` use the
+same compiler path. With the three `simcore` assemblies present, it checks the probe
+against the game's stripped .NET API before uploading a DLL. For example,
+`System.Diagnostics.Process.GetCurrentProcess` and `Convert.ToBase64String` fail
+at compile time in this mode. A historical setup with only the seven engine DLLs
+can still compile against desktop .NET and prints a runtime-unchecked warning.
+Changing a staged reference invalidates the live probe cache automatically.
+
+On a Linux host without PowerShell, the same Python commands use Mono's `mcs`
+from `PATH` or the compiler from an installed Wine Mono package. Supply the
+full ten reference DLLs. The compiler checks C# 2 syntax and the game's API.
+Set `WINEPREFIX` when using a dedicated Wine installation.
+
 ## Probe contract and report shape
 
 A source can expose a public type with `public static string Run()`. The compiler targets the game's legacy x86 runtime. `bridgectl` recognizes a report envelope containing fields such as `loaded`, `asm`, `type`, and `run`; the probe's output can carry a semicolon-separated `key=value` header followed by detail lines. Keep field names stable enough for reproducible comparisons, and emit a failure rather than a misleading partial success.

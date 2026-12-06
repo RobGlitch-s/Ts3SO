@@ -1,0 +1,20 @@
+{
+  "name": "despawn-standing",
+  "summary": "W3 control for despawn-mid-walk: the server destroys the town Sim Leaver (LeaverSpawnProbe) while it stands, autonomy held (LeaverDespawnStandingProbe, ok=false if it walks). Each client's copy has no walk run out, so CopyLeaving destroys it at once: DIAG_STATE leaving= destroyedNow rises, waiting stays 0, and no game has a Leaver left (LeaverCountProbe)",
+  "steps": [
+    "probe:server:scenarios/probes/LeaverSpawnProbe.cs",
+    "sleep:8",
+    "probe:1:scenarios/probes/LeaverShownProbe.cs",
+    "act:Leaver --clear --stand --hold",
+    "sleep:2",
+    "probe:server:scenarios/probes/LeaverDespawnStandingProbe.cs",
+    "sleep:5"
+  ],
+  "after": [
+    "rose:client:DIAG_STATE:destroyedNow",
+    "assert:client:DIAG_STATE:leaving\\s*=\\s*waiting:0/",
+    "assert:server:probe scenarios/probes/LeaverCountProbe.cs:leavers\\s*=\\s*0\\b",
+    "assert:client:probe scenarios/probes/LeaverCountProbe.cs:leavers\\s*=\\s*0\\b"
+  ],
+  "expect": "pass"
+}

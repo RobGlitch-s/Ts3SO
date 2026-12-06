@@ -41,6 +41,7 @@ pub mod trace;
 pub mod card58_scorecard;
 pub mod bridge_driver;
 pub mod nav_sync;
+pub mod nhd_nav_bridge;
 pub mod error;
 pub mod guest_mem32;
 pub mod idmap;
@@ -48,6 +49,7 @@ pub mod messages;
 pub mod session;
 pub mod serve;
 pub mod scorecard;
+pub mod static_bootstrap;
 pub mod transport;
 pub mod wire_v1;
 
@@ -60,6 +62,7 @@ pub use guest_mem32::{GuestProcess, ProcessGuest32};
 pub use idmap::IdMap;
 pub use session::{CachedReply, CommandOutcome, ConnId, Connection, Refusal, Server};
 pub use bridge_driver::BridgeGameDriver;
+pub use static_bootstrap::StaticBootstrapDriver;
 pub use transport::{DriverError, FakeDriver, GameDriver};
 pub use wire_v1::{
     b64_decode, b64_encode, decode_ack, decode_bulk, decode_command, decode_err, decode_event,

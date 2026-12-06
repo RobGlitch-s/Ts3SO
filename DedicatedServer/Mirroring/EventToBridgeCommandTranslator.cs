@@ -27,7 +27,9 @@ public static class EventToBridgeCommandTranslator
 {
     private static readonly IReadOnlyList<BridgeCommand> Empty = Array.Empty<BridgeCommand>();
 
-    public static IReadOnlyList<BridgeCommand> Translate(ServerEvent serverEvent)
+    public static IReadOnlyList<BridgeCommand> Translate(ServerEvent serverEvent) => Translate(serverEvent, 0);
+
+    internal static IReadOnlyList<BridgeCommand> Translate(ServerEvent serverEvent, int maxReplayBatches)
     {
         return serverEvent switch
         {
@@ -86,10 +88,7 @@ public static class EventToBridgeCommandTranslator
                     Guid.NewGuid(),
                     new SimDescriptionPayload(data.SimDescriptionId, data.PropertyStream, data.ResKeyTable, data.ObjectIdTable))
             },
-            // presentation stream: one SACS_REPLAY per bridge frame.
-            ServerEvent.SimAnimation animation => PresentationStream.ReplayBatches(animation.Lines)
-                .Select(batch => (BridgeCommand)new BridgeCommand.SacsReplay(Guid.NewGuid(), batch))
-                .ToArray(),
+            ServerEvent.SimAnimation animation => ReplayCommands(animation, maxReplayBatches),
             ServerEvent.HouseholdFundsChanged hfc => new BridgeCommand[]
             {
                 new BridgeCommand.ApplyCash(Guid.NewGuid(), hfc.HouseholdId, hfc.Funds)
@@ -100,6 +99,24 @@ public static class EventToBridgeCommandTranslator
             },
             _ => Empty
         };
+    }
+
+    private static IReadOnlyList<BridgeCommand> ReplayCommands(ServerEvent.SimAnimation animation, int maxReplayBatches)
+    {
+        var frames = PresentationStream.ReplayBatches(animation.Lines);
+        // A single oversized line keeps its original handling; grouping it would turn a single-frame
+        // failure into a refusal of adjacent valid frames.
+        if (maxReplayBatches < 2 || frames.Count < 2 || frames.Any(frame => frame.Count == 1
+            && System.Text.Encoding.UTF8.GetByteCount(frame[0]) > SimsOnlineServerHost.ReplayBatchGroup.MaxBatchBytes))
+        {
+            return frames.Select(frame => (BridgeCommand)new BridgeCommand.SacsReplay(Guid.NewGuid(), frame)).ToArray();
+        }
+
+        return frames.Chunk(maxReplayBatches)
+            .Select(group => group.Length == 1
+                ? (BridgeCommand)new BridgeCommand.SacsReplay(Guid.NewGuid(), group[0])
+                : new BridgeCommand.SacsReplayGroup(Guid.NewGuid(), group.Select(frame => frame.ToArray()).ToArray()))
+            .ToArray();
     }
 
     // emit batched APPLY_POSITIONS instead of one APPLY_POSITION per Sim. A ~71-Sim

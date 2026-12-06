@@ -22,7 +22,13 @@
     <RootNamespace>DedicatedServer.Tests</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\SimsOnlineServerHostMod\AnimationSafety.cs" Link="Linked\AnimationSafety.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\SacsRecorder.cs" Link="Linked\SacsRecorder.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\DriverLiveness.cs" Link="Linked\DriverLiveness.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\BoundaryState.cs" Link="Linked\BoundaryState.cs" />
+    <Compile Include="AnimationSafetyTests.cs" />
     <Compile Include="RustAuthoritySidecarTests.cs" />
+    <Compile Include="Wave6StreamScopeTests.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\DedicatedServer\SimsOnline.DedicatedServer.csproj" />
@@ -32,6 +38,6 @@
   <ItemGroup>
     <PackageReference Include="NUnit" Version="5.0.0" />
     <PackageReference Include="NUnit3TestAdapter" Version="6.3.1" />
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.11.0" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
   </ItemGroup>
 </Project>

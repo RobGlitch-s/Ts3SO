@@ -8,6 +8,7 @@ working directory, which left scripts/.omo/run/telemetry-events.jsonl behind a r
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import io
 import json
 import os
@@ -833,6 +834,38 @@ class PlayerThree(unittest.TestCase):
         self.assertIn("client3", stackctl.ts3_pid_files())
         self.assertEqual(stackctl.client_box(self.args(), 3), "Client4Box")
         self.assertEqual(stackctl.client_box(self.args(sandboxie_box3=""), 3), "")
+
+
+class PidAliveWin32(unittest.TestCase):
+    def test_win32_pid_alive_uses_open_process_without_tasklist(self) -> None:
+        kernel32 = mock.Mock()
+        windll = SimpleNamespace(kernel32=kernel32)
+
+        def set_exit_code(code: int):
+            def _get_exit_code(handle, out_ptr):
+                out_ptr._obj.value = code
+                return 1
+            return _get_exit_code
+
+        with (
+            mock.patch.object(stackctl.sys, "platform", "win32"),
+            mock.patch.object(ctypes, "windll", windll, create=True),
+            mock.patch.object(stackctl.subprocess, "run", side_effect=AssertionError("must not invoke tasklist")),
+        ):
+            kernel32.OpenProcess.return_value = 555
+            kernel32.GetExitCodeProcess.side_effect = set_exit_code(259)
+            self.assertTrue(stackctl._pid_alive(4242))
+            kernel32.CloseHandle.assert_called_with(555)
+
+            kernel32.GetExitCodeProcess.side_effect = set_exit_code(0)
+            self.assertFalse(stackctl._pid_alive(4242))
+
+            kernel32.OpenProcess.return_value = 0
+            kernel32.GetLastError.return_value = 5
+            self.assertTrue(stackctl._pid_alive(4242))
+
+            kernel32.GetLastError.return_value = 87
+            self.assertFalse(stackctl._pid_alive(4242))
 
 
 if __name__ == "__main__":
