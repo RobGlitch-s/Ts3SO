@@ -21981,6 +21981,16 @@ namespace SimsOnlineServerHost
         // props first - what sits on a slot of another object, or is a cooking/food object - then the rest, as the same
         // entries the hand-tool drag uses) and the other games make theirs match (MP_RECONCILE: move the nearest object
         // of that type, clone a missing prop from its catalog key; furniture is only moved, never cloned).
+        // Food and kitchenware are left to each game's own cooking: the copy of a cooking Sim makes its own tray, plate and
+        // food, so adding or moving them from the owner's list gave a second, empty tray under the full one.
+        private static bool ReconcileSkips(string type)
+        {
+            return LotNearSkips(type) || type.IndexOf("CookingObjects", StringComparison.Ordinal) >= 0
+                || type.IndexOf("FoodObjects", StringComparison.Ordinal) >= 0 || type.IndexOf("Tray", StringComparison.Ordinal) >= 0
+                || type.IndexOf("Plate", StringComparison.Ordinal) >= 0 || type.IndexOf("Serving", StringComparison.Ordinal) >= 0
+                || type.IndexOf("Food", StringComparison.Ordinal) >= 0 || type.IndexOf("Dish", StringComparison.Ordinal) >= 0;
+        }
+
         private static bool LotNearSkips(string type)
         {
             return type.IndexOf("Door", StringComparison.Ordinal) >= 0 || type.IndexOf("Window", StringComparison.Ordinal) >= 0
@@ -22030,7 +22040,7 @@ namespace SimsOnlineServerHost
                     }
 
                     string type = obj.GetType().FullName;
-                    if (LotNearSkips(type))
+                    if (ReconcileSkips(type))
                     {
                         continue;
                     }
@@ -22098,6 +22108,12 @@ namespace SimsOnlineServerHost
                 }
 
                 string type = BridgeCodec.DecodeText(f[0]);
+                if (ReconcileSkips(type))
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=skipped;why=kitchen-or-food"));
+                    return;
+                }
+
                 Vector3 pos = new Vector3(float.Parse(f[8], c), float.Parse(f[9], c), float.Parse(f[10], c));
                 bool mayClone = f[19] == "c";
                 // A small difference is no difference (floors snap, wall objects settle): only a clear gap is moved, or the
