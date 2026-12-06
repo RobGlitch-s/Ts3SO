@@ -104,6 +104,15 @@ if ($presentationSources.Count -gt 0 -and -not $shellFailed) {
     if ($LASTEXITCODE -ne 0) { $failed = $true }
 }
 
+# Step 4: every framework reference of the compiled DLLs must exist in the GAME's runtime (refs/sims3/simcore_*): the host csc
+# compiles against the full .NET 2.0 profile, the game's Mono is a trimmed one (System.Diagnostics.Stopwatch compiled fine and
+# crashed the interpreter natively in 0.2.9).
+$gateDlls = @($shellOut, (Join-Path $OutDir 'gate-handlers.dll'), (Join-Path $OutDir 'gate-presentation.dll')) | Where-Object { Test-Path $_ }
+if ($gateDlls.Count -gt 0 -and -not $shellFailed) {
+    & pwsh -NoProfile -File (Join-Path $PSScriptRoot "check-mod-runtime-api.ps1") -Dll ($gateDlls -join ",") -Quiet
+    if ($LASTEXITCODE -ne 0) { $failed = $true }
+}
+
 if ($failed) {
     Write-Host "MOD COMPILE GATE FAILED -- fix the errors above before committing." -ForegroundColor Red
     exit 1

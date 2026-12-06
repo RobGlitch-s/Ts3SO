@@ -22484,7 +22484,7 @@ namespace SimsOnlineServerHost
 
                 StringBuilder sb = new StringBuilder();
                 int total = 0, withDesign = 0, chars = 0, shown = 0;
-                System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+                long watchStart = DateTime.UtcNow.Ticks;
                 foreach (GameObject obj in lot.GetObjects<GameObject>())
                 {
                     if (obj == null || obj is Sim)
@@ -22509,9 +22509,9 @@ namespace SimsOnlineServerHost
                     }
                 }
 
-                watch.Stop();
+                long watchMs = (DateTime.UtcNow.Ticks - watchStart) / 10000L;
                 SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "objects=" + total.ToString(c) + ";withDesign=" + withDesign.ToString(c) + ";chars=" + chars.ToString(c)
-                    + ";ms=" + watch.ElapsedMilliseconds.ToString(c) + ";scanOff=" + (sDesignScanOff ? "1" : "0") + "|" + sb.ToString()));
+                    + ";ms=" + watchMs.ToString(c) + ";scanOff=" + (sDesignScanOff ? "1" : "0") + "|" + sb.ToString()));
             }
             catch (Exception e)
             {
@@ -23469,7 +23469,9 @@ namespace SimsOnlineServerHost
             List<BuildRec> list = new List<BuildRec>();
             long hash = 0;
             int skipped = 0;
-            System.Diagnostics.Stopwatch designWatch = new System.Diagnostics.Stopwatch();
+            // The game's Mono cannot resolve Stopwatch (no QueryPerformanceCounter/GetTimestamp): using it here took the whole
+            // interpreter down on entering build mode. DateTime.UtcNow (about 1 ms) is the only clock that is safe in this runtime.
+            long designTicks = 0;
             foreach (GameObject obj in lot.GetObjects<GameObject>())
             {
                 if (obj == null || obj.HasBeenDestroyed || obj is Sim || obj is Lot || !obj.InWorld)
@@ -23504,9 +23506,9 @@ namespace SimsOnlineServerHost
                 rec.Id = obj.ObjectId.Value;
                 if (!sDesignScanOff)
                 {
-                    designWatch.Start();
+                    long designStart = DateTime.UtcNow.Ticks;
                     rec.Sig = DesignSig(obj.ObjectId);
-                    designWatch.Stop();
+                    designTicks += DateTime.UtcNow.Ticks - designStart;
                 }
 
                 if (rec.F.Length >= 19)
@@ -23516,7 +23518,7 @@ namespace SimsOnlineServerHost
             }
 
             // Reading designs must never make the game stutter: if a whole scan took too long, stop looking for recolours.
-            int ms = (int)designWatch.ElapsedMilliseconds;
+            int ms = (int)(designTicks / 10000L);
             sDesignScans++;
             sDesignScanMs += ms;
             if (ms > sDesignScanMax)
