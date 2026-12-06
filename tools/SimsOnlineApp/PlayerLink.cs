@@ -231,6 +231,7 @@ public sealed class PlayerLink : IDisposable
         Trace($"jogo pronto: {Sims.Count} Sims lidos");
         _ = Task.Run(SpeedLoopAsync);
         _ = Task.Run(ClockLoopAsync);
+        _ = Task.Run(WriteActionCatalogAsync);
         SimsReady?.Invoke();
         if (_pendingClaim != null)
         {
@@ -664,6 +665,67 @@ public sealed class PlayerLink : IDisposable
             _reconSent++;
             Trace($"conciliar lote: {arr.Count} objetos perto de {d} → enviar aos outros jogos");
         }
+    }
+
+    // Every action class of the game (expansions included) into logs\acoes-catalogo.txt, once per start: what exists,
+    // so what the copies replay by themselves and what they do not can be checked against the [interação] lines.
+    async Task WriteActionCatalogAsync()
+    {
+        try
+        {
+            var all = new List<string>();
+            int offset = 0;
+            for (int page = 0; page < 200; page++)
+            {
+                (bool ok, string rep) = await _admin!.SendAsync($"MP_ACTION_CATALOG {offset}");
+                int bar = rep.IndexOf('|');
+                if (!ok || bar < 0) break;
+                all.AddRange(rep[(bar + 1)..].Split(';', StringSplitOptions.RemoveEmptyEntries));
+                int ni = rep.IndexOf("next=", StringComparison.Ordinal);
+                if (ni < 0 || !int.TryParse(rep[(ni + 5)..bar], out int next) || next <= offset) break;
+                offset = next;
+                if (rep.Contains($"total={offset};")) break;
+            }
+            var sb = new System.Text.StringBuilder();
+            foreach (string n in all)
+            {
+                string kind = IsResponse(n) ? "reação/resposta" : IsRouting(n) ? "rota" : IsVehicleRide(n) ? "veículo" : IsMeal(n) ? "refeição" : "ação";
+                sb.Append(kind).Append('\t').Append(n).Append('\n');
+            }
+            File.WriteAllText(Path.Combine(AppPaths.LogsDir, "acoes-catalogo.txt"), sb.ToString());
+            Trace($"catálogo de ações: {all.Count} tipos gravados em acoes-catalogo.txt");
+        }
+        catch (Exception e) { Trace("catálogo de ações: " + e.Message); }
+    }
+
+    // Inventory of my Sims, live: MP_INV_GET each second; when it changed, the other games match their copy (MP_INV_SET).
+    readonly Dictionary<ulong, string> _invLast = new();
+
+    async Task SyncInventoryAsync()
+    {
+        List<ulong> mineIds;
+        lock (_family) mineIds = _mine.ToList();
+        foreach (ulong d in mineIds)
+        {
+            (bool ok, string rep) = await _admin!.SendAsync($"MP_INV_GET {d}");
+            int bar = rep.IndexOf('|');
+            if (!ok || bar < 0 || rep.StartsWith("n=-1")) continue;
+            string body = rep[(bar + 1)..];
+            if (_invLast.TryGetValue(d, out string? last) && last == body) continue;
+            bool first = !_invLast.ContainsKey(d);
+            _invLast[d] = body;
+            if (first && body.Length == 0) continue;   // nothing to say about an empty inventory at the start
+            SendRelay(new JsonObject { ["t"] = "inv", ["d"] = d.ToString(C), ["g"] = body });
+            Trace($"inventário de {d} mudou → avisar os outros jogos ({rep[..bar]})");
+        }
+    }
+
+    async Task ApplyInventoryAsync(JsonObject msg)
+    {
+        if (_lotBusy || !ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong d)) return;
+        string g = msg["g"]?.GetValue<string>() ?? "";
+        (bool ok, string rep) = await _admin!.SendAsync($"MP_INV_SET {d} {g}");
+        Trace($"inventário de {d} (de outro jogo) → {(ok ? rep : "FALHOU " + rep)}");
     }
 
     async Task ApplyReconcileAsync(JsonObject msg)
@@ -1114,7 +1176,7 @@ public sealed class PlayerLink : IDisposable
             try { await SyncReconcileAsync(); } catch (Exception e) { Trace("erro ao conciliar o lote: " + e); }
             if (++round % 4 == 0)
                 try { await FollowSelectionAsync(); } catch (Exception e) { Trace("erro ao ler o Sim selecionado: " + e); }
-            try { await Task.Delay(200, _cts.Token); } catch { return; }
+            try { await Task.Delay(60, _cts.Token); } catch { return; }   // was 200: less wait between rounds
         }
     }
 
@@ -1127,6 +1189,7 @@ public sealed class PlayerLink : IDisposable
             // The part that makes the other games react (read my Sims, send what they do, move the copies) runs in its
             // own fast loop (FastLoopAsync); this slower one holds the rest, so a round of ten admin calls no longer
             // sits between my click and the other game seeing it.
+            try { await SyncInventoryAsync(); } catch (Exception e) { Trace("erro ao sincronizar o inventário: " + e); }
             try { await SyncDevicesAsync(); } catch (Exception e) { Trace("erro ao ler os aparelhos: " + e); }
             try { await SyncFiresAsync(); } catch (Exception e) { Trace("erro ao ler o fogo: " + e); }
             try { await SyncRelationshipsAsync(); } catch (Exception e) { Trace("erro ao ler relacionamentos: " + e); }
@@ -1135,7 +1198,7 @@ public sealed class PlayerLink : IDisposable
             try { await SyncFundsAsync(); } catch (Exception e) { Trace("erro ao sincronizar o dinheiro: " + e); }
             try { await SyncPregnancyAsync(); } catch (Exception e) { Trace("erro ao sincronizar a gravidez: " + e); }
             try { await SyncNewbornsAsync(); } catch (Exception e) { Trace("erro ao sincronizar o recém-nascido: " + e); }
-            try { await Task.Delay(1000, _cts.Token); } catch { return; }
+            try { await Task.Delay(500, _cts.Token); } catch { return; }   // was 1000
         }
     }
 
@@ -2081,6 +2144,9 @@ public sealed class PlayerLink : IDisposable
                 break;
             case "recon":
                 await ApplyReconcileAsync(msg);
+                break;
+            case "inv":
+                await ApplyInventoryAsync(msg);
                 break;
             case "reconreq":
                 if (ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong rd))

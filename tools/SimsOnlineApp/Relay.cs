@@ -400,6 +400,7 @@ public sealed class RelayServer : IDisposable
                     case "tp":
                     case "recon":
                     case "reconreq":
+                    case "inv":
                     case "needs":
                     case "skills":
                     case "weather":

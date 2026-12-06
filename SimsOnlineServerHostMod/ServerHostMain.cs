@@ -613,7 +613,10 @@ namespace SimsOnlineServerHost
             d["MP_WEATHER"] = HandleMpWeather;               // weather online: season, weather, intensity, temperature of this game
             d["MP_WEATHER_SET"] = HandleMpWeatherSet;        // weather online: force the leader's weather here
             d["MP_DRAGS"] = HandleMpDrags;                   // dragging objects: the journal of drops after a number
-            d["MP_DRAG_APPLY"] = HandleMpDragApply;          // dragging objects: move / clone the object another game's player dropped
+            d["MP_ACTION_CATALOG"] = HandleMpActionCatalog;
+            d["MP_INV_GET"] = HandleMpInvGet;
+            d["MP_INV_SET"] = HandleMpInvSet;
+            d["MP_DRAG_APPLY"] = HandleMpDragApply;         // dragging objects: move / clone the object another game's player dropped
             d["MP_DRAG_TEST"] = HandleMpDragTest;            // test: move an object like a drop and journal it
             d["MP_DRAG_STATE"] = HandleMpDragState;          // dragging objects: hooks and counters
             d["MP_LOT_NEAR"] = HandleMpLotNear;              // lot reconcile: the objects around a Sim of mine (props first), as drag entries
@@ -20328,6 +20331,227 @@ namespace SimsOnlineServerHost
             catch (Exception e)
             {
                 SendLine(BridgeCodec.Error(command.CorrelationId, "MP_RECONCILE: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
+
+        // --- Catalog of every action in the game ---------------------------------------------------------------------------
+        // MP_ACTION_CATALOG|corr|offset -> "total=N;next=M|Full.Type.Name;..." (about 3 KB a page). Every concrete class
+        // of the game assemblies that is an InteractionInstance (the game's actions, expansions included), sorted by name.
+        private static List<string> sActionCatalog;
+
+        private static void HandleMpActionCatalog(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            try
+            {
+                if (sActionCatalog == null)
+                {
+                    List<string> names = new List<string>();
+                    foreach (System.Reflection.Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        string an = asm.GetName().Name;
+                        if (an.IndexOf("Sims3", StringComparison.Ordinal) < 0 && an.IndexOf("Gameplay", StringComparison.Ordinal) < 0)
+                        {
+                            continue;
+                        }
+
+                        Type[] types;
+                        try
+                        {
+                            types = asm.GetTypes();
+                        }
+                        catch (System.Reflection.ReflectionTypeLoadException ex)
+                        {
+                            types = ex.Types;
+                        }
+
+                        for (int i = 0; i < types.Length; i++)
+                        {
+                            Type t = types[i];
+                            if (t == null || t.IsAbstract || !typeof(InteractionInstance).IsAssignableFrom(t))
+                            {
+                                continue;
+                            }
+
+                            names.Add(t.FullName);
+                        }
+                    }
+
+                    names.Sort(StringComparer.Ordinal);
+                    sActionCatalog = names;
+                }
+
+                int offset = command.Parts.Length > 2 ? int.Parse(command.Parts[2], c) : 0;
+                StringBuilder text = new StringBuilder();
+                int next = offset;
+                while (next < sActionCatalog.Count && text.Length + sActionCatalog[next].Length + 1 <= 3000)
+                {
+                    text.Append(sActionCatalog[next]).Append(';');
+                    next++;
+                }
+
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "total=" + sActionCatalog.Count.ToString(c) + ";next=" + next.ToString(c) + "|" + text.ToString()));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_ACTION_CATALOG: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
+
+        // --- Sim inventory, live ------------------------------------------------------------------------------------------
+        // The family export carries inventories once (join, lot import). While playing, what a Sim picks up, buys or uses
+        // up is read here as groups "type,ki,kt,kg,count" (MP_INV_GET) and the other games make their copy of the Sim's
+        // inventory match (MP_INV_SET): missing items are created from their catalog key, extra ones are removed unless in use.
+        private static string InvGroups(Inventory inv, Dictionary<string, int> counts, Dictionary<string, List<GameObject>> items)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            List<string> order = new List<string>();
+            foreach (GameObject obj in inv.FindAll<GameObject>(false))
+            {
+                if (obj == null || obj.HasBeenDestroyed)
+                {
+                    continue;
+                }
+
+                ResourceKey key = obj.GetResourceKey();
+                string id = BridgeCodec.EncodeText(obj.GetType().FullName) + "," + key.InstanceId.ToString(c) + "," + key.TypeId.ToString(c) + "," + key.GroupId.ToString(c);
+                if (!counts.ContainsKey(id))
+                {
+                    counts[id] = 0;
+                    items[id] = new List<GameObject>();
+                    order.Add(id);
+                }
+
+                counts[id]++;
+                items[id].Add(obj);
+            }
+
+            order.Sort(StringComparer.Ordinal);
+            StringBuilder text = new StringBuilder();
+            for (int i = 0; i < order.Count; i++)
+            {
+                string e = order[i] + "," + counts[order[i]].ToString(c);
+                if (text.Length + e.Length + 1 > 3000)
+                {
+                    break;
+                }
+
+                text.Append(e).Append(';');
+            }
+
+            return text.ToString();
+        }
+
+        // MP_INV_GET|corr|descId -> "n=N|group;group;..." (sorted, so an unchanged inventory gives the same text)
+        private static void HandleMpInvGet(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            try
+            {
+                SimDescription sd = SimDescription.Find(ulong.Parse(command.Parts[2], c));
+                Sim sim = sd == null ? null : sd.CreatedSim;
+                if (sim == null || sim.HasBeenDestroyed || sim.Inventory == null)
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "n=-1|"));
+                    return;
+                }
+
+                Dictionary<string, int> counts = new Dictionary<string, int>();
+                Dictionary<string, List<GameObject>> items = new Dictionary<string, List<GameObject>>();
+                string text = InvGroups(sim.Inventory, counts, items);
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "n=" + counts.Count.ToString(c) + "|" + text));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_INV_GET: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
+
+        // MP_INV_SET|corr|descId|groups -> done=added=A;removed=R;skipped=S
+        private static void HandleMpInvSet(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            try
+            {
+                SimDescription sd = SimDescription.Find(ulong.Parse(command.Parts[2], c));
+                Sim sim = sd == null ? null : sd.CreatedSim;
+                if (sim == null || sim.HasBeenDestroyed || sim.Inventory == null)
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=nosim"));
+                    return;
+                }
+
+                Inventory inv = sim.Inventory;
+                Dictionary<string, int> counts = new Dictionary<string, int>();
+                Dictionary<string, List<GameObject>> items = new Dictionary<string, List<GameObject>>();
+                InvGroups(inv, counts, items);
+
+                Dictionary<string, int> want = new Dictionary<string, int>();
+                Dictionary<string, ResourceKey> keys = new Dictionary<string, ResourceKey>();
+                string[] groups = command.Parts.Length > 3 ? command.Parts[3].Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries) : new string[0];
+                for (int i = 0; i < groups.Length; i++)
+                {
+                    string[] f = groups[i].Split(',');
+                    if (f.Length < 5)
+                    {
+                        continue;
+                    }
+
+                    string id = f[0] + "," + f[1] + "," + f[2] + "," + f[3];
+                    want[id] = int.Parse(f[4], c);
+                    keys[id] = new ResourceKey(ulong.Parse(f[1], c), uint.Parse(f[2], c), uint.Parse(f[3], c));
+                }
+
+                int added = 0, removed = 0, skipped = 0;
+                foreach (KeyValuePair<string, int> w in want)
+                {
+                    int have = counts.ContainsKey(w.Key) ? counts[w.Key] : 0;
+                    for (int n = have; n < w.Value && n < have + 20; n++)
+                    {
+                        GameObject copy = GlobalFunctions.CreateObjectOutOfWorld(keys[w.Key]) as GameObject;
+                        if (copy != null && inv.TryToAdd(copy))
+                        {
+                            added++;
+                        }
+                        else
+                        {
+                            if (copy != null)
+                            {
+                                copy.Destroy();
+                            }
+
+                            skipped++;
+                            break;
+                        }
+                    }
+                }
+
+                foreach (KeyValuePair<string, int> h in counts)
+                {
+                    int target = want.ContainsKey(h.Key) ? want[h.Key] : 0;
+                    List<GameObject> list = items[h.Key];
+                    for (int n = h.Value; n > target; n--)
+                    {
+                        GameObject extra = list[list.Count - (h.Value - n) - 1];
+                        if (extra.InUse || inv.GetInUse(extra))
+                        {
+                            skipped++;
+                            continue;
+                        }
+
+                        if (inv.TryToRemove(extra))
+                        {
+                            extra.Destroy();
+                            removed++;
+                        }
+                    }
+                }
+
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=ok;added=" + added.ToString(c) + ";removed=" + removed.ToString(c) + ";skipped=" + skipped.ToString(c)));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_INV_SET: " + e.GetType().Name + ": " + e.Message));
             }
         }
 
