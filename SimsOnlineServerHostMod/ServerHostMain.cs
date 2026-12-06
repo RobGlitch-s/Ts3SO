@@ -19843,6 +19843,7 @@ namespace SimsOnlineServerHost
         private static int sDragEvents, sDragPickups, sDragApplied, sDragCloned, sDragMissed;
         private static readonly Dictionary<ulong, Vector3> sDragFrom = new Dictionary<ulong, Vector3>();
         private static readonly List<string> sDragJournal = new List<string>();
+        private static readonly Dictionary<ulong, string> sDragSnap = new Dictionary<ulong, string>();
 
         private static void HookDragEvents()
         {
@@ -19868,6 +19869,7 @@ namespace SimsOnlineServerHost
 
                 sDragPickups++;
                 sDragFrom[args.ObjectId.Value] = obj.Position;
+                sDragSnap[args.ObjectId.Value] = BuildDragEntry(obj, true, obj.Position);
             }
             catch (Exception)
             {
@@ -19884,9 +19886,30 @@ namespace SimsOnlineServerHost
                 Vector3 old;
                 bool hasOld = sDragFrom.TryGetValue(id, out old);
                 sDragFrom.Remove(id);
+                string snap;
+                bool hasSnap = sDragSnap.TryGetValue(id, out snap);
+                sDragSnap.Remove(id);
+                if (edit != null && (int)edit.EditType == 2 && hasSnap)
+                {
+                    // Dropped on the trash / sold: tell the other games to remove the same object (hasOld field = 2).
+                    string[] sf = snap.Split(',');
+                    if (sf.Length >= 19)
+                    {
+                        sf[4] = "2";
+                        sDragSeq++;
+                        sDragJournal.Add(sDragSeq.ToString(CultureInfo.InvariantCulture) + "," + string.Join(",", sf));
+                        if (sDragJournal.Count > 200)
+                        {
+                            sDragJournal.RemoveAt(0);
+                        }
+                    }
+
+                    return;
+                }
+
                 if (edit == null || (int)edit.EditType != 0)
                 {
-                    return; // cancelled or sold
+                    return; // cancelled
                 }
 
                 GameObject obj = args.ObjectId.ObjectFromId<GameObject>();
@@ -19925,6 +19948,18 @@ namespace SimsOnlineServerHost
         private static void RecordDrag(GameObject obj, bool hasOld, Vector3 old)
         {
             CultureInfo c = CultureInfo.InvariantCulture;
+            string entry = BuildDragEntry(obj, hasOld, old);
+            sDragSeq++;
+            sDragJournal.Add(sDragSeq.ToString(c) + "," + entry);
+            if (sDragJournal.Count > 200)
+            {
+                sDragJournal.RemoveAt(0);
+            }
+        }
+
+        private static string BuildDragEntry(GameObject obj, bool hasOld, Vector3 old)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
             ResourceKey key = obj.GetResourceKey();
             Vector3 pos = obj.Position;
             Vector3 fwd = obj.ForwardVector;
@@ -19933,12 +19968,7 @@ namespace SimsOnlineServerHost
                 + "," + pos.x.ToString("0.###", c) + "," + pos.y.ToString("0.###", c) + "," + pos.z.ToString("0.###", c)
                 + "," + fwd.x.ToString("0.###", c) + "," + fwd.y.ToString("0.###", c) + "," + fwd.z.ToString("0.###", c)
                 + "," + DragPlace(obj);
-            sDragSeq++;
-            sDragJournal.Add(sDragSeq.ToString(c) + "," + entry);
-            if (sDragJournal.Count > 200)
-            {
-                sDragJournal.RemoveAt(0);
-            }
+            return entry;
         }
 
         // MP_DRAGS|corr|afterSeq -> "seq,entry;seq,entry;..." (the journal after that number)
@@ -20005,6 +20035,28 @@ namespace SimsOnlineServerHost
                 string parentType = f[14] == "-" ? string.Empty : BridgeCodec.DecodeText(f[14]);
                 Vector3 pp = new Vector3(float.Parse(f[15], c), float.Parse(f[16], c), float.Parse(f[17], c));
                 uint slot = uint.Parse(f[18], c);
+
+                if (f[4] == "2")
+                {
+                    // Deleted (trash / sold) in the other game: remove the matching object here, unless a Sim holds or uses it.
+                    GameObject victim = DragFind(type, old, 0.3f, true);
+                    if (victim == null)
+                    {
+                        SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=already;why=no-object"));
+                        return;
+                    }
+
+                    ObjectGuid holder = Slots.GetParentId(victim.ObjectId);
+                    if ((holder.IsValid && holder.ObjectFromId<Sim>() != null) || victim.InUse)
+                    {
+                        SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=skipped;why=in-use"));
+                        return;
+                    }
+
+                    victim.Destroy();
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=deleted"));
+                    return;
+                }
 
                 // Already where the player dropped it (a repeat, or this game's own drag)?
                 GameObject there = DragFind(type, pos, 0.05f, false);
@@ -20153,6 +20205,20 @@ namespace SimsOnlineServerHost
                         continue;
                     }
 
+                    // What a Sim carries or uses is in flux: listing it made the other game clone it for good.
+                    try
+                    {
+                        ObjectGuid carrier = Slots.GetParentId(obj.ObjectId);
+                        if ((carrier.IsValid && carrier.ObjectFromId<Sim>() != null) || obj.InUse)
+                        {
+                            continue;
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        SwallowedErrors.Note();
+                    }
+
                     string place = DragPlace(obj);
                     bool parented = !place.StartsWith("-,", StringComparison.Ordinal);
                     bool prop = parented || type.IndexOf("CookingObjects", StringComparison.Ordinal) >= 0 || type.IndexOf("Food", StringComparison.Ordinal) >= 0;
@@ -20238,6 +20304,15 @@ namespace SimsOnlineServerHost
                 {
                     sReconcileSkipped++;
                     SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=skipped;why=furniture-not-here"));
+                    return;
+                }
+
+                // This game may already have made its own copy of the prop (it cooks too): an equal object nearby means
+                // nothing is missing, so do not add one more.
+                if (near == null && DragFind(type, pos, 2.0f, false) != null)
+                {
+                    sReconcileSkipped++;
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=skipped;why=similar-nearby"));
                     return;
                 }
 
