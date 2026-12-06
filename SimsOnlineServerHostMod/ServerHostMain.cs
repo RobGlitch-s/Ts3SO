@@ -20202,6 +20202,14 @@ namespace SimsOnlineServerHost
                 string type = BridgeCodec.DecodeText(f[0]);
                 Vector3 pos = new Vector3(float.Parse(f[8], c), float.Parse(f[9], c), float.Parse(f[10], c));
                 bool mayClone = f[19] == "c";
+                // A small difference is no difference (floors snap, wall objects settle): only a clear gap is moved, or the
+                // same objects would be nudged back and forth on every round.
+                if (DragFind(type, pos, mayClone ? 0.15f : 0.35f, true) != null)
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=already;why=close-enough"));
+                    return;
+                }
+
                 if (!mayClone && DragFind(type, pos, 0.6f, true) == null)
                 {
                     sReconcileSkipped++;
