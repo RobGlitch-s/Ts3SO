@@ -361,7 +361,8 @@ fn concurrent_request_world_never_stalls_peer_command_latency() {
     let _ = bwrite.shutdown(std::net::Shutdown::Both);
     let report = server.join().unwrap().unwrap().0;
     assert_eq!(report.connections_accepted, 11, "storm ten plus session B");
-    assert!(worst.as_millis() < 25,
+    // 25 ms failed on loaded machines and shared CI runners (30.9 ms seen); a real stall behind the storm is seconds.
+    assert!(worst.as_millis() < 100,
         "peer command round-trips never stalled behind the bootstrap storm: worst {worst:?}");
     assert!(report.ram_bytes <= 15_000_000 && report.telemetry_heap_bytes > 0,
         "report watermarks: {:?}", (report.ram_bytes, report.telemetry_heap_bytes));
