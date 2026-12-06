@@ -1,7 +1,7 @@
 """Teste com dois jogos: as necessidades dos Sims sincronizam ao vivo (dono -> cópia).
 
 Uso (com a ponte e dois jogadores rodando, na mesma família):
-    python needs_sync_test.py <porta_admin_jogo1> <porta_admin_jogo2>
+    python needs_sync_live.py <porta_admin_jogo1> <porta_admin_jogo2>
 Jogo 1 é dono do Jack(163), Arlo(171), Darlene(173); jogo 2 é dono da Judy(165).
 Obs.: Jack e Judy têm energia e higiene travadas em 80 pelo próprio jogo; use Arlo/Darlene para esses casos.
 """
