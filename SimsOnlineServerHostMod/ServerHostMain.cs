@@ -22461,7 +22461,50 @@ namespace SimsOnlineServerHost
         }
 
 
-        // MP_INV_SET|corr|descId|groups -> done=added=A;removed=R;skipped=S
+        // A loose object of this type and catalog key within 8 m of the Sim that nobody holds or uses (a candidate for "picked up").
+        private static GameObject InvFindLying(Sim sim, string type, ResourceKey key)
+        {
+            GameObject best = null;
+            float bestDistance = 8f * 8f;
+            foreach (GameObject obj in Sims3.Gameplay.Queries.GetObjects<GameObject>(sim.Position, 8f))
+            {
+                if (obj == null || obj.HasBeenDestroyed || obj is Sim || !obj.InWorld || obj.InUse || obj.GetType().FullName != type)
+                {
+                    continue;
+                }
+
+                ResourceKey k = obj.GetResourceKey();
+                if (k.InstanceId != key.InstanceId || k.TypeId != key.TypeId || k.GroupId != key.GroupId)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    ObjectGuid holder = Slots.GetParentId(obj.ObjectId);
+                    if (holder.IsValid && holder.ObjectFromId<Sim>() != null)
+                    {
+                        continue;
+                    }
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+
+                Vector3 d = obj.Position - sim.Position;
+                float distance = d.x * d.x + d.y * d.y + d.z * d.z;
+                if (distance < bestDistance)
+                {
+                    bestDistance = distance;
+                    best = obj;
+                }
+            }
+
+            return best;
+        }
+
+        // MP_INV_SET|corr|descId|groups -> done=ok;pickedUp=P;added=A;removed=R;skipped=S
         private static void HandleMpInvSet(BridgeCommand command)
         {
             CultureInfo c = CultureInfo.InvariantCulture;
@@ -22496,12 +22539,38 @@ namespace SimsOnlineServerHost
                     keys[id] = new ResourceKey(ulong.Parse(f[1], c), uint.Parse(f[2], c), uint.Parse(f[3], c));
                 }
 
-                int added = 0, removed = 0, skipped = 0;
+                int added = 0, removed = 0, skipped = 0, pickedUp = 0;
                 foreach (KeyValuePair<string, int> w in want)
                 {
                     int have = counts.ContainsKey(w.Key) ? counts[w.Key] : 0;
                     for (int n = have; n < w.Value && n < have + 20; n++)
                     {
+                        // The Sim picked it up from the floor (or a table) over there: take the copy lying here, so the
+                        // floor does not keep a second one.
+                        GameObject lying = InvFindLying(sim, BridgeCodec.DecodeText(w.Key.Substring(0, w.Key.IndexOf(','))), keys[w.Key]);
+                        if (lying != null)
+                        {
+                            try
+                            {
+                                ObjectGuid slotParent = Slots.GetParentId(lying.ObjectId);
+                                if (slotParent.IsValid)
+                                {
+                                    Slots.DetachFromSlot(lying.ObjectId);
+                                }
+                            }
+                            catch (Exception)
+                            {
+                                SwallowedErrors.Note();
+                            }
+
+                            if (inv.TryToAdd(lying))
+                            {
+                                added++;
+                                pickedUp++;
+                                continue;
+                            }
+                        }
+
                         GameObject copy = GlobalFunctions.CreateObjectOutOfWorld(keys[w.Key]) as GameObject;
                         if (copy != null && inv.TryToAdd(copy))
                         {
@@ -22541,7 +22610,7 @@ namespace SimsOnlineServerHost
                     }
                 }
 
-                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=ok;added=" + added.ToString(c) + ";removed=" + removed.ToString(c) + ";skipped=" + skipped.ToString(c)));
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=ok;pickedUp=" + pickedUp.ToString(c) + ";added=" + added.ToString(c) + ";removed=" + removed.ToString(c) + ";skipped=" + skipped.ToString(c)));
             }
             catch (Exception e)
             {
