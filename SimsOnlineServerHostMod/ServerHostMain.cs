@@ -1294,6 +1294,7 @@ namespace SimsOnlineServerHost
             d["MP_WEATHER"] = HandleMpWeather;               // weather online: season, weather, intensity, temperature of this game
             d["MP_WEATHER_SET"] = HandleMpWeatherSet;        // weather online: force the leader's weather here
             d["MP_DRAGS"] = HandleMpDrags;                   // dragging objects: the journal of drops after a number
+            d["MP_EAT_HELD"] = HandleMpEatHeld;
             d["MP_SVC_JOURNAL"] = HandleMpSvcJournal;
             d["MP_SERVICE_REQUEST"] = HandleMpServiceRequest;
             d["MP_ACTION_CATALOG"] = HandleMpActionCatalog;
@@ -25753,6 +25754,38 @@ namespace SimsOnlineServerHost
                 + (best == null ? ";why=no-free-place" : string.Empty)));
         }
 
+
+        // MP_EAT_HELD|corr|simObjectId: the Sim eats what it holds in its right hand, here and now (the copy of an owner
+        // that eats: the plate to eat is the one in ITS hand, not the "equivalent" object of the owner's plate).
+        private static void HandleMpEatHeld(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            try
+            {
+                Sim sim = command.Parts.Length > 2 ? FindSim(ulong.Parse(command.Parts[2], c)) : null;
+                if (sim == null)
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "eat=0;why=no-sim"));
+                    return;
+                }
+
+                Sims3.Gameplay.Objects.CookingObjects.IEdible food = sim.GetObjectInRightHand() as Sims3.Gameplay.Objects.CookingObjects.IEdible;
+                if (food == null)
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "eat=0;why=no-food-in-hand"));
+                    return;
+                }
+
+                InteractionPriority priority = new InteractionPriority(InteractionPriorityLevel.UserDirected);
+                InteractionInstance eat = Sims3.Gameplay.Objects.CookingObjects.EatHeldFood.Singleton.CreateInstance(food, sim, priority, false, true);
+                bool added = eat != null && sim.InteractionQueue.Add(eat);
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "eat=" + (added ? "1" : "0")));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_EAT_HELD: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
 
         // MP_SEATEAT|corr|simObjectId|tableId|chairId(or 0)|x|z: the copy holds its plate; instead of the table its own
         // game would pick (each game picks another one: inside / outside), it sits at the owner's table, at the place

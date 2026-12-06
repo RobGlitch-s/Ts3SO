@@ -2497,6 +2497,13 @@ public sealed class PlayerLink : IDisposable
                             Dash(msg["name"]?.GetValue<string>()), Dash(msg["path"]?.GetValue<string>()));
                         (ok, why) = await _admin!.SendAsync(line2);
                         Trace($"act {d}: {ShortName(run)} no objeto equivalente daqui {twin} → {(ok ? "ok" : "FALHOU " + why)}");
+                        // The copy sits holding its own plate: eat THAT one (the "equivalent" object is not what it holds).
+                        if (!ok && run.Contains("EatHeldFood"))
+                        {
+                            (bool hOk, string hWhy) = await _admin!.SendAsync($"MP_EAT_HELD {local.LocalId}");
+                            Trace($"act {d}: a cópia come o prato que tem na mão → {(hOk ? hWhy : "FALHOU " + hWhy)}");
+                            if (hOk && hWhy.Contains("eat=1")) ok = true;
+                        }
                         // The owner eats from its plate; the copy has not picked its own up (it is still on the
                         // counter): "Eat" on the copy's plate, so it takes it, sits down and eats too.
                         if (!ok && (run.Contains("EatHeldFood") || run.Contains("ForEating")) && !local.Running.Contains("Eat") &&
@@ -2512,6 +2519,11 @@ public sealed class PlayerLink : IDisposable
                     else
                     {
                         Trace($"act {d}: nenhum objeto equivalente aqui ainda (a cópia segue com o dela)");
+                        if (run.Contains("EatHeldFood"))
+                        {
+                            (bool hOk2, string hWhy2) = await _admin!.SendAsync($"MP_EAT_HELD {local.LocalId}");
+                            Trace($"act {d}: a cópia come o prato que tem na mão → {(hOk2 ? hWhy2 : "FALHOU " + hWhy2)}");
+                        }
                         // Ask the owner's game for what is around its Sim now: the missing plate/tray/object is sent and made here.
                         SendRelay(new JsonObject { ["t"] = "reconreq", ["d"] = d.ToString(C) });
                         // …and do this action again as soon as that object (a pot, a bowl, a plate) exists here.
