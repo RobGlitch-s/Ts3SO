@@ -81,7 +81,7 @@ public sealed class PlayerLink : IDisposable
     const ulong NoLot = ulong.MaxValue; // the world, not a lot
     DateTime _lastClockSet = DateTime.MinValue;
 
-    readonly string _relayAddress;
+    string _relayAddress;
     readonly string _name;
     readonly bool _sandboxed;
     readonly string _ts3;
@@ -156,6 +156,7 @@ public sealed class PlayerLink : IDisposable
         PlayerId = welcome["player"]!.GetValue<int>();
         Save = welcome["save"]!.GetValue<string>();
         _speed = welcome["speed"]?.GetValue<string>() ?? "Normal";
+        _leaderId = welcome["leader"]?.GetValue<int>() ?? PlayerId;
         Log?.Invoke($"Você é o jogador {PlayerId}. Save da sessão: {Save}.");
         if (welcome["families"] is JsonArray families && families.Count > 0)
         {
@@ -692,6 +693,162 @@ public sealed class PlayerLink : IDisposable
         }
     }
 
+    // ---------------------------------------------------------------- skills, weather, random events (live)
+    // Skills and career: the owner sends "career:level:branch:skills" of each of its Sims when it changes (and as a slow
+    // heartbeat); the copies apply it with the same per-Sim sequence rule as the needs. Funds are not part of this
+    // (they travel as differences, see SyncFundsAsync): the entry carries funds = -1, which the mod skips.
+    // Weather and season: ONE game leads (the lowest player id); it reports MP_WEATHER and the others force the same.
+    // Burglar: a family played by two players would be robbed in both games; only the lowest id keeps the chance on.
+
+    static readonly TimeSpan SkillsCheckEvery = TimeSpan.FromSeconds(3);
+    static readonly TimeSpan SkillsHeartbeat = TimeSpan.FromSeconds(30);
+    static readonly TimeSpan WeatherCheckEvery = TimeSpan.FromSeconds(4);
+    static readonly TimeSpan WeatherHeartbeat = TimeSpan.FromSeconds(30);
+
+    readonly Dictionary<ulong, (string Data, DateTime At)> _skillsSent = new();
+    readonly Dictionary<ulong, long> _skillsSeqOut = new();
+    readonly Dictionary<ulong, (int From, long Seq)> _skillsSeqIn = new();
+    readonly Dictionary<ulong, (int From, long Seq, string Data)> _skillsInbox = new();
+    DateTime _lastSkillsCheck = DateTime.MinValue, _lastWeatherCheck = DateTime.MinValue;
+    string _weatherSent = "";
+    DateTime _weatherSentAt = DateTime.MinValue;
+    long _weatherSeqOut;
+    long _weatherSeqIn;
+    (int From, long Seq, string Data)? _weatherInbox;
+    int _skillsSentCount, _skillsAppliedCount, _weatherSentCount, _weatherAppliedCount;
+    int _leaderId;
+    int _burglarWanted = -1;               // last MP_BURGLAR value sent to the game (-1 = never)
+    DateTime _lastBurglarCheck = DateTime.MinValue;
+
+    async Task SyncWorldAsync()
+    {
+        await SyncSkillsAsync();
+        await SyncWeatherAsync();
+        await SyncBurglarAsync();
+    }
+
+    async Task SyncSkillsAsync()
+    {
+        List<KeyValuePair<ulong, (int From, long Seq, string Data)>> arrived;
+        lock (_skillsInbox) { arrived = _skillsInbox.ToList(); _skillsInbox.Clear(); }
+        foreach (var item in arrived)
+        {
+            SimPos? local;
+            lock (_local) _local.TryGetValue(item.Key, out local);
+            if (local == null || !local.Present) continue;
+            string entry = $"{local.LocalId}:{item.Value.Data.Replace('|', ':').Replace("~", ":-1:")}";
+            (bool ok, string rep) = await _admin!.SendAsync("APPLY_SIM_DETAILS " + entry);
+            if (ok) { _skillsAppliedCount++; _skillsSeqIn[item.Key] = (item.Value.From, item.Value.Seq); }
+            else Trace($"habilidades de {item.Key}: FALHOU ao aplicar (seq {item.Value.Seq}): {rep}");
+        }
+
+        if (DateTime.UtcNow - _lastSkillsCheck < SkillsCheckEvery) return;
+        _lastSkillsCheck = DateTime.UtcNow;
+        List<ulong> mine;
+        lock (_local) lock (_family)
+            mine = _mine.Where(d => _local.TryGetValue(d, out SimPos? p) && p.Present).Select(d => _local[d].LocalId).ToList();
+        foreach (ulong[] batch in mine.Chunk(8))
+        {
+            (bool ok, string rep) = await _admin!.SendAsync("PROBE_SIM_DETAILS " + string.Join(",", batch));
+            if (!ok || rep.Length == 0 || rep == "-") continue;
+            foreach (string entry in rep.Split(';', StringSplitOptions.RemoveEmptyEntries))
+            {
+                // id:career:level:branch:funds:skills  ->  "career|level|branch~skills" (without id and funds)
+                string[] f = entry.Split(':');
+                if (f.Length < 6 || !ulong.TryParse(f[0], out ulong localId)) continue;
+                if (!_descByLocalId.TryGetValue(localId, out ulong desc)) continue;
+                string data = $"{f[1]}:{f[2]}:{f[3]}~{f[5]}".Replace(':', '|');
+                bool send = !_skillsSent.TryGetValue(desc, out var last) || last.Data != data || DateTime.UtcNow - last.At >= SkillsHeartbeat;
+                if (!send) continue;
+                long seq = _skillsSeqOut.GetValueOrDefault(desc) + 1;
+                _skillsSeqOut[desc] = seq;
+                bool changed = last.Data != data;
+                _skillsSent[desc] = (data, DateTime.UtcNow);
+                SendRelay(new JsonObject { ["t"] = "skills", ["d"] = desc.ToString(C), ["seq"] = seq, ["v"] = data });
+                if (changed) Trace($"habilidades/carreira de {desc} → enviadas (seq {seq}): {data}");
+                _skillsSentCount++;
+            }
+        }
+    }
+
+    void ReceiveSkills(JsonObject msg)
+    {
+        if (!ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong d) || msg["seq"] == null) return;
+        int from = msg["from"]?.GetValue<int>() ?? 0;
+        long seq = msg["seq"]!.GetValue<long>();
+        bool copy; lock (_puppets) copy = _puppets.ContainsKey(d);
+        if (!copy) return;
+        if (_skillsSeqIn.TryGetValue(d, out var seen) && seen.From == from && seq <= seen.Seq) return;
+        lock (_skillsInbox)
+        {
+            if (_skillsInbox.TryGetValue(d, out var waiting) && waiting.From == from && waiting.Seq >= seq) return;
+            _skillsInbox[d] = (from, seq, msg["v"]?.GetValue<string>() ?? "");
+        }
+    }
+
+    static string WeatherCommandArgs(string report)
+    {
+        // report: ok=1;season=N;weather=N;intensity=N;temp=T
+        string? Get(string key) => report.Split(';').Select(x => x.Split('=')).Where(x => x.Length == 2 && x[0] == key).Select(x => x[1]).FirstOrDefault();
+        string? se = Get("season"), we = Get("weather"), it = Get("intensity"), te = Get("temp");
+        if (se == null || we == null || it == null || te == null) return "";
+        return $"{se} {we} {it} {te} 6";
+    }
+
+    async Task SyncWeatherAsync()
+    {
+        // follower: apply the leader's weather (only the newest)
+        (int From, long Seq, string Data)? waiting;
+        lock (_skillsInbox) { waiting = _weatherInbox; _weatherInbox = null; }
+        if (waiting != null && PlayerId != _leaderId)
+        {
+            string args = WeatherCommandArgs(waiting.Value.Data);
+            if (args.Length > 0)
+            {
+                (bool ok, string rep) = await _admin!.SendAsync("MP_WEATHER_SET " + args);
+                if (ok) { _weatherSeqIn = waiting.Value.Seq; _weatherAppliedCount++; if (rep.Length > 0 && rep != "done=0") Trace($"clima: aplicado o do líder ({waiting.Value.Data}) → {rep}"); }
+                else Trace("clima: FALHOU ao aplicar: " + rep);
+            }
+        }
+
+        if (DateTime.UtcNow - _lastWeatherCheck < WeatherCheckEvery) return;
+        _lastWeatherCheck = DateTime.UtcNow;
+        if (PlayerId != _leaderId || _leaderId == 0) return;       // only the leader reports
+        (bool okW, string w) = await _admin!.SendAsync("MP_WEATHER");
+        if (!okW || !w.Contains("ok=1")) return;
+        // The temperature drifts every few seconds: only season, weather and intensity count as a change.
+        string KeyOf(string x) => string.Join(";", x.Split(';').Where(t => !t.StartsWith("temp=")));
+        bool changed = KeyOf(w) != KeyOf(_weatherSent);
+        if (!changed && DateTime.UtcNow - _weatherSentAt < WeatherHeartbeat) return;
+        _weatherSent = w; _weatherSentAt = DateTime.UtcNow;
+        SendRelay(new JsonObject { ["t"] = "weather", ["seq"] = ++_weatherSeqOut, ["v"] = w });
+        _weatherSentCount++;
+        if (changed) Trace($"clima (líder) → enviado: {w}");
+    }
+
+    void ReceiveWeather(JsonObject msg)
+    {
+        int from = msg["from"]?.GetValue<int>() ?? 0;
+        if (from != _leaderId || PlayerId == _leaderId) return;     // only the leader's weather counts
+        lock (_skillsInbox) _weatherInbox = (from, msg["seq"]?.GetValue<long>() ?? 0, msg["v"]?.GetValue<string>() ?? "");
+    }
+
+    async Task SyncBurglarAsync()
+    {
+        if (DateTime.UtcNow - _lastBurglarCheck < TimeSpan.FromSeconds(5)) return;
+        _lastBurglarCheck = DateTime.UtcNow;
+        // I roll burglaries unless a player with a lower id also plays a Sim of my family.
+        bool on = true;
+        List<ulong> myFamily; lock (_family) myFamily = _family.ToList();
+        lock (_claimSims)
+            foreach (var kv in _claimSims)
+                if (kv.Key < PlayerId && kv.Value.Sims.Any(myFamily.Contains)) { on = false; break; }
+        int want = on ? 1 : 0;
+        if (want == _burglarWanted) return;
+        (bool ok, string rep) = await _admin!.SendAsync("MP_BURGLAR " + want);
+        if (ok) { _burglarWanted = want; Trace($"ladrão: {(on ? "este jogo sorteia assaltos da família" : "outro jogador já sorteia os assaltos desta família")} ({rep})"); }
+    }
+
     // What the game's save keeps of a Sim's clothes is only a list of KEYS of outfit resources that the game built while
     // the Sim was made (a baby from Genetics.MakeBaby: SimBuilder → cached SimOutfit). In another game those keys point to
     // nothing: the imported baby has no model (not drawn, empty portrait). The outfits travel as recipes like a CAS change.
@@ -750,6 +907,7 @@ public sealed class PlayerLink : IDisposable
             try { SendOwnStatus(); } catch (Exception e) { Trace("erro ao enviar a família: " + e); }
             try { await SyncLifeAsync(); } catch (Exception e) { Trace("erro ao ler o fim das ações: " + e); }
             try { await SyncNeedsAsync(); } catch (Exception e) { Trace("erro ao sincronizar as necessidades: " + e); }
+            try { await SyncWorldAsync(); } catch (Exception e) { Trace("erro ao sincronizar habilidades/clima/ladrão: " + e); }
             try { await CorrectPuppetsAsync(); } catch (Exception e) { Trace("erro ao corrigir os outros Sims: " + e); }
             if (++round % 4 == 0)
                 try { await FollowSelectionAsync(); } catch (Exception e) { Trace("erro ao ler o Sim selecionado: " + e); }
@@ -1573,7 +1731,84 @@ public sealed class PlayerLink : IDisposable
             }
         }
         catch { }
-        if (!_cts.IsCancellationRequested) Ended?.Invoke("A conexão com a ponte caiu.");
+        if (_cts.IsCancellationRequested) return;
+        bool recovered = false;
+        try { recovered = await FailoverAsync(); } catch (Exception e) { Trace("troca de anfitrião: erro " + e); }
+        if (!recovered && !_cts.IsCancellationRequested) Ended?.Invoke("A conexão com a ponte caiu.");
+    }
+
+    // ---------------------------------------------------------------- bridge failover (host migration)
+    // The bridge tells every player who else is connected (their addresses) and which player runs the bridge. If the
+    // bridge's machine goes away, the remaining player with the LOWEST number starts a bridge on the same port and the
+    // others reconnect to it with their old numbers: the session goes on. Each game already holds the whole world, so
+    // nothing needs to be copied. Needs the same firewall rule on the successor's PC as on the host's (see the guide).
+    readonly Dictionary<int, string> _peerIps = new();
+    int _hostId;
+    RelayServer? _promoted;
+
+    async Task<bool> FailoverAsync()
+    {
+        int port = SimsList.SplitEndpoint(_relayAddress).Item2;
+        Dictionary<int, string> peers; int host;
+        lock (_peerIps) { peers = new Dictionary<int, string>(_peerIps); host = _hostId; }
+        if (host == 0 || host == PlayerId) return false;        // unknown host, or I am the host: nothing to take over
+        peers.Remove(host);
+        if (!peers.ContainsKey(PlayerId)) peers[PlayerId] = "127.0.0.1";
+        int successor = peers.Keys.Min();
+        Say($"A ponte caiu. O jogador {successor} assume a ponte ...", false);
+        Trace($"troca de anfitrião: ponte caiu; sucessor = jogador {successor} ({peers[successor]}:{port})");
+        string target;
+        if (successor == PlayerId)
+        {
+            try
+            {
+                _promoted = new RelayServer("0.0.0.0", port, Save);
+                _promoted.Log += t => Trace("[ponte assumida] " + t);
+            }
+            catch (Exception e) { Trace("troca de anfitrião: não consegui abrir a ponte: " + e.Message); return false; }
+            target = "127.0.0.1";
+        }
+        else target = peers[successor];
+
+        DateTime until = DateTime.UtcNow.AddSeconds(45);
+        while (DateTime.UtcNow < until && !_cts.IsCancellationRequested)
+        {
+            try
+            {
+                var tcp = new TcpClient { NoDelay = true };
+                using (var t = new CancellationTokenSource(TimeSpan.FromSeconds(4))) await tcp.ConnectAsync(target, port, t.Token);
+                NetworkStream stream = tcp.GetStream();
+                var writer = new StreamWriter(stream, new UTF8Encoding(false)) { NewLine = "\n", AutoFlush = true };
+                var reader = new StreamReader(stream, Encoding.UTF8);
+                writer.WriteLine(new JsonObject { ["t"] = "hello", ["name"] = _name, ["resume"] = PlayerId }.ToJsonString());
+                string? first;
+                using (var t = new CancellationTokenSource(TimeSpan.FromSeconds(8))) first = await reader.ReadLineAsync(t.Token);
+                if (first == null || JsonNode.Parse(first) is not JsonObject w || w["t"]?.GetValue<string>() != "welcome" || w["player"]?.GetValue<int>() != PlayerId)
+                {
+                    Trace("troca de anfitrião: a nova ponte não devolveu o meu número; tento de novo");
+                    tcp.Dispose();
+                    await Task.Delay(2000, _cts.Token);
+                    continue;
+                }
+                try { _relay?.Dispose(); } catch { }
+                _relay = tcp;
+                _relayWriter = writer;
+                _relayAddress = $"{target}:{port}";
+                if (_lastClaim != null) SendRelay((JsonObject)_lastClaim.DeepClone());
+                Say($"Reconectado: a ponte agora é do jogador {successor}.", true);
+                Trace($"troca de anfitrião: reconectado em {target}:{port} como jogador {PlayerId}");
+                _ = Task.Run(() => RelayLoopAsync(reader));
+                return true;
+            }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested) { return false; }
+            catch (Exception e)
+            {
+                Trace("troca de anfitrião: ainda sem resposta (" + e.GetType().Name + "); tento de novo");
+                try { await Task.Delay(2000, _cts.Token); } catch { return false; }
+            }
+        }
+        Trace("troca de anfitrião: não consegui reconectar em 45 s");
+        return false;
     }
 
     async Task HandleRelayAsync(JsonObject msg)
@@ -1583,6 +1818,16 @@ public sealed class PlayerLink : IDisposable
         switch (type)
         {
             case "players":
+                _leaderId = msg["leader"]?.GetValue<int>() ?? _leaderId;
+                lock (_peerIps)
+                {
+                    _hostId = msg["host"]?.GetValue<int>() ?? _hostId;
+                    if (msg["peers"] is JsonArray pl)
+                    {
+                        _peerIps.Clear();
+                        foreach (JsonNode? n in pl) if (n != null) _peerIps[n["id"]!.GetValue<int>()] = n["ip"]?.GetValue<string>() ?? "";
+                    }
+                }
                 Players?.Invoke(msg["list"]!.AsArray().Select(n => n!.GetValue<string>()).ToList());
                 break;
             case "speed":
@@ -1604,6 +1849,12 @@ public sealed class PlayerLink : IDisposable
                 break;
             case "life":
                 if (msg["cancel"] is JsonArray lifeCancel) await ApplyCancelAsync(lifeCancel);
+                break;
+            case "skills":
+                ReceiveSkills(msg);
+                break;
+            case "weather":
+                ReceiveWeather(msg);
                 break;
             case "needs":
                 ReceiveNeeds(msg);
@@ -2409,8 +2660,11 @@ public sealed class PlayerLink : IDisposable
         return _leaveWait.Task.Result;
     }
 
+    JsonObject? _lastClaim;                 // re-sent to a successor bridge after a failover
+
     void SendRelay(JsonObject msg)
     {
+        if (msg["t"]?.GetValue<string>() == "claim") _lastClaim = (JsonObject)msg.DeepClone();
         try { lock (_relayWriter!) _relayWriter.WriteLine(msg.ToJsonString()); }
         catch { }
     }
@@ -2422,5 +2676,6 @@ public sealed class PlayerLink : IDisposable
         _cts.Cancel();
         try { _relay?.Dispose(); } catch { }
         _agent?.Dispose();
+        try { _promoted?.Dispose(); } catch { }
     }
 }

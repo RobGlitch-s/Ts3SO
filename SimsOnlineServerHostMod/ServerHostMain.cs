@@ -378,6 +378,7 @@ namespace SimsOnlineServerHost
                 PollMpTimeLock();
                 PollMpNpcBlock();
                 PollMpModeBlock();
+                PollMpRandomEvents();
                 PollMpFamilyGuard();
                 PollMpSelectGuard();
                 PollMpCopyAutonomy();
@@ -608,7 +609,10 @@ namespace SimsOnlineServerHost
             d["MP_OUTFIT_GET"] = HandleMpOutfitGet;          // CAS online: a category's outfits as recipes (parts, presets, colours, morphs)
             d["MP_OUTFIT_SET"] = HandleMpOutfitSet;          // CAS online: rebuild recipes with SimBuilder and replace a category's outfits
             d["MP_BUILD_ALLOW"] = HandleMpBuildAllow;        // build/buy online: 1 = this player may enter build/buy mode (nobody else is building)
-            d["MP_FUNDS"] = HandleMpFunds;                    // family funds online: a household's funds
+            d["MP_FUNDS"] = HandleMpFunds; 
+            d["MP_WEATHER"] = HandleMpWeather;               // weather online: season, weather, intensity, temperature of this game
+            d["MP_WEATHER_SET"] = HandleMpWeatherSet;        // weather online: force the leader's weather here
+            d["MP_BURGLAR"] = HandleMpBurglar;               // random events: 1 = this game rolls burglaries for its family, 0 = it does not                   // family funds online: a household's funds
             d["MP_FUNDS_ADD"] = HandleMpFundsAdd;            // family funds online: apply another game's difference
             d["MP_BUILD_DIAG"] = HandleMpBuildDiag;          // diagnosis: why a mode switch does not happen
             d["MP_BUILD_STATE"] = HandleMpBuildState;        // build/buy online: mode, number of finished sessions, whether the lot changed
@@ -19716,7 +19720,214 @@ namespace SimsOnlineServerHost
         private delegate System.Collections.Generic.List<Sim> MpKickSimsDelegate(Lot lot, bool moveToNearbyPos);
         private delegate void MpPlaceSimDelegate(Sim sim, Lot lot, ref Vector3 offsetHint);
 
-        // --- Build/Buy online: one builder at a time, the lot is exported when they leave the mode --------------------
+        // --- Weather and seasons: one game (the leader) decides, the others follow -------------------------------------
+        // Every game rolls its own weather (SeasonsManager uses RandomUtil), so it rained in one game and not in the other.
+        // The season follows the calendar, which the bridge's clock keeps equal; the weather is forced to the leader's.
+        private static bool MpSeasonsOn()
+        {
+            try
+            {
+                return Sims3.Gameplay.Seasons.SeasonsManager.Enabled && Sims3.Gameplay.Seasons.SeasonsManager.DEBUG_EnabledNoInstantiate;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        // MP_WEATHER|corr: "ok=1;season=N;weather=N;intensity=N;temp=X" (ok=0 when this game has no Seasons)
+        private static void HandleMpWeather(BridgeCommand command)
+        {
+            try
+            {
+                if (!MpSeasonsOn())
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "ok=0"));
+                    return;
+                }
+
+                Sims3.SimIFace.Enums.PrecipitationIntensity intensity = Sims3.SimIFace.Enums.PrecipitationIntensity.None;
+                Sims3.SimIFace.Enums.PrecipitationIntensity found;
+                if (Sims3.Gameplay.Seasons.SeasonsManager.IsRaining(out found))
+                {
+                    intensity = found;
+                }
+                else if (Sims3.Gameplay.Seasons.SeasonsManager.IsSnowing(out found))
+                {
+                    intensity = found;
+                }
+
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "ok=1;season=" + ((int)Sims3.Gameplay.Seasons.SeasonsManager.CurrentSeason).ToString(CultureInfo.InvariantCulture)
+                    + ";weather=" + ((int)Sims3.Gameplay.Seasons.SeasonsManager.CurrentWeather).ToString(CultureInfo.InvariantCulture)
+                    + ";intensity=" + ((int)intensity).ToString(CultureInfo.InvariantCulture)
+                    + ";temp=" + Sims3.Gameplay.Seasons.SeasonsManager.Temperature.ToString("0.0", CultureInfo.InvariantCulture)));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "ok=0;erro=" + e.GetType().Name));
+            }
+        }
+
+        // MP_WEATHER_SET|corr|season|weather|intensity|temp|hours
+        private static void HandleMpWeatherSet(BridgeCommand command)
+        {
+            try
+            {
+                if (!MpSeasonsOn() || command.Parts.Length < 7)
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=0"));
+                    return;
+                }
+
+                CultureInfo c = CultureInfo.InvariantCulture;
+                Sims3.SimIFace.Enums.Season season = (Sims3.SimIFace.Enums.Season)int.Parse(command.Parts[2], c);
+                Sims3.SimIFace.Enums.Weather weather = (Sims3.SimIFace.Enums.Weather)int.Parse(command.Parts[3], c);
+                Sims3.SimIFace.Enums.PrecipitationIntensity intensity = (Sims3.SimIFace.Enums.PrecipitationIntensity)int.Parse(command.Parts[4], c);
+                float temp = float.Parse(command.Parts[5], NumberStyles.Float, c);
+                float hours = float.Parse(command.Parts[6], NumberStyles.Float, c);
+                string done = string.Empty;
+                if (Sims3.Gameplay.Seasons.SeasonsManager.CurrentSeason != season)
+                {
+                    try
+                    {
+                        Sims3.Gameplay.Seasons.SeasonsManager.ForceRequestSeason(season);
+                    }
+                    catch (Exception)
+                    {
+                        // The game's own notification code can throw after the season was already changed.
+                    }
+
+                    done += Sims3.Gameplay.Seasons.SeasonsManager.CurrentSeason == season ? "season;" : "seasonfail;";
+                }
+
+                Sims3.SimIFace.Enums.PrecipitationIntensity now = Sims3.SimIFace.Enums.PrecipitationIntensity.None;
+                Sims3.SimIFace.Enums.PrecipitationIntensity found;
+                if (Sims3.Gameplay.Seasons.SeasonsManager.IsRaining(out found))
+                {
+                    now = found;
+                }
+                else if (Sims3.Gameplay.Seasons.SeasonsManager.IsSnowing(out found))
+                {
+                    now = found;
+                }
+
+                // Only when it differs: forcing again would restart the weather event on every heartbeat.
+                if (Sims3.Gameplay.Seasons.SeasonsManager.CurrentWeather != weather || now != intensity)
+                {
+                    Sims3.Gameplay.Seasons.SeasonsManager.ForceRequestWeatherWithIntensityAndTemperature(weather, intensity, hours, temp);
+                    done += "weather;";
+                }
+
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=" + (done.Length == 0 ? "0" : done)));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_WEATHER_SET: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
+
+        // --- Random events: one roller per household, and the lot is re-sent after a burglary ----------------------------
+        // The game rolls a burglary only for the lot of the SELECTED Sim's household (Burglar.CheckForBurglarSpawn), so a
+        // family played by one player already rolls in one game. A family shared by two players rolled in both: the app
+        // keeps the chance on for the first of them only (MP_BURGLAR). The burglar and what he takes exist only in the
+        // roller's game; when he leaves, the lot is exported like after build mode, so the other games take the same lot.
+        private static float sBurglarChanceNormal = -1f;
+        private static bool sBurglarWasHere;
+        private static int sBurglarNextTick;
+
+        private static FieldInfo BurglarChanceField()
+        {
+            Type burglar = typeof(Sims3.Gameplay.Services.Service).Assembly.GetType("Sims3.Gameplay.Services.Burglar");
+            return burglar == null ? null : burglar.GetField("kChanceOfBurglar", BindingFlags.NonPublic | BindingFlags.Static);
+        }
+
+        // MP_BURGLAR|corr|0/1
+        private static void HandleMpBurglar(BridgeCommand command)
+        {
+            FieldInfo chance = BurglarChanceField();
+            if (chance == null)
+            {
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "burglar=absent"));
+                return;
+            }
+
+            if (sBurglarChanceNormal < 0f)
+            {
+                sBurglarChanceNormal = (float)chance.GetValue(null);
+            }
+
+            bool roll = command.Parts.Length > 2 && command.Parts[2] == "1";
+            chance.SetValue(null, roll ? sBurglarChanceNormal : 0f);
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "burglar=" + (roll ? "on" : "off")));
+        }
+
+        private static void PollMpRandomEvents()
+        {
+            if (!sPlayerMode)
+            {
+                return;
+            }
+
+            int now = System.Environment.TickCount;
+            if (sBurglarNextTick != 0 && now - sBurglarNextTick < 0)
+            {
+                return;
+            }
+
+            sBurglarNextTick = now + 3000;
+            if (sBurglarNextTick == 0)
+            {
+                sBurglarNextTick = 1;
+            }
+
+            try
+            {
+                // Lightning that strikes Sims and objects is a random roll in each game: off for now (not replicated).
+                Type seasons = typeof(Sims3.Gameplay.Seasons.SeasonsManager);
+                Type weatherManager = seasons.GetNestedType("WeatherManager", BindingFlags.NonPublic | BindingFlags.Public);
+                Type rain = weatherManager == null ? null : weatherManager.GetNestedType("RainEvent", BindingFlags.NonPublic | BindingFlags.Public);
+                FieldInfo strikes = rain == null ? null : rain.GetField("kMinimumPrecipitationIntensityForLightningStrikes", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
+                if (strikes != null && (int)strikes.GetValue(null) < 50)
+                {
+                    strikes.SetValue(null, (Sims3.SimIFace.Enums.PrecipitationIntensity)50);
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            try
+            {
+                Household home = Household.ActiveHousehold;
+                Lot lot = home == null ? null : home.LotHome;
+                Type burglar = typeof(Sims3.Gameplay.Services.Service).Assembly.GetType("Sims3.Gameplay.Services.Burglar");
+                PropertyInfo instance = burglar == null ? null : burglar.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static);
+                object service = instance == null ? null : instance.GetValue(null, null);
+                MethodInfo assigned = burglar == null ? null : burglar.GetMethod("IsAnySimAssignedToLot", BindingFlags.Public | BindingFlags.Instance);
+                if (lot == null || service == null || assigned == null)
+                {
+                    return;
+                }
+
+                bool here = (bool)assigned.Invoke(service, new object[] { lot });
+                if (sBurglarWasHere && !here)
+                {
+                    // The burglar left: what he took is gone in this game only. Treated like leaving build mode with changes.
+                    sBuildLastLot = lot.LotId;
+                    sBuildChanged = true;
+                    sBuildSessions++;
+                }
+
+                sBurglarWasHere = here;
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        // --- Build/Buy online: the lot as a snapshot, the lot is exported when they leave the mode --------------------
         // The app tells the mod whether building is allowed (nobody else is building) and watches the mode: when the
         // player leaves build or buy mode with changes, the app exports the lot and the other games import it.
         private static bool sMpBuildAllowed;
@@ -20955,10 +21166,36 @@ namespace SimsOnlineServerHost
         {
             CultureInfo c = CultureInfo.InvariantCulture;
             StringBuilder list = new StringBuilder();
+            // The home lot, the lot the player is looking at and the lot of each of their Sims (a stereo in a house the
+            // player visits used to be missed: only the home lot was read).
             Household home = Household.ActiveHousehold;
+            List<Lot> lots = new List<Lot>();
             if (home != null && home.LotHome != null)
             {
-                foreach (GameObject obj in home.LotHome.GetObjects<GameObject>())
+                lots.Add(home.LotHome);
+            }
+
+            Sim watched = Sim.ActiveActor;
+            if (watched != null && watched.LotCurrent != null && !lots.Contains(watched.LotCurrent))
+            {
+                lots.Add(watched.LotCurrent);
+            }
+
+            if (home != null)
+            {
+                foreach (Sim member in home.AllActors)
+                {
+                    Lot where = member == null ? null : member.LotCurrent;
+                    if (where != null && !lots.Contains(where))
+                    {
+                        lots.Add(where);
+                    }
+                }
+            }
+
+            foreach (Lot lot in lots)
+            {
+                foreach (GameObject obj in lot.GetObjects<GameObject>())
                 {
                     Sims3.Gameplay.Objects.Electronics.TV tv = obj as Sims3.Gameplay.Objects.Electronics.TV;
                     Sims3.Gameplay.Objects.Electronics.Stereo stereo = obj as Sims3.Gameplay.Objects.Electronics.Stereo;
@@ -20968,7 +21205,8 @@ namespace SimsOnlineServerHost
                     }
 
                     bool on = tv != null ? tv.TurnedOn : stereo.TurnedOn;
-                    string channel = tv != null && on ? TvChannel(tv) : string.Empty;
+                    // The TV's channel and the stereo's music station travel in the same field.
+                    string channel = !on ? string.Empty : (tv != null ? TvChannel(tv) : StereoStation(stereo));
                     list.Append(obj.ObjectId.Value.ToString(c)).Append(',').Append(on ? "1" : "0")
                         .Append(',').Append(BridgeCodec.EncodeText(channel)).Append(';');
                 }
@@ -21007,21 +21245,45 @@ namespace SimsOnlineServerHost
                 tv.ChangePlayingChannel(wantedChannel, null);
                 result = "done=1;channel=1";
             }
-            else if (stereo != null && stereo.TurnedOn != on)
+            else if (stereo != null)
             {
-                if (on)
+                if (stereo.TurnedOn != on)
                 {
-                    stereo.TurnOn();
-                }
-                else
-                {
-                    stereo.TurnOff();
+                    if (on)
+                    {
+                        stereo.TurnOn();
+                    }
+                    else
+                    {
+                        stereo.TurnOff();
+                    }
+
+                    result = "done=1";
                 }
 
-                result = "done=1";
+                // The music the player picked (each game would otherwise start its own station).
+                if (on && wantedChannel.Length > 0 && StereoStation(stereo) != wantedChannel)
+                {
+                    stereo.ChangePlayingStation(wantedChannel, null);
+                    result = "done=1;station=1";
+                }
             }
 
             SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", result));
+        }
+
+        private static string StereoStation(Sims3.Gameplay.Objects.Electronics.Stereo stereo)
+        {
+            try
+            {
+                FieldInfo playing = typeof(Sims3.Gameplay.Objects.Electronics.Stereo).GetField("mPlayingStation", BindingFlags.NonPublic | BindingFlags.Instance);
+                return playing != null ? (playing.GetValue(stereo) as string ?? string.Empty) : string.Empty;
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return string.Empty;
+            }
         }
 
         private static string TvChannel(Sims3.Gameplay.Objects.Electronics.TV tv)
