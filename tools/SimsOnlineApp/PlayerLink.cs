@@ -55,7 +55,8 @@ public sealed class PlayerLink : IDisposable
         public SimPos? Remote;          // what its owner reported
         public bool AutonomyOff;
         public DateTime LastCommand = DateTime.MinValue;
-        public DateTime DivergeSince = DateTime.MinValue;   // owner and copy have been doing different things since…
+        public (string Msg, DateTime Until)? RetryAct;      // an action whose object did not exist here: replayed once the object was made
+        public DateTime DivergeSince = DateTime.MinValue;  // owner and copy have been doing different things since…
         public bool DivergeLogged;
         public ulong GreetedLot;       // the lot it was last let into in this game
         public bool GreetedOnLot;       // that greeting happened with the copy already on the lot
@@ -688,6 +689,19 @@ public sealed class PlayerLink : IDisposable
             else failed++;
         }
         _reconApplied += moved + cloned; _reconFailed += failed;
+        if ((moved + cloned) > 0 && ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong rd2))
+        {
+            Puppet? rp; lock (_puppets) _puppets.TryGetValue(rd2, out rp);
+            if (rp?.RetryAct is { } retry)
+            {
+                rp.RetryAct = null;
+                if (DateTime.UtcNow <= retry.Until && JsonNode.Parse(retry.Msg) is JsonObject act)
+                {
+                    Trace($"conciliar lote: o objeto que faltava agora existe → repetir a ação de {rd2}");
+                    await HandleRelayAsync(act);
+                }
+            }
+        }
         if (moved + cloned + failed > 0)
             Trace($"conciliar lote (de {msg["d"]}): {moved} movidos, {cloned} criados, {already} já iguais, {skipped} ignorados, {failed} falharam");
     }
@@ -2400,6 +2414,13 @@ public sealed class PlayerLink : IDisposable
                         Trace($"act {d}: nenhum objeto equivalente aqui ainda (a cópia segue com o dela)");
                         // Ask the owner's game for what is around its Sim now: the missing plate/tray/object is sent and made here.
                         SendRelay(new JsonObject { ["t"] = "reconreq", ["d"] = d.ToString(C) });
+                        // …and do this action again as soon as that object (a pot, a bowl, a plate) exists here.
+                        if (pup != null && !msg.ContainsKey("retried"))
+                        {
+                            var again = (JsonObject)msg.DeepClone();
+                            again["retried"] = true;
+                            pup.RetryAct = (again.ToJsonString(), DateTime.UtcNow.AddSeconds(10));
+                        }
                         int tq = msg["tq"]?.GetValue<int>() ?? -1;
                         if (tq >= 0)
                         {
