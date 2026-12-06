@@ -668,6 +668,12 @@ public sealed class PlayerLink : IDisposable
     async Task ApplyReconcileAsync(JsonObject msg)
     {
         if (_lotBusy || msg["entries"] is not JsonArray arr) return;
+        // A copy that is cooking or eating here is left alone: the objects it uses (tray, processor, plate) are its own
+        // and moving them stops the preparation. The owner sends them again later.
+        bool cooking;
+        lock (_local) cooking = _local.Values.Any(p => p.Present && _puppets.ContainsKey(p.Desc) &&
+            (p.Running.Contains("Prepare") || p.Running.Contains("Cook") || p.Running.Contains("FoodTray") || p.Running.Contains("Eat") || p.Running.Contains("Serve")));
+        if (cooking) { lock (_reconLast) _reconLast.Remove(ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong od) ? od : 0); return; }
         int moved = 0, cloned = 0, already = 0, skipped = 0, failed = 0;
         foreach (JsonNode? n in arr)
         {
