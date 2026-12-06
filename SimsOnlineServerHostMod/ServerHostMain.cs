@@ -20210,7 +20210,31 @@ namespace SimsOnlineServerHost
                     return;
                 }
 
-                if (!mayClone && DragFind(type, pos, 0.6f, true) == null)
+                // Never touch an object a Sim here is holding or using (the copy carrying the tray, a processor in use): moving
+                // it onto the counter would stop the preparation the copy is doing.
+                GameObject near = DragFind(type, pos, 0.6f, true);
+                if (near != null)
+                {
+                    bool busy = false;
+                    try
+                    {
+                        ObjectGuid holder = Slots.GetParentId(near.ObjectId);
+                        busy = (holder.IsValid && holder.ObjectFromId<Sim>() != null) || near.InUse;
+                    }
+                    catch (Exception)
+                    {
+                        SwallowedErrors.Note();
+                    }
+
+                    if (busy)
+                    {
+                        sReconcileSkipped++;
+                        SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=skipped;why=in-use"));
+                        return;
+                    }
+                }
+
+                if (!mayClone && near == null)
                 {
                     sReconcileSkipped++;
                     SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=skipped;why=furniture-not-here"));
