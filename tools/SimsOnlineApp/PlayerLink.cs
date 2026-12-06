@@ -66,6 +66,7 @@ public sealed class PlayerLink : IDisposable
         public DateTime InvitedAt = DateTime.MinValue;
         public DateTime RemoteBusyAt = DateTime.UtcNow;      // last time its owner reported it doing something
         public DateTime LastFinishCook = DateTime.MinValue;
+        public DateTime LastFollowTrace = DateTime.MinValue;
         public (string Line, DateTime Until)? PendingSeat;  // the owner is sitting down to eat (plain "sit" = part of it)
         public string? OwnerTable;                          // where the owner eats: table…
         public string OwnerChair = "0";                     // …and chair (0 = not known yet)
@@ -1499,6 +1500,26 @@ public sealed class PlayerLink : IDisposable
             }
 
             double dist = Math.Sqrt(Math.Pow(local.X - pup.Remote.X, 2) + Math.Pow(local.Z - pup.Remote.Z, 2));
+            // The owner is riding in a car: the copy has no route to follow (the ride has no destination point), so it
+            // glides along the owner's reported position in small steps, every cycle, instead of waiting until it is
+            // 12 m behind and jumping there in one teleport.
+            if (IsVehicleRide(pup.Remote.Running))
+            {
+                if (dist > 1.5)
+                {
+                    (bool fOk, string fWhy) = await _admin!.SendAsync(string.Format(C, "MP_SET_POSITION {0} {1} {2} {3}",
+                        local.LocalId, pup.Remote.X, pup.Remote.Y, pup.Remote.Z));
+                    if (!fOk && (DateTime.UtcNow - pup.LastFollowTrace).TotalSeconds >= 5)
+                    {
+                        pup.LastFollowTrace = DateTime.UtcNow;
+                        Trace($"corrigir {pup.Desc}: seguir o carro do dono: FALHOU {fWhy}");
+                    }
+                }
+                pup.MarkAt = DateTime.UtcNow;
+                pup.MarkX = local.X;
+                pup.MarkZ = local.Z;
+                continue;
+            }
             if ((DateTime.UtcNow - pup.LastCommand).TotalSeconds < 3) continue;
 
             // Its owner's Sim stopped (the player cancelled it) and stands idle there, while the copy here still
