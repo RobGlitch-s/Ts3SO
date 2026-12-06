@@ -1128,17 +1128,48 @@ public sealed class PlayerLink : IDisposable
             int comma = item.IndexOf(',');
             if (comma < 0 || !long.TryParse(item[..comma], out long seq) || seq <= _dragSeen) continue;
             _dragSeen = seq;
-            SendRelay(new JsonObject { ["t"] = "drag", ["e"] = item[(comma + 1)..] });
+            string entry = PackDragDesign(item[(comma + 1)..], out int designBytes);
+            SendRelay(new JsonObject { ["t"] = "drag", ["e"] = entry });
             _dragSentCount++;
-            Trace($"objeto arrastado aqui (nº {seq}) → enviado aos outros jogos");
+            string kind = entry.Split(',').ElementAtOrDefault(4) switch { "0" => "novo", "1" => "movido", "2" => "apagado", "3" => "recolorido", _ => "?" };
+            Trace($"objeto arrastado aqui (nº {seq}, {kind}{(designBytes > 0 ? $", com cores: {designBytes} bytes" : "")}) → enviado aos outros jogos");
         }
         _dragSeen = Math.Max(_dragSeen, top);
+    }
+
+    // The colours and patterns of an object (its "design preset", XML) ride in field 22 of a drag entry. They are several KB
+    // of hex: compressed between the apps ("z" + base64 of gzip), and put into the game in pieces that fit a bridge frame
+    // (MP_DRAG_STAGE, then "@" in the entry).
+    static string PackDragDesign(string entry, out int designBytes)
+    {
+        designBytes = 0;
+        string[] f = entry.Split(',');
+        if (f.Length < 23 || f[22].Length < 2 || f[22] == "-" || f[22][0] == 'z') return entry;
+        try
+        {
+            designBytes = f[22].Length / 2;
+            f[22] = "z" + PackRecipe(f[22]);
+        }
+        catch { f[22] = "-"; designBytes = 0; }
+        return string.Join(",", f);
     }
 
     async Task ApplyDragAsync(JsonObject msg)
     {
         string entry = msg["e"]?.GetValue<string>() ?? "";
         if (entry.Length == 0) return;
+        string[] f = entry.Split(',');
+        if (f.Length >= 23 && f[22].Length > 1 && f[22][0] == 'z')
+        {
+            string hex;
+            try { hex = UnpackRecipe(f[22][1..]); } catch { hex = ""; }
+            bool staged = hex.Length > 0;
+            if (staged) (staged, _) = await _admin!.SendAsync("MP_DRAG_STAGE clear");
+            for (int o = 0; staged && o < hex.Length; o += OutfitPiece)
+                (staged, _) = await _admin!.SendAsync($"MP_DRAG_STAGE {hex.Substring(o, Math.Min(OutfitPiece, hex.Length - o))}");
+            f[22] = staged ? "@" : "-";
+            entry = string.Join(",", f);
+        }
         (bool ok, string rep) = await _admin!.SendAsync("MP_DRAG_APPLY " + entry);
         if (!ok) { _dragFailedCount++; Trace("objeto arrastado por outro jogador: FALHOU ao aplicar: " + rep); return; }
         if (rep.Contains("cloned")) _dragClonedCount++; else if (rep.Contains("moved")) _dragAppliedCount++;
@@ -2428,7 +2459,8 @@ public sealed class PlayerLink : IDisposable
                 lock (_local) _local.TryGetValue(d, out local);
                 if (pup == null || local == null || !local.Present)
                 {
-                    Trace($"act {d} ({run}) ignorado: {(pup == null ? "não é Sim de outro jogador aqui" : "o Sim não está no mundo deste jogo")}");
+                    // Nothing here is read or synced until this app has taken a family (the loops start at the claim).
+                    Trace($"act {d} ({run}) ignorado: {(pup == null ? "não é Sim de outro jogador aqui" : !_syncStarted ? "este app ainda não assumiu uma família (clique em Assumir família)" : "o Sim não está no mundo deste jogo")}");
                     break;
                 }
                 // A social: started straight from its action key (this game's menu for a Sim of another household

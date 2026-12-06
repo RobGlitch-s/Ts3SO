@@ -1301,6 +1301,8 @@ namespace SimsOnlineServerHost
             d["MP_INV_GET"] = HandleMpInvGet;
             d["MP_INV_SET"] = HandleMpInvSet;
             d["MP_DRAG_APPLY"] = HandleMpDragApply;         // dragging objects: move / clone the object another game's player dropped
+            d["MP_DRAG_STAGE"] = HandleMpDragStage;         // dragging objects: the design (colours) text of the next apply, in pieces
+            d["MP_DESIGN_INFO"] = HandleMpDesignInfo;       // diagnosis: the design preset of the objects of a type near a place (size, signature, time)
             d["MP_DRAG_TEST"] = HandleMpDragTest;            // test: move an object like a drop and journal it
             d["MP_DRAG_STATE"] = HandleMpDragState;          // dragging objects: hooks and counters
             d["MP_LOT_NEAR"] = HandleMpLotNear;              // lot reconcile: the objects around a Sim of mine (props first), as drag entries
@@ -21678,12 +21680,25 @@ namespace SimsOnlineServerHost
         }
 
 
+        // What the game itself moves around while Sims cook and eat (food on a plate, bowls, trays, plates) raises the hand-tool
+        // events too: those are not the player's drags, every game makes its own, and cloning them left loose food behind.
+        private static bool DragTransientFood(string type)
+        {
+            int dot = type.LastIndexOf('.');
+            string name = dot >= 0 ? type.Substring(dot + 1) : type;
+            return name.StartsWith("FoodProp", StringComparison.Ordinal) || name.StartsWith("FoodTray", StringComparison.Ordinal) || name == "Bowl"
+                || name.StartsWith("Plate", StringComparison.Ordinal) || name.StartsWith("Tray", StringComparison.Ordinal)
+                || name.StartsWith("Serving", StringComparison.Ordinal) || name.StartsWith("Dish", StringComparison.Ordinal)
+                || name.IndexOf("Leftover", StringComparison.Ordinal) >= 0;
+        }
+
+
         private static void MpOnHandToolPickup(object sender, World.HandToolEventArgs args)
         {
             try
             {
                 GameObject obj = args.ObjectId.ObjectFromId<GameObject>();
-                if (obj == null || obj is Sim)
+                if (obj == null || obj is Sim || DragTransientFood(obj.GetType().FullName))
                 {
                     return;
                 }
@@ -21708,6 +21723,11 @@ namespace SimsOnlineServerHost
                 Vector3 old;
                 bool hasOld = sDragFrom.TryGetValue(id, out old);
                 sDragFrom.Remove(id);
+                if (hasOld && (old.x < -10000f || old.y < -10000f || old.z < -10000f))
+                {
+                    hasOld = false;   // it came from out of the world (just bought, or taken out of the inventory): an ADD, not a move
+                }
+
                 string snap;
                 bool hasSnap = sDragSnap.TryGetValue(id, out snap);
                 sDragSnap.Remove(id);
@@ -21741,7 +21761,7 @@ namespace SimsOnlineServerHost
                     return;
                 }
 
-                if (obj != null && !(obj is Sim) && !(obj is Lot))
+                if (obj != null && !(obj is Sim) && !(obj is Lot) && !DragTransientFood(obj.GetType().FullName))
                 {
                     sDragEvents++;
                     RecordDrag(obj, hasOld, old);
@@ -21836,6 +21856,12 @@ namespace SimsOnlineServerHost
         {
             CultureInfo c = CultureInfo.InvariantCulture;
             string entry = BuildDragEntry(obj, hasOld, old);
+            if (!hasOld)
+            {
+                // A new object: the other games make it, so it goes with its colours (field 22).
+                entry = DragEntryWithDesign(entry, obj.ObjectId);
+            }
+
             sDragSeq++;
             sDragJournal.Add(sDragSeq.ToString(c) + "," + entry);
             if (sDragJournal.Count > 200)
@@ -21865,9 +21891,130 @@ namespace SimsOnlineServerHost
             catch (Exception)
             {
                 SwallowedErrors.Note();
+                entry += ",0,0,0";
             }
 
             return entry;
+        }
+
+
+        // --- The colours of an object ----------------------------------------------------------------------------------------
+        // The catalog PRODUCT of an object does not say which colours it was bought in: two dressers of the same product can
+        // be red wood or white with blue drawers (World.ObjectGetProductKey gives the same key for both). What differs is the
+        // object's DESIGN PRESET (ObjectDesigner.GetObjectDesignPreset: XML of the patterns/colours of each material). The game
+        // copies a design between objects of one game in GameObject.Clone (Complate.ExtractPatterns of the source, then
+        // Complate.SetupDesignSwap on the copy and ApplyToObject); the same is done here with the source's preset TEXT taken
+        // from the other game. The text travels as the 23rd field of a drag entry (hex, or "@" = staged with MP_DRAG_STAGE).
+        private static string DesignPreset(ObjectGuid id)
+        {
+            try
+            {
+                string text = ObjectDesigner.GetObjectDesignPreset(id);
+                return text == null ? string.Empty : text;
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return string.Empty;
+            }
+        }
+
+
+        private static string DesignField(ObjectGuid id)
+        {
+            string text = DesignPreset(id);
+            return text.Length == 0 ? "-" : BridgeCodec.EncodeText(text);
+        }
+
+
+        private static string DragEntryWithDesign(string entry, ObjectGuid id)
+        {
+            return entry + "," + DesignField(id);
+        }
+
+
+        // Time spent reading designs (diagnosis: MP_BUILD_STATE) and the switch that turns the scan off if it is ever slow.
+        private static int sDesignScanMs, sDesignScanMax, sDesignScans, sDesignApplied, sDesignFailed, sDesignSent;
+        private static bool sDesignScanOff;
+        private static string sDesignLastNote = "-";
+
+
+        // Gives the object the colours/patterns of presetXml. "applied", "same" (already looks like that), "no-design" (this
+        // object cannot be restyled), "none" (no design came) or "failed:<why>".
+        private static string ApplyDesign(ObjectGuid id, string presetXml)
+        {
+            try
+            {
+                if (presetXml == null || presetXml.Length == 0)
+                {
+                    return "none";
+                }
+
+                string own = DesignPreset(id);
+                if (own.Length == 0)
+                {
+                    return "no-design";
+                }
+
+                if (own == presetXml)
+                {
+                    return "same";
+                }
+
+                Dictionary<string, Sims3.Metadata.Complate> parts = new Dictionary<string, Sims3.Metadata.Complate>();
+                string main = Sims3.Metadata.Complate.ProcessPreset(presetXml, parts);
+                Sims3.Metadata.Complate top;
+                if (main == null || main.Length == 0 || !parts.TryGetValue(main, out top))
+                {
+                    sDesignFailed++;
+                    sDesignLastNote = "preset not understood (" + presetXml.Length.ToString(CultureInfo.InvariantCulture) + " chars)";
+                    return "failed:bad-preset";
+                }
+
+                // What Complate.ExtractPatterns collects from the source: the stencil switches of the main complate...
+                SortedList<string, bool> stencils = new SortedList<string, bool>();
+                foreach (Sims3.Metadata.Complate.Variable variable in top.Variables)
+                {
+                    if (variable.Type == Sims3.Metadata.Complate.Variable.Types.Bool)
+                    {
+                        string lower = variable.Name.ToLower();
+                        if (lower.StartsWith("stencil ") && lower.EndsWith(" enabled"))
+                        {
+                            stencils[variable.Name] = bool.Parse(variable.Value);
+                        }
+                    }
+                }
+
+                // ... and the pattern complates (everything but the main one).
+                parts.Remove(main);
+                SortedList<string, Sims3.Metadata.Complate> patterns = new SortedList<string, Sims3.Metadata.Complate>(parts);
+                DesignModeSwap swap = Sims3.Metadata.Complate.SetupDesignSwap(id, patterns, false, stencils);
+                if (swap == null)
+                {
+                    sDesignFailed++;
+                    sDesignLastNote = "SetupDesignSwap gave nothing";
+                    return "failed:no-swap";
+                }
+
+                swap.ApplyToObject();
+                sDesignApplied++;
+                return "applied";
+            }
+            catch (Exception e)
+            {
+                SwallowedErrors.Note();
+                sDesignFailed++;
+                sDesignLastNote = e.GetType().Name + ": " + e.Message;
+                return "failed:" + e.GetType().Name + ":" + e.Message.Replace(';', ',').Replace('|', '/');
+            }
+        }
+
+
+        // A short stand-in for an object's design: it changes when the player recolours the object.
+        private static string DesignSig(ObjectGuid id)
+        {
+            string text = DesignPreset(id);
+            return text.Length == 0 ? string.Empty : text.Length.ToString(CultureInfo.InvariantCulture) + ":" + text.GetHashCode().ToString(CultureInfo.InvariantCulture);
         }
 
 
@@ -21892,27 +22039,184 @@ namespace SimsOnlineServerHost
         }
 
 
+        // The objects this mod made itself (clones of what another game's player placed). The game's sphere query
+        // (Queries.GetObjects) did not give back such a clone a moment later - a second "add" made a second dresser and the
+        // delete found nothing - so they are also looked up by id, and the lot's own object list is the last resort.
+        private static readonly List<ulong> sDragMade = new List<ulong>();
+
+        // An object matches by the NAME of its type, or (when byKey) by its catalog resource key: the same model at the same
+        // place is the same object even if the type name were spelled differently in the other game.
+        private static void DragConsider(GameObject obj, string type, ResourceKey key, bool byKey, Vector3 at, ref float bestDistance, ref GameObject best)
+        {
+            if (obj == null || obj.HasBeenDestroyed || obj is Sim)
+            {
+                return;
+            }
+
+            if (byKey)
+            {
+                ResourceKey k = obj.GetResourceKey();
+                if (k.InstanceId != key.InstanceId || k.TypeId != key.TypeId || k.GroupId != key.GroupId)
+                {
+                    return;
+                }
+            }
+            else if (obj.GetType().FullName != type)
+            {
+                return;
+            }
+
+            Vector3 d = obj.Position - at;
+            float distance = d.x * d.x + d.y * d.y + d.z * d.z;
+            if (distance < bestDistance)
+            {
+                bestDistance = distance;
+                best = obj;
+            }
+        }
+
+
         private static GameObject DragFind(string type, Vector3 at, float radius, bool needMovable)
+        {
+            return DragScan(type, default(ResourceKey), false, at, radius);
+        }
+
+
+        private static GameObject DragFindByKey(ResourceKey key, Vector3 at, float radius)
+        {
+            return DragScan(null, key, true, at, radius);
+        }
+
+
+        private static GameObject DragScan(string type, ResourceKey key, bool byKey, Vector3 at, float radius)
         {
             GameObject best = null;
             float bestDistance = radius * radius;
-            foreach (GameObject obj in Sims3.Gameplay.Queries.GetObjects<GameObject>(at, radius))
+            try
             {
-                if (obj == null || obj.HasBeenDestroyed || obj is Sim || obj.GetType().FullName != type)
+                foreach (GameObject obj in Sims3.Gameplay.Queries.GetObjects<GameObject>(at, radius > 1.5f ? radius : 1.5f))
                 {
+                    DragConsider(obj, type, key, byKey, at, ref bestDistance, ref best);
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            if (best != null)
+            {
+                return best;
+            }
+
+            for (int i = sDragMade.Count - 1; i >= 0; i--)
+            {
+                GameObject made = null;
+                try
+                {
+                    made = new ObjectGuid(sDragMade[i]).ObjectFromId<GameObject>();
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+
+                if (made == null || made.HasBeenDestroyed)
+                {
+                    sDragMade.RemoveAt(i);
                     continue;
                 }
 
-                Vector3 d = obj.Position - at;
-                float distance = d.x * d.x + d.y * d.y + d.z * d.z;
-                if (distance < bestDistance)
+                DragConsider(made, type, key, byKey, at, ref bestDistance, ref best);
+            }
+
+            if (best != null)
+            {
+                return best;
+            }
+
+            try
+            {
+                Lot lot = LotManager.GetLotAtPoint(at);
+                if (lot != null)
                 {
-                    bestDistance = distance;
-                    best = obj;
+                    foreach (GameObject obj in lot.GetObjects<GameObject>())
+                    {
+                        DragConsider(obj, type, key, byKey, at, ref bestDistance, ref best);
+                    }
                 }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
             }
 
             return best;
+        }
+
+
+        // For the "nothing there" answers: how many objects of that type this game has around the place, and the nearest.
+        private static string DragNearNote(string type, Vector3 at)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            int same = 0;
+            int sameLot = 0;
+            float nearest = -1f;
+            string around = string.Empty;
+            int aroundCount = 0;
+            try
+            {
+                foreach (GameObject obj in Sims3.Gameplay.Queries.GetObjects<GameObject>(at, 6f))
+                {
+                    if (obj != null && !obj.HasBeenDestroyed && !(obj is Sim) && obj.GetType().FullName == type)
+                    {
+                        same++;
+                    }
+                }
+
+                Lot lot = LotManager.GetLotAtPoint(at);
+                if (lot != null)
+                {
+                    foreach (GameObject obj in lot.GetObjects<GameObject>())
+                    {
+                        if (obj == null || obj.HasBeenDestroyed || obj is Sim)
+                        {
+                            continue;
+                        }
+
+                        Vector3 d = obj.Position - at;
+                        float distance = (float)Math.Sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+                        if (distance < 0.6f && aroundCount < 3)
+                        {
+                            // what really stands there (the full type name and model key), in case the names differ
+                            ResourceKey ak = obj.GetResourceKey();
+                            around += (aroundCount == 0 ? string.Empty : "+") + obj.GetType().FullName + "#" + ak.InstanceId.ToString(c) + "@" + distance.ToString("0.##", c);
+                            aroundCount++;
+                        }
+
+                        if (obj.GetType().FullName != type)
+                        {
+                            continue;
+                        }
+
+                        if (nearest < 0f || distance < nearest)
+                        {
+                            nearest = distance;
+                        }
+
+                        if (distance < 6f)
+                        {
+                            sameLot++;
+                        }
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            return "near=" + same.ToString(c) + "/" + sameLot.ToString(c) + ";nearest=" + nearest.ToString("0.##", c) + ";around=" + (around.Length == 0 ? "-" : around) + ";want=" + type;
         }
 
 
@@ -21939,13 +22243,39 @@ namespace SimsOnlineServerHost
                 Vector3 pp = new Vector3(float.Parse(f[15], c), float.Parse(f[16], c), float.Parse(f[17], c));
                 uint slot = uint.Parse(f[18], c);
 
+                // Field 22 (optional): the object's design (colours and patterns) as hex text, "@" = the text staged with
+                // MP_DRAG_STAGE (a design is far bigger than one bridge frame), "-" = none.
+                string design = string.Empty;
+                if (f.Length >= 23 && f[22].Length > 0 && f[22] != "-")
+                {
+                    if (f[22] == "@")
+                    {
+                        design = BridgeCodec.DecodeText(sDragStage.ToString());
+                        sDragStage.Length = 0;
+                    }
+                    else
+                    {
+                        design = BridgeCodec.DecodeText(f[22]);
+                    }
+                }
+
                 if (f[4] == "2")
                 {
                     // Deleted (trash / sold) in the other game: remove the matching object here, unless a Sim holds or uses it.
                     GameObject victim = DragFind(type, old, 0.3f, true);
                     if (victim == null)
                     {
-                        SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=already;why=no-object"));
+                        victim = DragFindByKey(key, old, 0.3f);     // the same model standing there, whatever its type is called
+                    }
+
+                    if (victim == null)
+                    {
+                        victim = DragFind(type, old, 0.9f, true);   // a copy can settle a little away from where the original stood
+                    }
+
+                    if (victim == null)
+                    {
+                        SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=already;why=no-object;" + DragNearNote(type, old)));
                         return;
                     }
 
@@ -21961,9 +22291,38 @@ namespace SimsOnlineServerHost
                     return;
                 }
 
+                if (f[4] == "3")
+                {
+                    // The same object, restyled in the other game (a new colour or pattern): give this game's one that design.
+                    GameObject styled = DragFind(type, pos, 0.3f, false);
+                    if (styled == null)
+                    {
+                        styled = DragFindByKey(key, pos, 0.3f);
+                    }
+
+                    if (styled == null)
+                    {
+                        SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=missed;why=no-object-to-recolor;" + DragNearNote(type, pos)));
+                        return;
+                    }
+
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=recolored;design=" + ApplyDesign(styled.ObjectId, design)));
+                    return;
+                }
+
                 // Already where the player dropped it (a repeat, or this game's own drag)?
                 GameObject there = DragFind(type, pos, 0.05f, false);
+                if (there == null)
+                {
+                    there = DragFindByKey(key, pos, 0.05f);
+                }
+
                 GameObject obj = hasOld ? DragFind(type, old, 0.6f, true) : null;
+                if (hasOld && obj == null)
+                {
+                    obj = DragFindByKey(key, old, 0.6f);
+                }
+
                 if (there != null && (obj == null || there.ObjectId.Value == obj.ObjectId.Value))
                 {
                     SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=already"));
@@ -21971,6 +22330,7 @@ namespace SimsOnlineServerHost
                 }
 
                 string how = "moved";
+                string designNote = string.Empty;
                 if (obj == null)
                 {
                     GameObject copy = null;
@@ -22013,12 +22373,28 @@ namespace SimsOnlineServerHost
                         return;
                     }
 
+                    // The colours go on while the copy is still out of the world, as GameObject.Clone does.
+                    if (design.Length > 0)
+                    {
+                        designNote = ";design=" + ApplyDesign(copy.ObjectId, design);
+                    }
+
                     copy.SetPosition(pos);
                     copy.SetForward(fwd);
                     copy.AddToWorld();
+                    sDragMade.Add(copy.ObjectId.Value);
+                    while (sDragMade.Count > 400)
+                    {
+                        sDragMade.RemoveAt(0);
+                    }
+
                     obj = copy;
                     how = "cloned";
                     sDragCloned++;
+                }
+                else if (design.Length > 0)
+                {
+                    designNote = ";design=" + ApplyDesign(obj.ObjectId, design);   // moved and restyled in the same edit
                 }
 
                 bool attached = false;
@@ -22048,11 +22424,98 @@ namespace SimsOnlineServerHost
                     sDragApplied++;
                 }
 
-                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=" + how + (parentType.Length > 0 ? (attached ? ";slot=1" : ";slot=0") : string.Empty)));
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=" + how + designNote + (parentType.Length > 0 ? (attached ? ";slot=1" : ";slot=0") : string.Empty)));
             }
             catch (Exception e)
             {
                 SendLine(BridgeCodec.Error(command.CorrelationId, "MP_DRAG_APPLY: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
+
+
+        // MP_DRAG_STAGE|corr|clear  or  MP_DRAG_STAGE|corr|hexPiece: collects the design text (hex) of the next MP_DRAG_APPLY
+        // (entry field 22 = "@") in pieces that fit a bridge frame (4080 bytes).
+        private static readonly StringBuilder sDragStage = new StringBuilder();
+
+
+        private static void HandleMpDragStage(BridgeCommand command)
+        {
+            if (command.Parts.Length < 3)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_DRAG_STAGE: a piece or clear is required."));
+                return;
+            }
+
+            if (command.Parts[2] == "clear")
+            {
+                sDragStage.Length = 0;
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "cleared"));
+                return;
+            }
+
+            sDragStage.Append(command.Parts[2]);
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "len=" + sDragStage.Length.ToString(CultureInfo.InvariantCulture)));
+        }
+
+
+        // Diagnosis: MP_DESIGN_INFO|corr|text|lotId  lists (up to 25) objects of the lot that have a design and whose type name
+        // has the text ("*" = any): id,type,design size,signature; with the time reading every design of the lot took.
+        // MP_DESIGN_INFO|corr|dump|objectId  gives one object's design preset XML as it is.
+        private static void HandleMpDesignInfo(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            try
+            {
+                string text = command.Parts.Length > 2 ? command.Parts[2] : "*";
+                if (text == "dump" && command.Parts.Length > 3)
+                {
+                    string xml = DesignPreset(new ObjectGuid(ulong.Parse(command.Parts[3], c)));
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "len=" + xml.Length.ToString(c) + "|" + xml));
+                    return;
+                }
+
+                Household home = Household.ActiveHousehold;
+                Lot lot = command.Parts.Length > 3 ? MpLotById(command.Parts[3]) : (home == null ? null : home.LotHome);
+                if (lot == null)
+                {
+                    SendLine(BridgeCodec.Error(command.CorrelationId, "MP_DESIGN_INFO: lot not found."));
+                    return;
+                }
+
+                StringBuilder sb = new StringBuilder();
+                int total = 0, withDesign = 0, chars = 0, shown = 0;
+                System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+                foreach (GameObject obj in lot.GetObjects<GameObject>())
+                {
+                    if (obj == null || obj is Sim)
+                    {
+                        continue;
+                    }
+
+                    total++;
+                    string preset = DesignPreset(obj.ObjectId);
+                    if (preset.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    withDesign++;
+                    chars += preset.Length;
+                    if (shown < 25 && (text == "*" || obj.GetType().Name.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        shown++;
+                        sb.Append(obj.ObjectId.Value.ToString(c)).Append(',').Append(obj.GetType().Name).Append(',').Append(preset.Length.ToString(c)).Append(',')
+                            .Append(preset.GetHashCode().ToString(c)).Append(';');
+                    }
+                }
+
+                watch.Stop();
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "objects=" + total.ToString(c) + ";withDesign=" + withDesign.ToString(c) + ";chars=" + chars.ToString(c)
+                    + ";ms=" + watch.ElapsedMilliseconds.ToString(c) + ";scanOff=" + (sDesignScanOff ? "1" : "0") + "|" + sb.ToString()));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_DESIGN_INFO: " + e.GetType().Name + ": " + e.Message));
             }
         }
 
@@ -22982,7 +23445,15 @@ namespace SimsOnlineServerHost
         // worth the same as before, and doors/windows/stairs/fences are unchanged), what was removed, added or moved goes
         // through the hand-tool journal instead (the entries MP_DRAG_APPLY already understands: 2 = delete, 0 = add, 1 = move).
         // Anything structural (walls, floors, roof, terrain) or a delta that is too big still sends the whole lot.
-        private static List<string> sBuildSnap;
+        // One object of the lot as the difference sees it: the drag-entry fields, its id here and its design signature.
+        private sealed class BuildRec
+        {
+            public string[] F;
+            public ulong Id;
+            public string Sig = string.Empty;
+        }
+
+        private static List<BuildRec> sBuildSnap;
 
         private static string sBuildSnapSkipped = string.Empty;
 
@@ -22993,11 +23464,12 @@ namespace SimsOnlineServerHost
         private static string sBuildLastDeltaNote = "-";
 
 
-        private static List<string> BuildObjectEntries(Lot lot, out string skippedSig)
+        private static List<BuildRec> BuildObjectEntries(Lot lot, out string skippedSig)
         {
-            List<string> list = new List<string>();
+            List<BuildRec> list = new List<BuildRec>();
             long hash = 0;
             int skipped = 0;
+            System.Diagnostics.Stopwatch designWatch = new System.Diagnostics.Stopwatch();
             foreach (GameObject obj in lot.GetObjects<GameObject>())
             {
                 if (obj == null || obj.HasBeenDestroyed || obj is Sim || obj is Lot || !obj.InWorld)
@@ -23007,7 +23479,7 @@ namespace SimsOnlineServerHost
 
                 string type = obj.GetType().FullName;
                 Vector3 p = obj.Position;
-                if (LotNearSkips(type))
+                if (LotNearSkips(type) || DragTransientFood(type))
                 {
                     skipped++;
                     hash += (long)type.Length * 31 + (long)(p.x * 100f) * 7 + (long)(p.y * 100f) * 13 + (long)(p.z * 100f) * 17;
@@ -23027,7 +23499,35 @@ namespace SimsOnlineServerHost
                     SwallowedErrors.Note();
                 }
 
-                list.Add(BuildDragEntry(obj, true, p));
+                BuildRec rec = new BuildRec();
+                rec.F = BuildDragEntry(obj, true, p).Split(',');
+                rec.Id = obj.ObjectId.Value;
+                if (!sDesignScanOff)
+                {
+                    designWatch.Start();
+                    rec.Sig = DesignSig(obj.ObjectId);
+                    designWatch.Stop();
+                }
+
+                if (rec.F.Length >= 19)
+                {
+                    list.Add(rec);
+                }
+            }
+
+            // Reading designs must never make the game stutter: if a whole scan took too long, stop looking for recolours.
+            int ms = (int)designWatch.ElapsedMilliseconds;
+            sDesignScans++;
+            sDesignScanMs += ms;
+            if (ms > sDesignScanMax)
+            {
+                sDesignScanMax = ms;
+            }
+
+            if (ms > 150 && !sDesignScanOff)
+            {
+                sDesignScanOff = true;
+                sDesignLastNote = "design scan took " + ms.ToString(CultureInfo.InvariantCulture) + " ms: recolour detection off";
             }
 
             skippedSig = skipped.ToString(CultureInfo.InvariantCulture) + ":" + hash.ToString(CultureInfo.InvariantCulture);
@@ -23041,24 +23541,18 @@ namespace SimsOnlineServerHost
         }
 
 
-        private static Dictionary<string, List<string[]>> BuildEntryIndex(List<string> entries)
+        private static Dictionary<string, List<BuildRec>> BuildEntryIndex(List<BuildRec> recs)
         {
-            Dictionary<string, List<string[]>> index = new Dictionary<string, List<string[]>>();
-            for (int i = 0; i < entries.Count; i++)
+            Dictionary<string, List<BuildRec>> index = new Dictionary<string, List<BuildRec>>();
+            for (int i = 0; i < recs.Count; i++)
             {
-                string[] f = entries[i].Split(',');
-                if (f.Length < 19)
-                {
-                    continue;
-                }
-
-                string k = BuildEntryKey(f);
+                string k = BuildEntryKey(recs[i].F);
                 if (!index.ContainsKey(k))
                 {
-                    index[k] = new List<string[]>();
+                    index[k] = new List<BuildRec>();
                 }
 
-                index[k].Add(f);
+                index[k].Add(recs[i]);
             }
 
             return index;
@@ -23076,7 +23570,7 @@ namespace SimsOnlineServerHost
             }
 
             string skippedAfter;
-            List<string> after = BuildObjectEntries(lot, out skippedAfter);
+            List<BuildRec> after = BuildObjectEntries(lot, out skippedAfter);
             // Only the lot's bare worth (walls, floors, roof, terrain) tells a structural edit: the skipped objects
             // (food, things Sims carry or use) move around by themselves while the player builds.
             long emptyNow = World.GetEmptyLotWorth(lot.LotId);
@@ -23086,20 +23580,31 @@ namespace SimsOnlineServerHost
                 return -2;
             }
 
-            Dictionary<string, List<string[]>> before = BuildEntryIndex(sBuildSnap);
-            Dictionary<string, List<string[]>> now = BuildEntryIndex(after);
-            List<string[]> removed = new List<string[]>();
-            List<string[]> added = new List<string[]>();
-            foreach (KeyValuePair<string, List<string[]>> b in before)
+            Dictionary<string, List<BuildRec>> before = BuildEntryIndex(sBuildSnap);
+            Dictionary<string, List<BuildRec>> now = BuildEntryIndex(after);
+            List<BuildRec> removed = new List<BuildRec>();
+            List<BuildRec> added = new List<BuildRec>();
+            List<BuildRec> restyled = new List<BuildRec>();
+            foreach (KeyValuePair<string, List<BuildRec>> b in before)
             {
-                int have = now.ContainsKey(b.Key) ? now[b.Key].Count : 0;
+                List<BuildRec> kept;
+                int have = now.TryGetValue(b.Key, out kept) ? kept.Count : 0;
                 for (int i = have; i < b.Value.Count; i++)
                 {
                     removed.Add(b.Value[i]);
                 }
+
+                // Same object, same place, other design: the player recoloured it.
+                for (int i = 0; i < have && i < b.Value.Count; i++)
+                {
+                    if (b.Value[i].Sig != kept[i].Sig && kept[i].Sig.Length > 0)
+                    {
+                        restyled.Add(kept[i]);
+                    }
+                }
             }
 
-            foreach (KeyValuePair<string, List<string[]>> a in now)
+            foreach (KeyValuePair<string, List<BuildRec>> a in now)
             {
                 int had = before.ContainsKey(a.Key) ? before[a.Key].Count : 0;
                 for (int i = had; i < a.Value.Count; i++)
@@ -23108,14 +23613,23 @@ namespace SimsOnlineServerHost
                 }
             }
 
+            // Many objects "restyled" at once is noise (a design text that is not stable), not the player's hand: stop watching
+            // designs rather than flooding the other games - or tipping the delta over into a whole-lot export.
+            if (restyled.Count > 8)
+            {
+                sDesignScanOff = true;
+                sDesignLastNote = "recolour detection off: " + restyled.Count.ToString(CultureInfo.InvariantCulture) + " objects changed design in one edit";
+                restyled.Clear();
+            }
+
             List<string> lines = new List<string>();
             for (int i = 0; i < removed.Count; i++)
             {
-                string[] r = removed[i];
+                string[] r = removed[i].F;
                 int match = -1;
                 for (int j = 0; j < added.Count; j++)
                 {
-                    if (added[j] != null && added[j][0] == r[0] && added[j][1] == r[1] && added[j][2] == r[2] && added[j][3] == r[3])
+                    if (added[j] != null && added[j].F[0] == r[0] && added[j].F[1] == r[1] && added[j].F[2] == r[2] && added[j].F[3] == r[3])
                     {
                         match = j;
                         break;
@@ -23124,18 +23638,28 @@ namespace SimsOnlineServerHost
 
                 if (match >= 0)
                 {
-                    string[] m = added[match];
+                    BuildRec moved = added[match];
                     added[match] = null;
+                    string[] m = (string[])moved.F.Clone();
                     m[4] = "1";
                     m[5] = r[8];
                     m[6] = r[9];
                     m[7] = r[10];
-                    lines.Add(string.Join(",", m));
+                    string line = string.Join(",", m);
+                    // Moved AND recoloured in the same edit: the colours go along (field 22).
+                    if (moved.Sig != removed[i].Sig && moved.Sig.Length > 0)
+                    {
+                        line = DragEntryWithDesign(line, new ObjectGuid(moved.Id));
+                        sDesignSent++;
+                    }
+
+                    lines.Add(line);
                 }
                 else
                 {
-                    r[4] = "2";
-                    lines.Add(string.Join(",", r));
+                    string[] gone = (string[])r.Clone();
+                    gone[4] = "2";
+                    lines.Add(string.Join(",", gone));
                 }
             }
 
@@ -23143,9 +23667,20 @@ namespace SimsOnlineServerHost
             {
                 if (added[j] != null)
                 {
-                    added[j][4] = "0";
-                    lines.Add(string.Join(",", added[j]));
+                    string[] a = (string[])added[j].F.Clone();
+                    a[4] = "0";
+                    // A new object goes with its colours (field 22): its catalog key alone gives the default ones.
+                    lines.Add(DragEntryWithDesign(string.Join(",", a), new ObjectGuid(added[j].Id)));
+                    sDesignSent++;
                 }
+            }
+
+            for (int j = 0; j < restyled.Count; j++)
+            {
+                string[] s = (string[])restyled[j].F.Clone();
+                s[4] = "3";
+                lines.Add(DragEntryWithDesign(string.Join(",", s), new ObjectGuid(restyled[j].Id)));
+                sDesignSent++;
             }
 
             if (lines.Count == 0)
@@ -23422,6 +23957,10 @@ namespace SimsOnlineServerHost
                 + ";homesOpen=" + sOpenHomesCount.ToString(CultureInfo.InvariantCulture)
                 + ";liveSent=" + sBuildLiveSent.ToString(CultureInfo.InvariantCulture) + ";hadEdits=" + (sBuildHadEdits ? "1" : "0")
                 + ";note=" + sBuildLastDeltaNote.Replace(";", ",")
+                + ";designScans=" + sDesignScans.ToString(CultureInfo.InvariantCulture) + ";designMs=" + sDesignScanMs.ToString(CultureInfo.InvariantCulture)
+                + ";designMax=" + sDesignScanMax.ToString(CultureInfo.InvariantCulture) + ";designOff=" + (sDesignScanOff ? "1" : "0")
+                + ";designSent=" + sDesignSent.ToString(CultureInfo.InvariantCulture) + ";designApplied=" + sDesignApplied.ToString(CultureInfo.InvariantCulture)
+                + ";designFailed=" + sDesignFailed.ToString(CultureInfo.InvariantCulture) + ";designNote=" + sDesignLastNote.Replace(";", ",")
                 + ";homeLot=" + (Household.ActiveHousehold != null && Household.ActiveHousehold.LotHome != null ? Household.ActiveHousehold.LotHome.LotId.ToString(CultureInfo.InvariantCulture) : "0")));
         }
 
