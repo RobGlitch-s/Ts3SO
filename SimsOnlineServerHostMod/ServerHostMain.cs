@@ -22785,10 +22785,53 @@ namespace SimsOnlineServerHost
         }
 
 
+        // Same as NRaas HomeOpener: every residential lot counts as greeted by the active household, so every home
+        // is open (a lot just imported from another game never shows as a closed one). Re-applied every few seconds,
+        // because an imported lot and a switch of family both reset it.
+        private static int sOpenHomesNext;
+        private static int sOpenHomesCount;
+
+        private static void OpenAllHomes()
+        {
+            int now = System.Environment.TickCount;
+            if (now - sOpenHomesNext < 0)
+            {
+                return;
+            }
+
+            sOpenHomesNext = now + 4000;
+            Household active = Household.ActiveHousehold;
+            if (active == null)
+            {
+                return;
+            }
+
+            int opened = 0;
+            try
+            {
+                foreach (Lot lot in LotManager.AllLots)
+                {
+                    if (lot != null && lot.IsResidentialLot)
+                    {
+                        active.AddGreetedLotToHousehold(lot, ObjectGuid.InvalidObjectGuid);
+                        opened++;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            sOpenHomesCount = opened;
+        }
+
+
         private static void PollMpRandomEvents()
         {
             HookDragEvents();
             PollMpServices();
+            OpenAllHomes();
             if (!sPlayerMode)
             {
                 return;
@@ -22947,6 +22990,8 @@ namespace SimsOnlineServerHost
 
         private static int sBuildDeltaSent, sBuildDeltaFull;
 
+        private static string sBuildLastDeltaNote = "-";
+
 
         private static List<string> BuildObjectEntries(Lot lot, out string skippedSig)
         {
@@ -23031,8 +23076,12 @@ namespace SimsOnlineServerHost
 
             string skippedAfter;
             List<string> after = BuildObjectEntries(lot, out skippedAfter);
-            if (skippedAfter != sBuildSnapSkipped || World.GetEmptyLotWorth(lot.LotId) != sBuildSnapEmptyWorth)
+            // Only the lot's bare worth (walls, floors, roof, terrain) tells a structural edit: the skipped objects
+            // (food, things Sims carry or use) move around by themselves while the player builds.
+            long emptyNow = World.GetEmptyLotWorth(lot.LotId);
+            if (emptyNow != sBuildSnapEmptyWorth)
             {
+                sBuildLastDeltaNote = "structural: empty worth " + sBuildSnapEmptyWorth.ToString(CultureInfo.InvariantCulture) + " -> " + emptyNow.ToString(CultureInfo.InvariantCulture);
                 return -2;
             }
 
@@ -23105,8 +23154,11 @@ namespace SimsOnlineServerHost
 
             if (lines.Count > 60)
             {
+                sBuildLastDeltaNote = "structural: " + lines.Count.ToString(CultureInfo.InvariantCulture) + " entries";
                 return -2;
             }
+
+            sBuildLastDeltaNote = "sent " + lines.Count.ToString(CultureInfo.InvariantCulture) + " (removed " + removed.Count.ToString(CultureInfo.InvariantCulture) + ")";
 
             for (int i = 0; i < lines.Count; i++)
             {
@@ -23362,6 +23414,10 @@ namespace SimsOnlineServerHost
             SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "state=" + MpCurrentSubState().ToString()
                 + ";building=" + (sBuildWasBuilding ? "1" : "0") + ";sessions=" + sBuildSessions.ToString(CultureInfo.InvariantCulture)
                 + ";changed=" + (sBuildChanged ? "1" : "0") + ";lot=" + sBuildLastLot.ToString(CultureInfo.InvariantCulture)
+                + ";deltaSent=" + sBuildDeltaSent.ToString(CultureInfo.InvariantCulture) + ";deltaFull=" + sBuildDeltaFull.ToString(CultureInfo.InvariantCulture)
+                + ";homesOpen=" + sOpenHomesCount.ToString(CultureInfo.InvariantCulture)
+                + ";liveSent=" + sBuildLiveSent.ToString(CultureInfo.InvariantCulture) + ";hadEdits=" + (sBuildHadEdits ? "1" : "0")
+                + ";note=" + sBuildLastDeltaNote.Replace(";", ",")
                 + ";homeLot=" + (Household.ActiveHousehold != null && Household.ActiveHousehold.LotHome != null ? Household.ActiveHousehold.LotHome.LotId.ToString(CultureInfo.InvariantCulture) : "0")));
         }
 
