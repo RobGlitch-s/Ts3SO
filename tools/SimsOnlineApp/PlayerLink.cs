@@ -67,6 +67,8 @@ public sealed class PlayerLink : IDisposable
         public DateTime RemoteBusyAt = DateTime.UtcNow;      // last time its owner reported it doing something
         public DateTime LastFinishCook = DateTime.MinValue;
         public DateTime LastFollowTrace = DateTime.MinValue;
+        public DateTime HeldUntil = DateTime.MinValue;   // the owner eats its plate; the copy still has to hold its own
+        public DateTime HeldTry = DateTime.MinValue;
         public (string Line, DateTime Until)? PendingSeat;  // the owner is sitting down to eat (plain "sit" = part of it)
         public string? OwnerTable;                          // where the owner eats: table…
         public string OwnerChair = "0";                     // …and chair (0 = not known yet)
@@ -1448,6 +1450,21 @@ public sealed class PlayerLink : IDisposable
                 Trace($"corrigir {pup.Desc}: a comida do dono ficou pronta, terminar a da cópia já → {(fOk ? fWhy : "FALHOU " + fWhy)}");
             }
 
+            if (pup.HeldUntil != DateTime.MinValue)
+            {
+                if (DateTime.UtcNow > pup.HeldUntil) pup.HeldUntil = DateTime.MinValue;
+                else if ((DateTime.UtcNow - pup.HeldTry).TotalSeconds >= 1.5)
+                {
+                    pup.HeldTry = DateTime.UtcNow;
+                    (bool hOk, string hWhy) = await _admin!.SendAsync($"MP_EAT_HELD {local.LocalId}");
+                    if (hOk && hWhy.Contains("eat=1"))
+                    {
+                        pup.HeldUntil = DateTime.MinValue;
+                        Trace($"corrigir {pup.Desc}: a cópia pegou o prato → comer o que tem na mão: {hWhy}");
+                    }
+                }
+            }
+
             if (pup.PendingSeat is { } seat && DateTime.UtcNow > seat.Until) pup.PendingSeat = null;
             if (pup.PendingEat != null && pup.OwnerTable != null && (DateTime.UtcNow - pup.OwnerTableAt).TotalSeconds >= 10)
                 await ServeCopyPlateAsync(pup, local, pup.Desc);   // the chair never came: the place nearest the owner
@@ -1507,8 +1524,11 @@ public sealed class PlayerLink : IDisposable
             {
                 if (dist > 1.5)
                 {
+                    // Half of the way each cycle (all of it when far): a car report that jumps 80 m becomes a glide.
+                    double k = dist > 150 ? 1.0 : 0.6;
                     (bool fOk, string fWhy) = await _admin!.SendAsync(string.Format(C, "MP_SET_POSITION {0} {1} {2} {3}",
-                        local.LocalId, pup.Remote.X, pup.Remote.Y, pup.Remote.Z));
+                        local.LocalId, local.X + (pup.Remote.X - local.X) * k, local.Y + (pup.Remote.Y - local.Y) * k,
+                        local.Z + (pup.Remote.Z - local.Z) * k));
                     if (!fOk && (DateTime.UtcNow - pup.LastFollowTrace).TotalSeconds >= 5)
                     {
                         pup.LastFollowTrace = DateTime.UtcNow;
@@ -1930,7 +1950,9 @@ public sealed class PlayerLink : IDisposable
         interaction.Contains("InteractionB") || interaction.Contains("+Reaction") || interaction.Contains("ReactionInteraction");
 
     static bool IsVehicleRide(string interaction) =>
-        interaction.Contains("Vehicles.") || interaction.Contains("GoHereWith") || interaction.Contains("MeetUpAtPoint");
+        interaction.Contains("Vehicles.") || interaction.Contains("GoHereWith") || interaction.Contains("MeetUpAtPoint") ||
+        interaction.Contains("Carpool") || interaction.Contains("GetInCar") || interaction.Contains("GoHome") ||
+        interaction.Contains("GoToWork") || interaction.Contains("Taxi") || interaction.Contains("DriveTo");
 
     static bool IsRouting(string interaction) =>
         interaction.Contains("GoHere") || interaction.Contains("GoHome") || interaction.Contains("GoToLot") ||
@@ -2486,6 +2508,31 @@ public sealed class PlayerLink : IDisposable
                         Dash(msg["name"]?.GetValue<string>()), Dash(msg["path"]?.GetValue<string>()));
                 (bool ok, string why) = await _admin!.SendAsync(line);
                 Trace($"act {d}: {run} em {tgt} → {(ok ? "ok" : "FALHOU " + why)}");
+                // The owner eats its plate ("EatHeldFood") but this copy does not offer that on the target (it holds
+                // another plate, or none): eat what it holds; failing that, pick the plate up and eat it ("Eat").
+                if (!ok && social.Length == 0 && run.Contains("EatHeldFood") && why.Contains("No matching interaction") &&
+                    pup != null && IsEatingNow(local.Running))
+                {
+                    // The copy is still walking to / picking up its plate (slower than the owner, who already eats):
+                    // keep trying to make it eat what it holds as soon as it holds it.
+                    pup.HeldUntil = DateTime.UtcNow.AddSeconds(25);
+                    Trace($"act {d}: a cópia ainda está pegando o prato → comer assim que estiver na mão");
+                }
+                else if (!ok && social.Length == 0 && run.Contains("EatHeldFood") && why.Contains("No matching interaction") &&
+                    !IsEatingNow(local.Running))
+                {
+                    (bool hOk0, string hWhy0) = await _admin!.SendAsync($"MP_EAT_HELD {local.LocalId}");
+                    Trace($"act {d}: a cópia não tem esse prato → comer o que tem na mão: {(hOk0 ? hWhy0 : "FALHOU " + hWhy0)}");
+                    if (hOk0 && hWhy0.Contains("eat=1")) ok = true;
+                    else
+                    {
+                        string dishId = pup != null && pup.MyDish != null ? pup.MyDish : tgt;
+                        (bool eOk0, string eWhy0) = await _admin!.SendAsync(string.Format(C, "QUEUE_INTERACTION {0} {1} {2} 0 0 0 0 - - - -",
+                            local.LocalId, AdminClient.Hex("Sims3.Gameplay.Objects.CookingObjects.Eat+Definition"), dishId));
+                        Trace($"act {d}: pegar e comer o prato {dishId}: {(eOk0 ? "ok" : "FALHOU " + eWhy0)}");
+                        if (eOk0) ok = true;
+                    }
+                }
                 // An object made during play in the owner's game (the dish, the cutting board…) has another id here:
                 // use this game's object of the same type at that spot (the copy's own dish), with the same quality.
                 string ttype = msg["ttype"]?.GetValue<string>() ?? "";

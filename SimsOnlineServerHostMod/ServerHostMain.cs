@@ -23071,6 +23071,7 @@ namespace SimsOnlineServerHost
         {
             if (sBuildSnap == null || lot == null)
             {
+                sBuildLastDeltaNote = "no baseline (snap " + (sBuildSnap == null ? "null" : "ok") + ", lot " + (lot == null ? "null" : "ok") + ", entryLot " + sBuildEntryLot.ToString(CultureInfo.InvariantCulture) + ")";
                 return -1;
             }
 
@@ -23149,6 +23150,7 @@ namespace SimsOnlineServerHost
 
             if (lines.Count == 0)
             {
+                sBuildLastDeltaNote = "no difference (before " + sBuildSnap.Count.ToString(CultureInfo.InvariantCulture) + ", after " + after.Count.ToString(CultureInfo.InvariantCulture) + ", skipped " + skippedAfter + ")";
                 return 0;
             }
 
@@ -23236,10 +23238,11 @@ namespace SimsOnlineServerHost
                         sBuildSnapEmptyWorth = World.GetEmptyLotWorth(lot.LotId);
                     }
                 }
-                catch (Exception)
+                catch (Exception e)
                 {
                     SwallowedErrors.Note();
                     sBuildSnap = null;
+                    sBuildLastDeltaNote = "entry snapshot failed: " + e.GetType().Name + " " + e.Message;
                 }
             }
             else if (!building && sBuildWasBuilding)
@@ -23254,9 +23257,10 @@ namespace SimsOnlineServerHost
                     {
                         sent = sBuildStructural ? -2 : BuildJournalDelta(lot);
                     }
-                    catch (Exception)
+                    catch (Exception e)
                     {
                         SwallowedErrors.Note();
+                        sBuildLastDeltaNote = "exit delta failed: " + e.GetType().Name + " " + e.Message;
                     }
 
                     if (sent >= 0 && (sent > 0 || sBuildLiveSent > 0))
@@ -26128,7 +26132,8 @@ namespace SimsOnlineServerHost
 
         private static void PollMpTimeLock()
         {
-            if (sMpTimeLockSpeed.Length == 0 || !sPlayerMode || !SafeIsInWorld())
+            // Build and buy mode count as in the world: the engine pauses the game there, the session keeps running.
+            if (sMpTimeLockSpeed.Length == 0 || !sPlayerMode || !(SafeIsInWorld() || sBuildWasBuilding))
             {
                 return;
             }
