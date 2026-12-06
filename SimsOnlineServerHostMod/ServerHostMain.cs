@@ -20717,6 +20717,182 @@ namespace SimsOnlineServerHost
             World.OnUndoRedoStateChangeCallback = (EventHandler)Delegate.Combine(World.OnUndoRedoStateChangeCallback, new EventHandler(MpOnUndoRedoChanged));
         }
 
+        // --- Build/Buy: objects only travel as a DIFFERENCE ------------------------------------------------------------------
+        // The full lot export/import re-creates everything (it freezes the game and brings its own glitches: windows that
+        // pop up, houses drawn wrong for the receiver). When a session changed only loose objects (the lot WITHOUT objects is
+        // worth the same as before, and doors/windows/stairs/fences are unchanged), what was removed, added or moved goes
+        // through the hand-tool journal instead (the entries MP_DRAG_APPLY already understands: 2 = delete, 0 = add, 1 = move).
+        // Anything structural (walls, floors, roof, terrain) or a delta that is too big still sends the whole lot.
+        private static List<string> sBuildSnap;
+        private static string sBuildSnapSkipped = string.Empty;
+        private static long sBuildSnapEmptyWorth;
+        private static int sBuildDeltaSent, sBuildDeltaFull;
+
+        private static List<string> BuildObjectEntries(Lot lot, out string skippedSig)
+        {
+            List<string> list = new List<string>();
+            long hash = 0;
+            int skipped = 0;
+            foreach (GameObject obj in lot.GetObjects<GameObject>())
+            {
+                if (obj == null || obj.HasBeenDestroyed || obj is Sim || obj is Lot || !obj.InWorld)
+                {
+                    continue;
+                }
+
+                string type = obj.GetType().FullName;
+                Vector3 p = obj.Position;
+                if (LotNearSkips(type))
+                {
+                    skipped++;
+                    hash += (long)type.Length * 31 + (long)(p.x * 100f) * 7 + (long)(p.y * 100f) * 13 + (long)(p.z * 100f) * 17;
+                    continue;
+                }
+
+                try
+                {
+                    ObjectGuid carrier = Slots.GetParentId(obj.ObjectId);
+                    if (carrier.IsValid && carrier.ObjectFromId<Sim>() != null)
+                    {
+                        continue;
+                    }
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+
+                list.Add(BuildDragEntry(obj, true, p));
+            }
+
+            skippedSig = skipped.ToString(CultureInfo.InvariantCulture) + ":" + hash.ToString(CultureInfo.InvariantCulture);
+            return list;
+        }
+
+        private static string BuildEntryKey(string[] f)
+        {
+            return f[0] + "," + f[1] + "," + f[2] + "," + f[3] + "|" + f[8] + "," + f[9] + "," + f[10];
+        }
+
+        private static Dictionary<string, List<string[]>> BuildEntryIndex(List<string> entries)
+        {
+            Dictionary<string, List<string[]>> index = new Dictionary<string, List<string[]>>();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                string[] f = entries[i].Split(',');
+                if (f.Length < 19)
+                {
+                    continue;
+                }
+
+                string k = BuildEntryKey(f);
+                if (!index.ContainsKey(k))
+                {
+                    index[k] = new List<string[]>();
+                }
+
+                index[k].Add(f);
+            }
+
+            return index;
+        }
+
+        // Journals the difference; returns how many entries (-1 = not possible, send the whole lot).
+        private static int BuildJournalDelta(Lot lot)
+        {
+            if (sBuildSnap == null || lot == null)
+            {
+                return -1;
+            }
+
+            string skippedAfter;
+            List<string> after = BuildObjectEntries(lot, out skippedAfter);
+            if (skippedAfter != sBuildSnapSkipped || World.GetEmptyLotWorth(lot.LotId) != sBuildSnapEmptyWorth)
+            {
+                return -1;
+            }
+
+            Dictionary<string, List<string[]>> before = BuildEntryIndex(sBuildSnap);
+            Dictionary<string, List<string[]>> now = BuildEntryIndex(after);
+            List<string[]> removed = new List<string[]>();
+            List<string[]> added = new List<string[]>();
+            foreach (KeyValuePair<string, List<string[]>> b in before)
+            {
+                int have = now.ContainsKey(b.Key) ? now[b.Key].Count : 0;
+                for (int i = have; i < b.Value.Count; i++)
+                {
+                    removed.Add(b.Value[i]);
+                }
+            }
+
+            foreach (KeyValuePair<string, List<string[]>> a in now)
+            {
+                int had = before.ContainsKey(a.Key) ? before[a.Key].Count : 0;
+                for (int i = had; i < a.Value.Count; i++)
+                {
+                    added.Add(a.Value[i]);
+                }
+            }
+
+            List<string> lines = new List<string>();
+            for (int i = 0; i < removed.Count; i++)
+            {
+                string[] r = removed[i];
+                int match = -1;
+                for (int j = 0; j < added.Count; j++)
+                {
+                    if (added[j] != null && added[j][0] == r[0] && added[j][1] == r[1] && added[j][2] == r[2] && added[j][3] == r[3])
+                    {
+                        match = j;
+                        break;
+                    }
+                }
+
+                if (match >= 0)
+                {
+                    string[] m = added[match];
+                    added[match] = null;
+                    m[4] = "1";
+                    m[5] = r[8];
+                    m[6] = r[9];
+                    m[7] = r[10];
+                    lines.Add(string.Join(",", m));
+                }
+                else
+                {
+                    r[4] = "2";
+                    lines.Add(string.Join(",", r));
+                }
+            }
+
+            for (int j = 0; j < added.Count; j++)
+            {
+                if (added[j] != null)
+                {
+                    added[j][4] = "0";
+                    lines.Add(string.Join(",", added[j]));
+                }
+            }
+
+            if (lines.Count == 0 || lines.Count > 60)
+            {
+                return -1;
+            }
+
+            for (int i = 0; i < lines.Count; i++)
+            {
+                sDragSeq++;
+                sDragJournal.Add(sDragSeq.ToString(CultureInfo.InvariantCulture) + "," + lines[i]);
+            }
+
+            while (sDragJournal.Count > 200)
+            {
+                sDragJournal.RemoveAt(0);
+            }
+
+            return lines.Count;
+        }
+
         private static void TrackBuildState(InWorldState.SubState state)
         {
             HookUndoEvent();
@@ -20729,11 +20905,49 @@ namespace SimsOnlineServerHost
                 sBuildKind = state;
                 sBuildEntryLot = lot == null ? 0 : lot.LotId;
                 sBuildEntrySig = lot == null ? string.Empty : MpLotSignature(lot);
+                sBuildSnap = null;
+                try
+                {
+                    if (lot != null)
+                    {
+                        sBuildSnap = BuildObjectEntries(lot, out sBuildSnapSkipped);
+                        sBuildSnapEmptyWorth = World.GetEmptyLotWorth(lot.LotId);
+                    }
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                    sBuildSnap = null;
+                }
             }
             else if (!building && sBuildWasBuilding)
             {
                 Lot lot = sBuildEntryLot == 0 ? null : LotManager.GetLot(sBuildEntryLot);
                 sBuildChanged = sBuildHadEdits;
+                if (sBuildChanged)
+                {
+                    int sent = -1;
+                    try
+                    {
+                        sent = BuildJournalDelta(lot);
+                    }
+                    catch (Exception)
+                    {
+                        SwallowedErrors.Note();
+                    }
+
+                    if (sent > 0)
+                    {
+                        sBuildChanged = false;   // only objects changed: they travel as a difference, no lot export
+                        sBuildDeltaSent++;
+                    }
+                    else
+                    {
+                        sBuildDeltaFull++;
+                    }
+                }
+
+                sBuildSnap = null;
                 sBuildLastLot = sBuildEntryLot;
                 sBuildSessions++;
             }
