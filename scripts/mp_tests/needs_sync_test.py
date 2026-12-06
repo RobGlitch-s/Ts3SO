@@ -5,7 +5,8 @@ Uso (com a ponte e dois jogadores rodando, na mesma família):
 Jogo 1 é dono do Jack(163), Arlo(171), Darlene(173); jogo 2 é dono da Judy(165).
 Obs.: Jack e Judy têm energia e higiene travadas em 80 pelo próprio jogo; use Arlo/Darlene para esses casos.
 """
-import sys, time
+import sys
+import time
 from adm import adm
 
 P1, P2 = int(sys.argv[1]), int(sys.argv[2])
