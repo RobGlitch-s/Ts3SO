@@ -1,4 +1,5 @@
-import sys, time
+import sys
+import time
 from adm import adm
 
 P1, P2 = int(sys.argv[1]), int(sys.argv[2])   # admin ports: game1 (owner of Jack 163), game2 (owner of Judy 165)

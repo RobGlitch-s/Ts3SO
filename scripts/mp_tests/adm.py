@@ -1,4 +1,5 @@
-import socket,json
+import json
+import socket
 def adm(port,line):
     s=socket.create_connection(("127.0.0.1",int(port)),10); s.settimeout(40); s.sendall((line+"\n").encode())
     r=b""
