@@ -23,6 +23,8 @@ public sealed class RelayServer : IDisposable
         public TcpClient Tcp = null!;
         public StreamWriter Writer = null!;
         public JsonObject? Claim;   // the last claim message of this player (re-sent to late joiners)
+        public string Ip = "";      // where the bridge sees this player from (the address a successor bridge is reached at)
+        public bool IsHost;         // this player runs the bridge on this very machine
     }
 
     readonly TcpListener _listener;
@@ -219,13 +221,26 @@ public sealed class RelayServer : IDisposable
                     peer.Name = (msg["name"]?.GetValue<string>() ?? "").Trim();
                     if (peer.Name.Length == 0) peer.Name = "Jogador";
                     List<Peer> others;
+                    try
+                    {
+                        IPAddress remote = ((IPEndPoint)tcp.Client.RemoteEndPoint!).Address;
+                        if (remote.IsIPv4MappedToIPv6) remote = remote.MapToIPv4();
+                        peer.Ip = remote.ToString();
+                        peer.IsHost = IPAddress.IsLoopback(remote) ||
+                            System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+                                .SelectMany(n => n.GetIPProperties().UnicastAddresses).Any(a => a.Address.Equals(remote));
+                    }
+                    catch { }
+                    int resume = msg["resume"]?.GetValue<int>() ?? 0;   // a player coming back to a successor bridge keeps its number
                     lock (_peers)
                     {
-                        peer.Id = _nextId++;
+                        if (resume > 0 && !_peers.ContainsKey(resume)) { peer.Id = resume; _nextId = Math.Max(_nextId, resume + 1); }
+                        else peer.Id = _nextId++;
                         others = _peers.Values.ToList();
                         _peers[peer.Id] = peer;
                     }
                     var welcome = new JsonObject { ["t"] = "welcome", ["player"] = peer.Id, ["save"] = Save, ["speed"] = Speed };
+                    lock (_peers) welcome["leader"] = _peers.Keys.Min();
                     lock (_saveLock) welcome["manifest"] = _manifest.DeepClone();
                     lock (_peers) if (_families != null) welcome["families"] = _families.DeepClone();
                     Send(peer, welcome);
@@ -383,6 +398,8 @@ public sealed class RelayServer : IDisposable
                     case "babyname":
                     case "life":
                     case "needs":
+                    case "skills":
+                    case "weather":
                     case "fire":
                     case "fireout":
                     case "chat":
@@ -591,7 +608,17 @@ public sealed class RelayServer : IDisposable
     {
         var list = new JsonArray();
         foreach (string s in Describe()) list.Add(s);
-        Broadcast(new JsonObject { ["t"] = "players", ["list"] = list }, null);
+        int leader;
+        lock (_peers) leader = _peers.Count == 0 ? 0 : _peers.Keys.Min();
+        var peerList = new JsonArray();
+        int host = 0;
+        lock (_peers)
+            foreach (Peer p in _peers.Values)
+            {
+                peerList.Add(new JsonObject { ["id"] = p.Id, ["ip"] = p.Ip });
+                if (p.IsHost && (host == 0 || p.Id < host)) host = p.Id;
+            }
+        Broadcast(new JsonObject { ["t"] = "players", ["list"] = list, ["leader"] = leader, ["host"] = host, ["peers"] = peerList }, null);
         PlayersChanged?.Invoke();
     }
 
