@@ -613,6 +613,8 @@ namespace SimsOnlineServerHost
             d["MP_WEATHER"] = HandleMpWeather;               // weather online: season, weather, intensity, temperature of this game
             d["MP_WEATHER_SET"] = HandleMpWeatherSet;        // weather online: force the leader's weather here
             d["MP_DRAGS"] = HandleMpDrags;                   // dragging objects: the journal of drops after a number
+            d["MP_SVC_JOURNAL"] = HandleMpSvcJournal;
+            d["MP_SERVICE_REQUEST"] = HandleMpServiceRequest;
             d["MP_ACTION_CATALOG"] = HandleMpActionCatalog;
             d["MP_INV_GET"] = HandleMpInvGet;
             d["MP_INV_SET"] = HandleMpInvSet;
@@ -20334,6 +20336,158 @@ namespace SimsOnlineServerHost
             }
         }
 
+        // --- Services (police, maid, pizza, repairman, mail...) ---------------------------------------------------------------
+        // Every game runs its own service logic, so a service that arrived in one game (a cheat, a phone call, a fire) did not
+        // exist in the others. Here the arrival of a service worker on a household lot is journaled (MP_SVC_JOURNAL) and the
+        // other games make the same request to their own service (MP_SERVICE_REQUEST), so a copy of the worker comes too.
+        // What a game itself asked for because of a mirrored request is not journaled again (no ping-pong).
+        // The burglar keeps its own rule (see PollMpRandomEvents).
+        private static readonly Dictionary<string, bool> sSvcActive = new Dictionary<string, bool>();
+        private static readonly Dictionary<string, int> sSvcMirrored = new Dictionary<string, int>();
+        private static readonly List<string> sSvcJournal = new List<string>();
+        private static long sSvcSeq;
+        private static int sSvcNextTick;
+
+        private static void PollMpServices()
+        {
+            if (!sPlayerMode)
+            {
+                return;
+            }
+
+            int now = System.Environment.TickCount;
+            if (sSvcNextTick != 0 && now - sSvcNextTick < 0)
+            {
+                return;
+            }
+
+            sSvcNextTick = now + 2000;
+            if (sSvcNextTick == 0)
+            {
+                sSvcNextTick = 1;
+            }
+
+            try
+            {
+                List<Lot> lots = new List<Lot>();
+                foreach (Household h in Household.sHouseholdList)
+                {
+                    if (h != null && h.LotHome != null && !lots.Contains(h.LotHome))
+                    {
+                        lots.Add(h.LotHome);
+                    }
+                }
+
+                foreach (Sims3.Gameplay.Services.Service s in Sims3.Gameplay.Services.Services.AllServices)
+                {
+                    if (s == null || s.ServiceType == Sims3.Gameplay.Services.ServiceType.Burglar)
+                    {
+                        continue;
+                    }
+
+                    for (int i = 0; i < lots.Count; i++)
+                    {
+                        string key = ((ulong)s.ServiceType).ToString(CultureInfo.InvariantCulture) + "|" + lots[i].LotId.ToString(CultureInfo.InvariantCulture);
+                        // "Assigned" is not "here": the worker counts when he is really on the lot (a Sim in the world).
+                        bool active = s.IsAnySimActiveOnLot(lots[i]);
+                        bool was;
+                        sSvcActive.TryGetValue(key, out was);
+                        sSvcActive[key] = active;
+                        if (!active || was)
+                        {
+                            continue;
+                        }
+
+                        int mirroredAt;
+                        if (sSvcMirrored.TryGetValue(key, out mirroredAt) && now - mirroredAt < 180000)
+                        {
+                            continue;   // this game made the request because another game asked
+                        }
+
+                        sSvcSeq++;
+                        sSvcJournal.Add(sSvcSeq.ToString(CultureInfo.InvariantCulture) + "," + ((ulong)s.ServiceType).ToString(CultureInfo.InvariantCulture) + "," + lots[i].LotId.ToString(CultureInfo.InvariantCulture));
+                        if (sSvcJournal.Count > 100)
+                        {
+                            sSvcJournal.RemoveAt(0);
+                        }
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        // MP_SVC_JOURNAL|corr|afterSeq -> "seq=N|seq,type,lot;..."
+        private static void HandleMpSvcJournal(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            long after = command.Parts.Length > 2 ? long.Parse(command.Parts[2], c) : 0;
+            StringBuilder text = new StringBuilder();
+            for (int i = 0; i < sSvcJournal.Count; i++)
+            {
+                string e = sSvcJournal[i];
+                if (long.Parse(e.Substring(0, e.IndexOf(',')), c) > after)
+                {
+                    text.Append(e).Append(';');
+                }
+            }
+
+            SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "seq=" + sSvcSeq.ToString(c) + "|" + text.ToString()));
+        }
+
+        // MP_SERVICE_REQUEST|corr|type|lotId -> done=requested|already|nolot|noservice
+        private static void HandleMpServiceRequest(BridgeCommand command)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            try
+            {
+                ulong type = ulong.Parse(command.Parts[2], c);
+                Lot lot = MpLotById(command.Parts[3]);
+                if (lot == null)
+                {
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=nolot"));
+                    return;
+                }
+
+                foreach (Sims3.Gameplay.Services.Service s in Sims3.Gameplay.Services.Services.AllServices)
+                {
+                    if (s == null || (ulong)s.ServiceType != type)
+                    {
+                        continue;
+                    }
+
+                    if (s.IsAnySimActiveOnLot(lot))
+                    {
+                        SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=already;why=worker-on-lot"));
+                        return;
+                    }
+
+                    if (s.IsAnySimAssignedToLot(lot) || s.IsServiceRequested(lot))
+                    {
+                        SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=already;why=assigned-not-here-yet"));
+                        return;
+                    }
+
+                    if (!(command.Parts.Length > 4 && command.Parts[4] == "test"))   // "test" = a cheat-like request made here: it must travel
+                    {
+                        sSvcMirrored[type.ToString(c) + "|" + lot.LotId.ToString(c)] = System.Environment.TickCount;
+                    }
+
+                    s.MakeServiceRequest(lot, true, new ObjectGuid(0), true);
+                    SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=requested"));
+                    return;
+                }
+
+                SendLine(BridgeCodec.SimStatusProbe(command.CorrelationId, "ok", "done=noservice"));
+            }
+            catch (Exception e)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "MP_SERVICE_REQUEST: " + e.GetType().Name + ": " + e.Message));
+            }
+        }
+
         // --- Catalog of every action in the game ---------------------------------------------------------------------------
         // MP_ACTION_CATALOG|corr|offset -> "total=N;next=M|Full.Type.Name;..." (about 3 KB a page). Every concrete class
         // of the game assemblies that is an InteractionInstance (the game's actions, expansions included), sorted by name.
@@ -20593,6 +20747,7 @@ namespace SimsOnlineServerHost
         private static void PollMpRandomEvents()
         {
             HookDragEvents();
+            PollMpServices();
             if (!sPlayerMode)
             {
                 return;

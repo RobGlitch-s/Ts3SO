@@ -401,6 +401,7 @@ public sealed class RelayServer : IDisposable
                     case "recon":
                     case "reconreq":
                     case "inv":
+                    case "svc":
                     case "needs":
                     case "skills":
                     case "weather":
