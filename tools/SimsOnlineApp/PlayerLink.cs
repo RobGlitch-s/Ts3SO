@@ -698,6 +698,36 @@ public sealed class PlayerLink : IDisposable
         catch (Exception e) { Trace("catálogo de ações: " + e.Message); }
     }
 
+    // Services (police, maid, pizza ...): a worker that arrives on a household lot here is told to the other games, which
+    // make the same request to their own service so a copy of the worker comes too.
+    long _svcSeq = -1;
+
+    async Task SyncServicesAsync()
+    {
+        (bool ok, string rep) = await _admin!.SendAsync($"MP_SVC_JOURNAL {Math.Max(_svcSeq, 0)}");
+        int bar = rep.IndexOf('|');
+        if (!ok || bar < 0 || !rep.StartsWith("seq=")) return;
+        long seq = long.TryParse(rep[4..rep.IndexOf('|')], out long sv) ? sv : 0;
+        bool first = _svcSeq < 0;
+        _svcSeq = seq;
+        if (first) return;   // what was there before this game was connected is not news
+        foreach (string e in rep[(bar + 1)..].Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string[] f = e.Split(',');
+            if (f.Length < 3) continue;
+            SendRelay(new JsonObject { ["t"] = "svc", ["type"] = f[1], ["lot"] = f[2] });
+            Trace($"serviço {f[1]} chegou ao lote {f[2]} aqui → avisar os outros jogos");
+        }
+    }
+
+    async Task ApplyServiceAsync(JsonObject msg)
+    {
+        string type = msg["type"]?.GetValue<string>() ?? "", lot = msg["lot"]?.GetValue<string>() ?? "";
+        if (type.Length == 0 || lot.Length == 0 || _lotBusy) return;
+        (bool ok, string rep) = await _admin!.SendAsync($"MP_SERVICE_REQUEST {type} {lot}");
+        Trace($"serviço {type} no lote {lot} (de outro jogo) → {(ok ? rep : "FALHOU " + rep)}");
+    }
+
     // Inventory of my Sims, live: MP_INV_GET each second; when it changed, the other games match their copy (MP_INV_SET).
     readonly Dictionary<ulong, string> _invLast = new();
 
@@ -1189,6 +1219,7 @@ public sealed class PlayerLink : IDisposable
             // The part that makes the other games react (read my Sims, send what they do, move the copies) runs in its
             // own fast loop (FastLoopAsync); this slower one holds the rest, so a round of ten admin calls no longer
             // sits between my click and the other game seeing it.
+            try { await SyncServicesAsync(); } catch (Exception e) { Trace("erro ao sincronizar serviços: " + e); }
             try { await SyncInventoryAsync(); } catch (Exception e) { Trace("erro ao sincronizar o inventário: " + e); }
             try { await SyncDevicesAsync(); } catch (Exception e) { Trace("erro ao ler os aparelhos: " + e); }
             try { await SyncFiresAsync(); } catch (Exception e) { Trace("erro ao ler o fogo: " + e); }
@@ -2147,6 +2178,9 @@ public sealed class PlayerLink : IDisposable
                 break;
             case "inv":
                 await ApplyInventoryAsync(msg);
+                break;
+            case "svc":
+                await ApplyServiceAsync(msg);
                 break;
             case "reconreq":
                 if (ulong.TryParse(msg["d"]?.GetValue<string>(), out ulong rd))
