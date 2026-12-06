@@ -19,8 +19,8 @@
 pub const TS3W_SHA256_HEX: &str =
     "10b2423e2368e161774462b0ef1960231ad0af298d564a7bb6a6e78c5e880609";
 
-/// Virtual address = RVA + IMAGE_BASE (the image base recorded in the map header).
-pub const IMAGE_BASE: u32 = 0x400_0000;
+/// Virtual address = RVA + IMAGE_BASE (32-bit PE image base recorded in the map header).
+pub const IMAGE_BASE: u32 = 0x0040_0000;
 
 /// The registration walk that reads the 43 per-class tables.
 pub const INITIALIZE_MONO_SCRIPT_HOST_RUNTIME_RVA: u32 = 0x97_e6c7;
@@ -31,8 +31,8 @@ pub const ADD_MONO_INTERNAL_CALL_RVA: u32 = 0xa8_2550;
 /// NULL-terminated `{fn_va, name_ptr}` per-class tables the walk visits.
 pub const PER_CLASS_TABLE_COUNT: u32 = 43;
 
-/// One table entry: `{ fn_va: u64, name_ptr: u64 }`.
-pub const PER_CLASS_TABLE_ENTRY_SIZE: u32 = 16;
+/// One 32-bit table entry: `{ fn_va: u32, name_ptr: u32 }`.
+pub const PER_CLASS_TABLE_ENTRY_SIZE: u32 = 8;
 
 /// The provider-vtable three-instruction accessor slot (§C.1).
 pub const PROVIDER_VTABLE_ACCESSOR_SLOT_OFFSET: u32 = 0x10;
@@ -53,8 +53,26 @@ pub const SACS_SEED_RVA: u32 = 0x0f_a800;
 pub const SACS_PATH_DRAW_RVA: u32 = 0x0f_a840;
 
 /// RVA -> Virtual address, wrapping at the 32-bit edge like the loader does.
-pub fn va_of_rva(rva: u32) -> u32 {
+pub const fn va_of_rva(rva: u32) -> u32 {
     rva.wrapping_add(IMAGE_BASE)
+}
+
+/// Virtual address -> RVA relative to `IMAGE_BASE`, or `None` when below base.
+pub const fn rva_of_va(va: u32) -> Option<u32> {
+    va.checked_sub(IMAGE_BASE)
+}
+
+/// Byte offset of entry `index` in a per-class `{ fn_va: u32, name_ptr: u32 }` table.
+pub const fn per_class_table_entry_offset(index: u32) -> Option<u32> {
+    index.checked_mul(PER_CLASS_TABLE_ENTRY_SIZE)
+}
+
+/// Virtual address of entry `index` in a per-class table starting at `table_base_va`.
+pub const fn per_class_table_entry_va(table_base_va: u32, index: u32) -> Option<u32> {
+    match per_class_table_entry_offset(index) {
+        Some(offset) => table_base_va.checked_add(offset),
+        None => None,
+    }
 }
 
 /// How a row reached the runtime's internal-call map (§C).
@@ -319,16 +337,55 @@ mod tests {
 
     #[test]
     fn pinned_identity_constants_match_the_sealed_map_header() {
-        assert_eq!(IMAGE_BASE, 0x400_0000);
+        assert_eq!(IMAGE_BASE, 0x0040_0000);
         assert_eq!(INITIALIZE_MONO_SCRIPT_HOST_RUNTIME_RVA, 0x97_e6c7);
         assert_eq!(ADD_MONO_INTERNAL_CALL_RVA, 0xa8_2550);
         assert_eq!(PER_CLASS_TABLE_COUNT, 43);
-        assert_eq!(PER_CLASS_TABLE_ENTRY_SIZE, 16);
+        assert_eq!(PER_CLASS_TABLE_ENTRY_SIZE, 8);
         assert_eq!(PROVIDER_VTABLE_ACCESSOR_SLOT_OFFSET, 0x10);
         assert_eq!(TS3W_SHA256_HEX.len(), 64);
         assert!(TS3W_SHA256_HEX.chars().all(|c| c.is_ascii_hexdigit()));
         // The pilot anchors land inside the image.
         assert!(va_of_rva(SACS_SEED_RVA) > IMAGE_BASE);
         assert!(va_of_rva(SACS_PATH_DRAW_RVA) > va_of_rva(SACS_SEED_RVA));
+    }
+
+    #[test]
+    fn rva_and_va_conversions_use_32bit_image_base() {
+        assert_eq!(va_of_rva(0), 0x0040_0000);
+        assert_eq!(va_of_rva(INITIALIZE_MONO_SCRIPT_HOST_RUNTIME_RVA), 0x00d7_e6c7);
+        assert_eq!(va_of_rva(ADD_MONO_INTERNAL_CALL_RVA), 0x00e8_2550);
+        assert_eq!(va_of_rva(ROUTE_GET_PATH_DATA_RVA), 0x0075_0570);
+        assert_eq!(va_of_rva(SACS_SEED_RVA), 0x004f_a800);
+        assert_eq!(va_of_rva(SACS_PATH_DRAW_RVA), 0x004f_a840);
+
+        assert_eq!(rva_of_va(0x003f_ffff), None);
+        assert_eq!(rva_of_va(IMAGE_BASE), Some(0));
+        for &rva in &[
+            INITIALIZE_MONO_SCRIPT_HOST_RUNTIME_RVA,
+            ADD_MONO_INTERNAL_CALL_RVA,
+            ROUTE_GET_PATH_DATA_RVA,
+            SACS_SEED_RVA,
+            SACS_PATH_DRAW_RVA,
+        ] {
+            assert_eq!(rva_of_va(va_of_rva(rva)), Some(rva));
+        }
+    }
+
+    #[test]
+    fn per_class_table_entry_stride_and_count_are_exact() {
+        assert_eq!(PER_CLASS_TABLE_COUNT, 43);
+        assert_eq!(PER_CLASS_TABLE_ENTRY_SIZE, 8);
+        assert_eq!(per_class_table_entry_offset(0), Some(0));
+        assert_eq!(per_class_table_entry_offset(1), Some(8));
+        assert_eq!(per_class_table_entry_offset(12), Some(96));
+        assert_eq!(per_class_table_entry_offset(u32::MAX), None);
+
+        let table_base = va_of_rva(0x00c0_0000);
+        assert_eq!(table_base, 0x0100_0000);
+        assert_eq!(per_class_table_entry_va(table_base, 0), Some(0x0100_0000));
+        assert_eq!(per_class_table_entry_va(table_base, 1), Some(0x0100_0008));
+        assert_eq!(per_class_table_entry_va(table_base, 4), Some(0x0100_0020));
+        assert_eq!(per_class_table_entry_va(u32::MAX - 4, 1), None);
     }
 }

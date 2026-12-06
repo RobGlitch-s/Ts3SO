@@ -21,7 +21,9 @@ These are test fixtures illustrating the stream parser's order, not a complete p
 
 ## Target selection and polling bounds
 
-`PresentationStream.Targets` starts from claimed Sims, then includes Sims whose `LotId` falls in the interest lots computed by `MirroringInterestScope.ComputeInterestLots`. This keeps recorder traffic scoped to claimed actors and occupied/interesting lots rather than every Sim in the world.
+`PresentationStream.Targets` starts from claimed Sims, then includes Sims whose `LotId` falls in the interest lots computed by `MirroringInterestScope.ComputeInterestLots`, then every other Sim within sight of one of those: 25 m (`SightRadius`) to join, 40 m (`SightExitRadius`) to stay once streamed. Sight is measured to claimed and on-lot Sims only, so it does not chain from Sim to Sim. This keeps recorder traffic scoped to what players can see rather than every Sim in the world, and a Sim that steps off the lot or rides away is streamed whole until it is out of sight.
+
+The recorder's "world near the targets" rule (`SacsRecorder.NearTargets`) covers objects only. A Sim is a target and gets every line, or is not and gets none.
 
 Current controller bounds in `DedicatedServer/Mirroring/PresentationStream.cs`:
 
@@ -86,7 +88,7 @@ Related: [Presentation ownership](presentation-ownership.md), [Input capture pip
 
 ## Target selection and audience
 
-The stream does not broadcast every recorder line to every player. `PresentationStream.Targets` begins with claimed Sims and adds Sims whose lot is in the computed interest set. Interest is derived from player claims and occupied/nearby lots; the exact scope is maintained by `MirroringInterestScope`, not by the recorder ring itself.
+The stream does not broadcast every recorder line to every player. `PresentationStream.Targets` begins with claimed Sims, adds Sims whose lot is in the computed interest set, and adds Sims within sight of those. Interest is derived from player claims and occupied/nearby lots; the exact scope is maintained by `MirroringInterestScope`, not by the recorder ring itself.
 
 This means a stream can be healthy while a remote Sim outside the player's interest scope is absent. It also means the event audience is a privacy boundary: expanding the scope can expose unrelated activity and increase traffic. Add target scope with tests that cover both inclusion and exclusion.
 

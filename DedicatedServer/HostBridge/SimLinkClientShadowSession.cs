@@ -104,6 +104,11 @@ public sealed class SimLinkClientShadowSession : IDisposable
     /// (ordering), and while the session was not routing yet. Logged with the summary.</summary>
     public long OrderingWaits;
     public long BridgeInFlight;
+    // What the client is holding back from the ring for order, as of its last dispatched line: animation lines in the
+    // hold, and lifecycle controls received but not yet dispatched. Both return to 0 when the client is caught up; a
+    // value that stays above 0 while events keep arriving means the hold is not being flushed.
+    public long RingHeld;
+    public long LifecyclePending;
 
     public static async Task<SimLinkClientShadowSession?> TryStartAsync(
         int? processId,
@@ -282,7 +287,8 @@ public sealed class SimLinkClientShadowSession : IDisposable
             }
 
             RingRearms++;
-            _log($"[simlink-client-shadow] re-arm: the ring is the path again (re-arms={RingRearms}, backlog carried in the ring={carried})");
+            _log($"[simlink-client-shadow] re-arm: the ring is the path again (re-arms={RingRearms}, backlog carried in the ring={carried}); " +
+                $"the mod's tasks when it answered: {StallWords(reply)}");
             return true;
         }
         catch (Exception ex)
@@ -295,6 +301,15 @@ public sealed class SimLinkClientShadowSession : IDisposable
         {
             Interlocked.Exchange(ref _rearming, 0);
         }
+    }
+
+    /// <summary>The mod's stall word from its reply to sidecar-client-ring (its last field, "stall=..."): how long its ring
+    /// task and bridge pump had been quiet and in which stage, and its slowest replay steps. "-" from a mod without it.</summary>
+    internal static string StallWords(string? reply)
+    {
+        const string Key = ";stall=";
+        int at = reply?.LastIndexOf(Key, StringComparison.Ordinal) ?? -1;
+        return at < 0 ? "-" : reply!.Substring(at + Key.Length);
     }
 
     /// <summary>A ring-mode session over already-open rings (tests): no handshake, no drain thread.</summary>
@@ -470,7 +485,7 @@ public sealed class SimLinkClientShadowSession : IDisposable
             {
                 return string.Create(CultureInfo.InvariantCulture,
                     $"mode=ring events_routed={EventsRouted} lines_routed={LinesRouted} full_fallback={EventsFullFallback} ordering_waits={Interlocked.Read(ref OrderingWaits)} " +
-                    $"bridge_in_flight={Interlocked.Read(ref BridgeInFlight)} stuck={_stuck} reclaimed={LinesReclaimed} reclaimed_sent={LinesReclaimedSent} rearms={RingRearms} read_batches={ReadBatches} read_lines={ReadLines} " +
+                    $"bridge_in_flight={Interlocked.Read(ref BridgeInFlight)} ring_held={Interlocked.Read(ref RingHeld)} lifecycle_pending={Interlocked.Read(ref LifecyclePending)} stuck={_stuck} reclaimed={LinesReclaimed} reclaimed_sent={LinesReclaimedSent} rearms={RingRearms} read_batches={ReadBatches} read_lines={ReadLines} " +
                     $"controller_to_game_read_oldest_ms={Percentiles(_readOldestMs)} controller_to_game_read_newest_ms={Percentiles(_readNewestMs)} " +
                     $"native_bad_args={_outbound.BadArgs} inbound_dropped={_inbound.Dropped}");
             }

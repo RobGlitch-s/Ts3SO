@@ -91,6 +91,30 @@ namespace SimsOnlineServerHost
             return lines;
         }
 
+        // The driver's seed line (AS), or null when none was applied.
+        internal string Seeds(uint serverDriver)
+        {
+            List<KeyValuePair<string, string>> setup;
+            return mLines.TryGetValue(serverDriver, out setup) && setup.Count > 0 && setup[0].Key == "AS" ? setup[0].Value : null;
+        }
+
+        // A repeated acquire of the same server driver (seq|A|driver|host|type|group|machine|priority, the same host and
+        // machine): a resync, or a warm rejoin's history. The server's driver is the one it seeded at acquire, so its AS
+        // line still holds for the next mapping, even when this acquire came while the seed copy was off and carries none
+        // (copy-flip-resend, suite 20261206-011727: two social_idle drivers, re-acquired by the rejoin's history, lost
+        // their cached seeds, and the resync's later remap had none to replay).
+        internal static bool SameDriver(string previousAcquire, string acquire)
+        {
+            if (previousAcquire == null || acquire == null)
+            {
+                return false;
+            }
+
+            string[] a = previousAcquire.Split('|');
+            string[] b = acquire.Split('|');
+            return a.Length > 6 && b.Length > 6 && a[1] == "A" && b[1] == "A" && a[2] == b[2] && a[3] == b[3] && a[6] == b[6];
+        }
+
         internal void Forget(uint serverDriver)
         {
             mLines.Remove(serverDriver);

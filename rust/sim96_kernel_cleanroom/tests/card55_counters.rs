@@ -14,8 +14,20 @@ fn diag(world: &mut AuthorityWorld) -> String {
 fn card55_e2_grader_requires_measured_native_refusals() {
     let output = std::process::Command::new("python")
         .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts"))
-        .args(["-c", "from scenarios_test import RoutingEvidence; c=RoutingEvidence(); c.setUp(); c.assertEqual(c.score('E2', dict(c.e2, native_oracle_owned='unmeasured')), 'BLOCKED'); c.assertEqual(c.score('E2', dict(c.e2, native_oracle_owned=None)), 'BLOCKED'); c.assertEqual(c.score('E2', dict(c.e2, native_oracle_owned=0)), 'PASS'); c.assertEqual(c.score('E2', dict(c.e2, native_oracle_owned=1)), 'FAIL')"])
-        .output().unwrap();
+        .args([
+            "-c",
+            "import routing_evidence as r; \
+             scope=dict(run_id='authored-run',boot_id='authored-boot',server_pid=42,epoch=7,corr=9,actor=2**40,generation=3,owner='player1',start_ns=100,end_ns=200); \
+             base=dict(schema_version=1,scope=dict(scope),owner='player1',bridge_connected=True,claim_held=True,instrument_ready=True,coverage_start_ns=100,coverage_end_ns=200,collector_status='complete'); \
+             e2=dict(navigate_requests=2,plans_served=2,executed_routes=2,native_oracle_owned=0); \
+             score=lambda v: r.score('E2', scope, dict(base, measurement=dict(e2, native_oracle_owned=v)))['verdict']; \
+             assert score('unmeasured') == 'BLOCKED'; \
+             assert score(None) == 'BLOCKED'; \
+             assert score(0) == 'PASS'; \
+             assert score(1) == 'FAIL'",
+        ])
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 

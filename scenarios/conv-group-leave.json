@@ -1,6 +1,6 @@
 {
   "name": "conv-group-leave",
-  "summary": "round 3 (defect 1): on the server Jennifer, Iliana and Gunther talk as a group of three (the engine's own Conversation.AddSim), Gunther leaves while Jennifer and Iliana keep talking, then Gunther starts a conversation with Pablo; client 1's copies hold the same conversations as the server's at every stage, and no copy holds a conversation that does not list it (scratch/ConversationProbe.cs stale=0)",
+  "summary": "round 3 (defect 1): on the server Jennifer, Iliana and Gunther talk as a group of three (the engine's own Conversation.AddSim), Gunther leaves while Jennifer and Iliana keep talking, then Gunther starts a conversation with Pablo; client 1's copies hold the same conversations as the server's at every stage, and no copy holds a conversation that does not list it (scenarios/probes/ConversationProbe.cs stale=0)",
   "clients": [
     1
   ],
@@ -37,21 +37,21 @@
     ]
   },
   "steps": [
-    "probe:server:scratch/ConvGroupFormProbe.cs",
+    "probe:server:scenarios/probes/ConvGroupFormProbe.cs",
     "sleep:4",
-    "probe:server:scratch/ConversationProbe.cs",
-    "probe:1:scratch/ConversationProbe.cs",
-    "probe:server:scratch/ConvGroupLeaveProbe.cs",
+    "probe:server:scenarios/probes/ConversationProbe.cs",
+    "probe:1:scenarios/probes/ConversationProbe.cs",
+    "probe:server:scenarios/probes/ConvGroupLeaveProbe.cs",
     "sleep:4",
-    "probe:server:scratch/ConversationProbe.cs",
-    "probe:1:scratch/ConversationProbe.cs",
-    "probe:server:scratch/ConvGroupRejoinProbe.cs",
+    "probe:server:scenarios/probes/ConversationProbe.cs",
+    "probe:1:scenarios/probes/ConversationProbe.cs",
+    "probe:server:scenarios/probes/ConvGroupRejoinProbe.cs",
     "sleep:4",
-    "probe:server:scratch/ConversationProbe.cs",
-    "probe:1:scratch/ConversationProbe.cs",
-    "probe:server:scratch/ConvEndProbe.cs",
+    "probe:server:scenarios/probes/ConversationProbe.cs",
+    "probe:1:scenarios/probes/ConversationProbe.cs",
+    "probe:server:scenarios/probes/ConvEndProbe.cs",
     "sleep:4",
-    "probe:1:scratch/ConversationProbe.cs"
+    "probe:1:scenarios/probes/ConversationProbe.cs"
   ],
   "watch": {
     "sims": [
@@ -61,8 +61,9 @@
     "seconds": 90
   },
   "after": [
-    "assert:client:probe scratch/ConversationProbe.cs:convs\\s*=\\s*Gunther:none,Iliana:none,Jennifer:none,Pablo:none",
-    "assert:server:probe scratch/ConversationProbe.cs:streamBuilt\\s*=\\s*0\\b"
+    "agree:probe scenarios/probes/ConversationProbe.cs:convs",
+    "assert:client:probe scenarios/probes/ConversationProbe.cs:stale\\s*=\\s*0\\b",
+    "assert:server:probe scenarios/probes/ConversationProbe.cs:streamBuilt\\s*=\\s*0\\b"
   ],
   "expect": "pass"
 }

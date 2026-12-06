@@ -22,9 +22,24 @@ requirements differ when that mode is enabled.
   bounded native ring ownership in the Rust front door accepting compatible `layout v1` builds
   (`native_version >= 17`) with diagnostic `SACS_RECORDER` pass-through, and automated source +
   CLR Mono safety checks targeting The Sims 3's `.NET 2.0` script runtime.
-- **World & presentation sync:** Authoritative weather and lunar state capture/replay plus
-  vehicle presentation, occupant binding, and route stream identity handoff, backed by automated
-  controller tests and live multi-client verification scenarios.
+- **World & presentation sync:** Authoritative weather and lunar state capture/replay,
+  vehicle presentation, occupant binding, route stream identity handoff, out-of-world vehicle
+  parent escape with dismount facing preservation (`#216`), and stream line clock / transform
+  playout with client clock-stall diagnostics (`#217`), backed by automated controller tests and
+  live multi-client verification scenarios.
+- **Player launcher, documentation & CI:** Player-focused Rust launcher (`sims3online_launcher`)
+  with GitHub updater, SHA-256 verification, and local mod compiler (`#219`), updated vertical
+  architecture documentation (`#218`), hardened scenario coordinate redaction (`#225`), and
+  updated GitHub Actions, Python tooling, and NuGet test dependencies (`#221`, `#222`, `#224`).
+
+## Recent milestones
+
+- `#216`: Escape out-of-world vehicle parents and preserve dismount facing.
+- `#217`: Add stream line clock, transform playout, and client clock-stall diagnostics.
+- `#218`: Switch README architecture diagram to a vertical layout.
+- `#219`: Add player-focused Rust launcher with GitHub updater and local game compiler.
+- `#221`, `#222`, `#224`: Refresh GitHub Actions, Python dev/docs tooling, and NuGet dependencies.
+- `#225`: Land Card 55 coordinate redaction hardening and date-independent health-suite tests.
 
 ## Limitations
 

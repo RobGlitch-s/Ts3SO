@@ -23,13 +23,15 @@ const MAX_HELD_PRIVATE_DELIVERIES: usize =
     sim96_kernel_cleanroom::private_navigation::MAX_OUTSTANDING * 2 + 2;
 
 /// One class per registered ClientCommand; checked against C# at run time.
-pub const PUBLIC_VERBS: [(&str, char); 18] = [
+pub const PUBLIC_VERBS: [(&str, char); 19] = [
     ("JoinSession", 'F'), ("LeaveSession", 'F'), ("ClaimSim", 'K'),
     ("ReleaseSim", 'F'), ("SetActiveSim", 'B'), ("QueueInteraction", 'K'),
     ("CancelInteraction", 'B'), ("LeaveConversation", 'B'), ("AnswerDialog", 'K'),
     ("RequestSimDescription", 'B'), ("RequestWorld", 'K'), ("SetGameSpeed", 'B'),
     ("SetWorldTime", 'B'), ("RequestSnapshot", 'B'), ("SetClientRole", 'K'),
     ("SaveGame", 'B'), ("AckSnapshot", 'F'), ("SubmitLotExport", 'R'),
+    // Public protocol v2; serve.rs answers it from the stream before the driver sees it.
+    ("RequestEntityBaseline", 'F'),
 ];
 
 /// The typed bridge seam allows authority tests without opening any process.
@@ -822,21 +824,12 @@ impl<B: BridgeEndpoint> BridgeGameDriver<B> {
             let corr = self.next_bridge_id()?;
             let args = crate::nav_sync::command_args(self.nav_epoch, index, pages.len(), page);
             let replies = self.endpoint.command(&BridgeCommand::SacsRecorder { corr, args })?;
-            let active = (index + 1 == pages.len()).then_some(entries.len()).or(committed);
-            if let Some(active) = active {
-                let accepted = crate::nav_sync::accepted_body(self.nav_epoch, index, pages.len(), page, active);
-                Self::private_reply_ok(&replies, "AUTONOMY_PROBE", corr, Some(&accepted))?;
-            } else {
-                let prefix = format!("AUTONOMY_PROBE|{}|ok|", corr.to_n());
-                let reported = replies.iter().filter_map(|reply| reply.strip_prefix(&prefix))
-                    .find_map(|hex| {
-                        let body = simlink_bridge::text::decode_text(hex).ok()?;
-                        let active = body.rsplit_once(";active=")?.1.parse::<usize>().ok()?;
-                        let accepted = crate::nav_sync::accepted_body(self.nav_epoch, index, pages.len(), page, active);
-                        (hex == m::hex_encode(&accepted).to_ascii_uppercase()).then_some(active)
-                    }).ok_or_else(|| driver_error("private bridge delivery refused"))?;
-                committed = Some(reported);
-            }
+            // The final page must report the whole table; earlier pages must
+            // agree with the committed count page zero reported.
+            let expected = if index + 1 == pages.len() { Some(entries.len()) } else { committed };
+            let reported = Self::sync_receipt_active(&replies, corr, self.nav_epoch, index, pages.len(), page, expected)
+                .ok_or_else(|| driver_error("private bridge delivery refused"))?;
+            if index + 1 < pages.len() { committed.get_or_insert(reported); }
         }
         self.nav_synced = true;
         self.nav_dirty = false;
@@ -844,6 +837,23 @@ impl<B: BridgeEndpoint> BridgeGameDriver<B> {
             self.nav_epoch_pending = Some(self.nav_epoch);
         }
         Ok(())
+    }
+
+    /// The receiver's `active` count when exactly one reply is this page's
+    /// receipt: right prefix, upper-case hex of the accepted body, and (when
+    /// known) the expected `active`. Anything else is `None`.
+    fn sync_receipt_active(replies: &[String], corr: Guid, epoch: u64, index: usize, count: usize,
+        page: &str, expected: Option<usize>) -> Option<usize> {
+        let prefix = format!("AUTONOMY_PROBE|{}|ok|", corr.to_n());
+        replies.iter().find_map(|reply| {
+            let hex = reply.strip_prefix(&prefix)?;
+            let body = simlink_bridge::text::decode_text(hex).ok()?;
+            let (_, active) = body.rsplit_once(";active=")?;
+            let active = active.parse::<usize>().ok()?;
+            (expected.is_none_or(|want| want == active)
+                && body == crate::nav_sync::accepted_body(epoch, index, count, page, active)
+                && hex == m::hex_encode(&body).to_ascii_uppercase()).then_some(active)
+        })
     }
 
     fn send_rust_switches(&mut self) -> Result<(), DriverError> {
@@ -938,6 +948,8 @@ impl<B: BridgeEndpoint> BridgeGameDriver<B> {
         self.world.clock.native_tick_cnt = self.observed_tick;
         let dispatched_id = frame.id;
         self.world.private_frame(frame);
+        // Reached when the kernel's private delivery outbox overflows during dispatch and closes
+        // the attachment internally.
         if !self.world.private_navigation.enabled {
             self.nav_detached();
             self.private_deliveries.clear();

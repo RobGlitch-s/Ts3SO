@@ -39,8 +39,13 @@ snap turns, animation restarts, a walk off the server's pace or moving on too fe
 visible mismatch, capture: keeps server|client frames as evidence, assert:<server|client>:<bridge command>:<regex> (or assert:act:<sim_act arguments>:<regex>, its report: room=, at=)
 fails unless that command's reply matches (a counter: assert:client:SACS_REPLAY 00:standIns:0/), rose:<server|client>:<bridge command>:<counter>
 fails unless that counter (key=N or key:N in the reply) is higher than it was right after the reset (a cumulative
-counter, counted for this scenario only: rose:server:SACS_RECORDER status:reseeded). A scenario marked known-failing that passes is
-reported as FIXED?. A pick the game refuses (its own test, or it drops out when its turn comes) makes the scenario
+counter, counted for this scenario only: rose:server:SACS_RECORDER status:reseeded), agree:<bridge command>:<field> fails
+unless that field (field = value in the reply) reads the same on the server and every watched client within AGREE_S (a
+conversation a park bystander starts after the scenario's own ended: conv-group-leave, 20261206-011727). A scenario marked known-failing that passes is
+reported as FIXED?. idle:<Sim>[,<Sim>...][:<seconds>] is a step that waits until nothing runs or waits in those Sims'
+interaction queues on the server (60 s unless given), then 2 s for the clients to show it: put it before a compare that
+means "after the interaction" instead of a sleep (act:'s --wait only waits for the pick to start); still busy at the
+deadline is BLOCKED. A pick the game refuses (its own test, or it drops out when its turn comes) makes the scenario
 BLOCKED with the reason: a precondition, not a presentation result. "watch": {"after": true} watches once the steps are
 done instead of during them (for a scenario that restarts the client).
 
@@ -227,6 +232,7 @@ from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_client  # noqa: E402
+import reset_start  # noqa: E402
 from local_endpoints import SERVER_BRIDGECTL  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -255,6 +261,8 @@ CLIENT_TAG = re.compile(r"^client (\S+) ")
 EXTRA_CLIENTS: list[str] = []
 # run --watch-clients: the clients a scenario that names none watches (None: the run's one client).
 RUN_CLIENTS: list[str] | None = None
+# The run's --tune items: set again on a client a scenario's rejoin step restarts (a restart is back to the defaults).
+RUN_TUNES: list[str] = []
 WATCH_TAIL = 6.0  # seconds the motion watch goes on after a scenario's steps: the last clip's end
 ARM_LOAD_INTERVAL = 5.0  # seconds between machine_load's samples over an arm's run ( G19; a boot's are 2 s)
 VERDICTS = ("PASS", "FAIL", "BLOCKED", "CRASHED", "RESET-FAILED", "FIXED?", "known-failing")
@@ -299,8 +307,23 @@ def stop_children() -> None:
             pass
 
 
-def quick_step(step: str) -> tuple[int, str]:
-    return python("scripts/quick_loop.py", "run", "--step", step)
+SUITE_BRIDGE_TRACE = False
+
+
+def quick_run(*args: str, timeout: int = 900) -> tuple[int, str]:
+    """Pass this suite's trace choice to every quick_loop child, including recovery boots."""
+    trace = ("--bridge-trace",) if SUITE_BRIDGE_TRACE else ()
+    return python("scripts/quick_loop.py", "run", *args, *trace, timeout=timeout)
+
+
+def quick_step(step: str, timeout: int = 900) -> tuple[int, str]:
+    """One quick_loop step as (exit code, output). A step that outlives its timeout is that scenario's failure (exit
+    124), not the run's end: run 20261205-170603 died at 14 of 51 when a late join's game never reached the mod and
+    the rejoin step's TimeoutExpired went up through run_suite."""
+    try:
+        return quick_run("--step", step, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, f"step {step} timed out after {timeout} s (stopped)"
 
 
 STEP_VAR = re.compile(r"\bvar (\w+)=(\S+)")
@@ -313,7 +336,7 @@ def step_vars(text: str) -> dict[str, str]:
 
 def expand(step: str, variables: dict[str, str]) -> str:
     """A step or check with {name} replaced by a variable an earlier step set; an unknown {name} stays as written.
-    For an id that changes per boot: probe:server:scratch/PaperPlaceProbe.cs prints var paper=..., then id:{paper}."""
+    For an id that changes per boot: probe:server:scenarios/probes/PaperPlaceProbe.cs prints var paper=..., then id:{paper}."""
     return re.sub(r"\{(\w+)\}", lambda m: variables.get(m[1], m[0]), step)
 
 
@@ -376,7 +399,7 @@ def rejoin_step(step: str) -> str:
 
 
 SETTLE_S = 20.0  # the longest the reset waits for a Sim it left leaving a bed, a seat or an interaction
-START_OFF_M = 0.3  # a Sim farther than this from its start after the reset is placed again once, and noted
+START_OFF_M = reset_start.START_OFF_M
 
 
 def act_fields(entry: str) -> dict[str, str]:
@@ -399,6 +422,42 @@ def settle(name: str, limit: float = SETTLE_S, moving: Callable[[dict[str, str]]
         if not moving(fields) or time.time() >= deadline:
             return fields
         time.sleep(1)
+
+
+IDLE_S = 60.0  # an idle: step's deadline when it names none
+IDLE_SHOWN_S = 2.0  # after the server's Sim is idle: the stream's last lines reach the clients and are shown
+
+
+def idle_step(rest: str, wait: Callable[[str, float], dict[str, str]] | None = None,
+              sleep: Callable[[float], None] = time.sleep, now: Callable[[], float] = time.time) -> tuple[str, str | None]:
+    """idle:<Sim>[,<Sim>...][:<seconds>]: wait until nothing runs or waits in those Sims' interaction queues on the
+    server (settle, a read a second), at most <seconds> in all (IDLE_S), then IDLE_SHOWN_S more for the clients to
+    show the end. Returns (log text, None), or (log text, why) when a Sim is still busy at the deadline.
+
+    For a compare that means "after the interaction": act:'s --wait only waits for the pick to start, and a sleep is
+    a guess at how long the rest takes. carry-paper compared Pablo mid-walk in 6 of 8 runs: the copy is about 0.3 m
+    behind a walking Sim (its lag times the walk speed), and the compare allows 0.25 m."""
+    names_text, _, seconds_text = rest.partition(":")
+    names = [name.strip() for name in names_text.split(",") if name.strip()]
+    try:
+        limit = float(seconds_text) if seconds_text.strip() else IDLE_S
+    except ValueError:
+        return f"idle: {seconds_text!r} is not a number of seconds", f"idle: {seconds_text!r} is not a number of seconds"
+    if not names:
+        return "idle: no Sim named", "idle: no Sim named"
+    wait = wait or (lambda name, left: settle(name, limit=left))
+    deadline = now() + limit
+    began = now()
+    lines = []
+    for name in names:
+        fields = wait(name, max(0.0, deadline - now()))
+        if busy(fields):
+            why = (f"{name} still busy after {limit:g} s (running {fields.get('was', '-')}, "
+                   f"queued {fields.get('queued', '0')}): the compare would be mid-interaction")
+            return "\n".join(lines + [why]), why
+        lines.append(f"{name} idle after {now() - began:.0f} s")
+    sleep(IDLE_SHOWN_S)
+    return "\n".join(lines), None
 
 
 def off_spot(fields: dict[str, str], spot: list[float]) -> float | None:
@@ -489,8 +548,20 @@ def player2_for(spec: dict, watched: list[str]) -> str:
     return players_for(spec, watched).get("2", "")
 
 
+def parse_client_claims(text: str) -> set[str] | None:
+    """Parse `claims=id1,id2,...` from a CLIENT_CLAIMS/CLIENT_CLAIM reply; None when no claims= field is present."""
+    for token in text.split():
+        if token.startswith("claims="):
+            raw = token.partition("=")[2]
+            return {part.strip() for part in raw.split(",") if part.strip()}
+    return None
+
+
 def ensure_player_claim(player: str, sim: str) -> tuple[bool, str]:
-    """Read acknowledged ownership, restoring it via the client's public command path without restarting TS3."""
+    """Read acknowledged ownership, restoring it when empty without restarting TS3.
+    ClientClaimControl is additive and has no CLIENT_RELEASE, so stale or multi-Sim claims cannot be cleared via
+    CLIENT_CLAIM (re-claiming an already-owned Sim also hits a 15s no-event timeout); those return False so
+    ensure_player cleanly rejoins."""
     import household_read
 
     try:
@@ -498,12 +569,19 @@ def ensure_player_claim(player: str, sim: str) -> tuple[bool, str]:
     except SystemExit as error:
         return False, f"player {player} claim lookup failed: {error}"
     endpoint = compare_client.client_n(player)
-    expected = f"claims={actor}"
     code, text = python("scripts/bridgectl.py", "--endpoint", endpoint, "CLIENT_CLAIMS", timeout=30)
-    if code == 0 and expected in text.split():
-        return True, expected
-    code, text = python("scripts/bridgectl.py", "--endpoint", endpoint, "CLIENT_CLAIM", actor, timeout=30)
-    return code == 0 and expected in text.split(), f"player {player} claim: {text.strip()}"
+    claims = parse_client_claims(text) if code == 0 else None
+    if claims == {actor}:
+        return True, f"claims={actor}"
+    if claims == set():
+        code, claim_text = python("scripts/bridgectl.py", "--endpoint", endpoint, "CLIENT_CLAIM", actor, timeout=30)
+        after = parse_client_claims(claim_text) if code == 0 else None
+        if after == {actor}:
+            return True, f"claims={actor}"
+        return False, f"player {player} claim: {claim_text.strip()}"
+    if claims is not None:
+        return False, f"player {player} claim mismatch: claims={','.join(sorted(claims))} (expected {actor})"
+    return False, f"player {player} claim: {text.strip()}"
 
 
 def reselect_player(player: str, sim: str) -> bool:
@@ -522,24 +600,27 @@ def reselect_player(player: str, sim: str) -> bool:
 
 
 def ensure_player(player: str, sim: str) -> tuple[bool, str]:
-    """Player N's game on sim before the reset: read its selected Sim (household_read), restore selection first, and
-    if that fails join again on sim (rejoin:<N>:as=<sim>, about 95 s; the run watchdog holds that game meanwhile, so
-    the restart is not read as a bridge that stopped answering) and read it again: a rejoin that answers ok can
-    still leave the game on the Sim it was -- run 20261101-035827 came back on player 2 with actor=Sandi French, and
-    two-social's steps then ran on a Sim no player has. Tried once more on a read that does not match, and after that it
-    is the reset's own failure, not the scenario's. (ok, log text)."""
+    """Player N's game on sim before the reset: check acknowledged ownership first, restore selection if it already
+    cleanly owns sim, and otherwise join again on sim (rejoin:<N>:as=<sim>, about 95 s; the run watchdog holds that
+    game meanwhile, so the restart is not read as a bridge that stopped answering) and read it again: a rejoin
+    that answers ok can still leave the game on the Sim it was -- run 20261101-035827 came back on player 2 with
+    actor=Sandi French, and two-social's steps then ran on a Sim no player has. Tried once more on a read that does
+    not match, and after that it is the reset's own failure, not the scenario's. (ok, log text)."""
     endpoint = compare_client.client_n(player)
     claimed, claim_report = ensure_player_claim(player, sim)
-    if not claimed:
+    if not claimed and "claim lookup failed" in claim_report:
         return False, claim_report
     now, error = active_sim(endpoint)
-    if now.lower() == sim.lower():
-        return True, f"player {player} on {sim}"
-    if reselect_player(player, sim):
-        now, error = active_sim(endpoint)
+    if claimed:
         if now.lower() == sim.lower():
-            return True, f"player {player} on {sim} (selection restored)"
-    lines = [f"player {player} on {now or f'(no answer: {error[:80]})'}, joined again as {sim}"]
+            return True, f"player {player} on {sim}"
+        if reselect_player(player, sim):
+            now, error = active_sim(endpoint)
+            if now.lower() == sim.lower():
+                return True, f"player {player} on {sim} (selection restored)"
+    reason = now or f"(no answer: {error[:80]})"
+    prefix = f"player {player} on {reason}" + (f" ({claim_report})" if not claimed else "")
+    lines = [f"{prefix}, joined again as {sim}"]
     for attempt in range(2):
         with WATCH.hold(endpoint) if WATCH else contextlib.nullcontext():
             code, text = quick_step(f"rejoin:{player}:as={sim}")
@@ -549,8 +630,21 @@ def ensure_player(player: str, sim: str) -> tuple[bool, str]:
         lines.append(f"player {player} now on {now or f'(no answer: {error[:80]})'}")
         if code != 0:
             return False, "\n".join(lines)  # the rejoin itself failed: its line says why, and a second try costs 95 s
+        if now.lower() != sim.lower():
+            # The controller claimed sim, but the game's selection is another Sim: run 20261205-143508 claimed Pablo
+            # (sim_claimed) and read Jennifer seconds later, twice, while the controller re-asserts its claimed Sim
+            # only every 30 s. Select it through the same boundary the controller uses, and say so: the lag itself
+            # is a finding for the run's record, not hidden.
+            claimed_now, _ = ensure_player_claim(player, sim)
+            if claimed_now and reselect_player(player, sim):
+                now, error = active_sim(endpoint)
+                lines.append(f"player {player} selection lagged its claim of {sim}: selected again, now on "
+                             f"{now or f'(no answer: {error[:80]})'}")
         if now.lower() == sim.lower():
-            return True, "\n".join(lines)
+            reclaimed, reclaim_report = ensure_player_claim(player, sim)
+            if reclaimed:
+                return True, "\n".join(lines)
+            lines.append(reclaim_report)
     return False, "\n".join(lines)
 
 
@@ -591,7 +685,7 @@ def select_server_sim(name: str = SERVER_SELECTED) -> str:
     return f"server selected: {name} ({lines[-1] if lines else 'exit ' + str(code)})"
 
 
-CONV_PROBE, CONV_END = "scratch/ConversationProbe.cs", "scratch/ConvEndProbe.cs"
+CONV_PROBE, CONV_END = "scenarios/probes/ConversationProbe.cs", "scenarios/probes/ConvEndProbe.cs"
 CONV_WAIT_S = 3.0  # how long the gate waits for a client's copy to leave when the server's Sim does
 STAND_TRIES = 2  # times the gate asks a Sim off its seat, bed or car, waiting for each ask
 # A Sim still on a trip, by the name of the interaction or posture that keeps it there: the trip outlives the scenario
@@ -599,19 +693,37 @@ STAND_TRIES = 2  # times the gate asks a Sim off its seat, bed or car, waiting f
 TRIP = re.compile(r"(?:vehicle|carnpc|\bcar\b|driv|taxi)", re.IGNORECASE)
 
 
-def probe_reply(endpoint: str, path: str, timeout: int = 90) -> dict[str, str]:
-    """One scratch probe's reply as fields: bridgectl probe prints the probe's own ';'-delimited header one
-    '  key = value' line after 'loaded='; {} when the game does not answer."""
-    _, text = python("scripts/bridgectl.py", "--timeout", str(timeout), "--endpoint", endpoint, "probe", path,
-                     timeout=timeout + 30)
-    lines = text.splitlines()
-    loaded = next((i for i, line in enumerate(lines) if line.lstrip().startswith("loaded=")), None)
-    fields: dict[str, str] = {}
-    for line in (lines[loaded + 1:] if loaded is not None else lines):
-        key, sep, value = line.strip().partition(" = ")
-        if sep:
-            fields[key.strip()] = value.strip()  # bridgectl pads the key to the widest one
+def checked_probe_reply(endpoint: str, path: str, timeout: int = 90, *, process_limit: float | None = None) -> dict[str, str]:
+    """Read an accepted native header or explain which observation failed."""
+    code, text = python("scripts/bridgectl.py", "--json", "--timeout", str(timeout), "--endpoint", endpoint,
+                        "probe", path, timeout=timeout + 30 if process_limit is None else process_limit)
+    # Compilation and blob upload print diagnostics before the single-line JSON reply.
+    line = next((line for line in reversed(text.splitlines()) if line.lstrip().startswith("{")), "")
+    try:
+        reply = json.loads(line)
+    except ValueError as exc:
+        tail = text.strip().splitlines()[-1:] or ["no output"]
+        raise ValueError(f"probe command exited {code} without a JSON reply ({tail[0][:200]})") from exc
+    if not isinstance(reply, dict):
+        raise ValueError("invalid probe reply")
+    if code or reply.get("accepted") is not True:
+        detail = reply.get("reason") or reply.get("error") or "command not accepted"
+        raise ValueError(f"probe command exited {code}: {str(detail)[:200]}")
+    probe = reply.get("probe")
+    if not isinstance(probe, dict) or probe.get("error") is not False:
+        cause = probe.get("run") if isinstance(probe, dict) else None
+        raise ValueError("missing or failed native probe report" + (f": {str(cause)[:200]}" if cause else ""))
+    fields = probe.get("fields")
+    if not isinstance(fields, dict) or not all(isinstance(v, str) for v in fields.values()):
+        raise ValueError("invalid native probe fields")
     return fields
+
+
+def probe_reply(endpoint: str, path: str, timeout: int = 90, *, process_limit: float | None = None) -> dict[str, str]:
+    try:
+        return checked_probe_reply(endpoint, path, timeout, process_limit=process_limit)
+    except ValueError:
+        return {}
 
 
 def active_sim(endpoint: str) -> tuple[str, str]:
@@ -622,10 +734,11 @@ def active_sim(endpoint: str) -> tuple[str, str]:
     return (reading["active"]["name"] if reading["active"] else ""), str(reading["error"] or "")
 
 
-def sim_state(name: str) -> dict[str, str]:
+def sim_state(name: str, clear: bool = False) -> dict[str, str]:
     """The server's read of one Sim, its stand-up asked for on the way (sim_act NAME --stand). The stand field is the
-    try and the check in one call: sim_act prints it only when the Sim is not standing."""
-    return act_fields(python("scripts/sim_act.py", name, "--stand")[1])
+    try and the check in one call: sim_act prints it only when the Sim is not standing. clear also cancels its queue
+    (--clear) first."""
+    return act_fields(python("scripts/sim_act.py", name, *(["--clear"] if clear else []), "--stand")[1])
 
 
 def idle_and_standing(fields: dict[str, str]) -> bool:
@@ -650,8 +763,9 @@ def reset_state(name: str, tries: int = STAND_TRIES) -> dict[str, str]:
     for _ in range(tries - 1):
         if idle_and_standing(fields):
             break
-        settle(name)
-        fields = sim_state(name)
+        # Still running when the settle gives up: an interaction the cancelled one pushed on its way out (Eat's exit
+        # queues Sink+WashDishes: burnt-floor RESET-FAILED on Jennifer in 20261205-074503). Cancel the queue again.
+        fields = sim_state(name, clear=True) if busy(settle(name) or {}) else sim_state(name)
     if fields.get("stand", "").startswith("queued"):
         settle(name, moving=standing_up)
         fields = act_fields(python("scripts/sim_act.py", name)[1])
@@ -678,7 +792,7 @@ def left_behind(name: str, fields: dict[str, str]) -> str:
 
 
 def conversations_on(endpoint: str) -> dict[str, str]:
-    """Who holds what conversation on that game (scratch/ConversationProbe.cs): Sim first name -> its conversation's
+    """Who holds what conversation on that game (scenarios/probes/ConversationProbe.cs): Sim first name -> its conversation's
     members joined with +, or none; {} when the game does not answer. The probe reads four Sims (Gunther, Iliana,
     Jennifer, Pablo), today every Sim a scenario's household or players names."""
     out: dict[str, str] = {}
@@ -695,7 +809,7 @@ def held_conversations(convs: dict[str, str]) -> dict[str, str]:
 
 
 def end_conversations() -> str:
-    """Everyone of the four leaves any conversation (scratch/ConvEndProbe.cs, the server-side driver the conversation
+    """Everyone of the four leaves any conversation (scenarios/probes/ConvEndProbe.cs, the server-side driver the conversation
     scenarios use); the clients' copies follow when the server's Sims do. Its reply as one log line: it wants all four
     Sims in the world, so an err there is said, not a failure of this check."""
     reply = probe_reply(SERVER, CONV_END, timeout=60)
@@ -766,7 +880,8 @@ def reset_check(sims: list[str], players: dict[str, str], clients: list[str]) ->
 
 
 def reset(start: dict | str | None = None, clients: list[str] | None = None, note: dict | None = None,
-          household: list[str] | None = None, player2: str | dict[str, str] = "") -> str:
+          household: list[str] | None = None, player2: str | dict[str, str] = "",
+          players: dict[str, str] | None = None, start_proof: dict | None = None) -> str:
     # household: the scenario's Sims (its "household"; Jennifer and Pablo by default), the ones held, fed and placed;
     # player2: the Sims later players' games are on when the scenario names them ({"2": ..., "3": ...}, or player 2's
     # Sim alone): each client's camera on its own player's Sim.
@@ -811,14 +926,27 @@ def reset(start: dict | str | None = None, clients: list[str] | None = None, not
     for name in moving:
         settle(name)
     log.append(select_server_sim())
+    def reselect_players() -> None:
+        reselect_map = (players if players is not None else
+                        (player2 if isinstance(player2, dict) else ({"2": player2} if player2 else {})))
+        for player, sim in sorted(reselect_map.items()):
+            ok = reselect_player(player, sim)
+            log.append(f"player {player} selected: {sim} ({'ok' if ok else 'failed'})")
+
     spots = start_spots(start, sims)
     if spots:
         place_all = ";".join(f"{name}=" + ",".join(f"{v:.3f}" for v in spot) for name, spot in spots.items())
 
         def place() -> None:
             # every game: each client's copy starts where the server's Sim does (clients: the endpoints a scenario watches)
+            proof_args = ["--place-proof", ",".join(start_proof["targets"])] if start_proof else []
             for endpoint in [SERVER, *(clients or [CLIENT])]:
-                log.append(python("scripts/sim_act.py", "--place-all", place_all, "--endpoint", endpoint)[1].strip())
+                reply = python("scripts/sim_act.py", "--place-all", place_all, "--endpoint", endpoint, *proof_args)[1].strip()
+                log.append(reply)
+                if start_proof is not None:
+                    rows = reset_start.placement_rows(act_fields(reply).get("placeProof", ""))
+                    placements = start_proof.setdefault("placements", {})
+                    placements[endpoint] = rows
             time.sleep(1)
 
         place()
@@ -839,6 +967,41 @@ def reset(start: dict | str | None = None, clients: list[str] | None = None, not
             log.append("start: " + "; ".join(texts))
             if note is not None:
                 note["start"] = texts
+        def clear_placed(names: list[str] | dict[str, list[float]]) -> list[str]:
+            # Busy, or idle already off its spot: a RouteAway that ran and ended inside the place's second left the
+            # server's Gunther idle 1.19 m off at the park (suite 7 conv-save-stale RESET-FAILED, 2026-12-06), and only
+            # a busy Sim was placed again. The read is the same call's, so this costs no extra call.
+            found = []
+            for sim_name in names:
+                entry = python("scripts/sim_act.py", sim_name, "--clear", "--stand")[1].strip()
+                fields = act_fields(entry)
+                drifted = sim_name in spots and (off_spot(fields, spots[sim_name]) or 0.0) > START_OFF_M
+                if busy(fields) or "cleared=1" in entry or drifted:
+                    log.append("post-place: " + entry)
+                    found.append(sim_name)
+            return found
+
+        # Every start, the home one included: teleporting a non-active-household Sim onto another lot (e.g. Iliana to
+        # start: park) can trigger native Terrain+RouteAway, and at home an idle Sim the first calls did not find busy
+        # is never placed again above. Suite 20261206-123506 two-hud-server-away and two-lots-apart: the server's
+        # Jennifer ended idle 1.188 m off her home spot (idle check Ok, every client agreeing), the same 1.19 m as
+        # Gunther at the park in suite 7, and the reset failed; where the reset placed her again (two-late-join, 1.23 m
+        # off) she held the spot at 0.00 m, so nothing occupies it. Cancel and settle before selection/camera and
+        # reset_check run.
+        if spots:
+            # Re-check every spot after settling/re-placing: settling one Sim can give another placed Sim enough ticks
+            # to pick up an autonomous social interaction (suite three-park-meet RESET-FAILED on Iliana).
+            for _ in range(3):
+                post_busy = clear_placed(spots)
+                if not post_busy:
+                    break
+                for name in post_busy:
+                    settle(name)
+                if any((off_spot(act_fields(python("scripts/sim_act.py", name)[1]), spots[name]) or 0.0) > START_OFF_M
+                       for name in spots):
+                    place()
+
+        reselect_players()
         # Every game's camera on the household's spot. A game walks a Sim out of its camera's view at a steady full
         # speed from the first step (native: internal documentation), so a camera the last scenario
         # left elsewhere changed that game's walks: a --capture watch follows its Sim, and after sleep-bed's (Pablo, the
@@ -855,6 +1018,8 @@ def reset(start: dict | str | None = None, clients: list[str] | None = None, not
                 label = "server" if game == "server" else compare_client.name(game)
                 replies += camera({label: SERVER if game == "server" else game}, f"{x:.2f},{z:.2f}", level=level)
             log.append("camera: " + "; ".join(replies))
+    else:
+        reselect_players()
     return "\n".join(log)
 
 
@@ -948,6 +1113,42 @@ def tunable_values(endpoint: str) -> dict[str, str]:
     except subprocess.TimeoutExpired:
         return {}
     return {} if "error=" in text else dict(TUNABLE_ROW.findall(text))
+
+
+def retune_restarted(restarted: list[str]) -> list[str]:
+    """Set the run's --tune items again on the clients a rejoin step just restarted: the restarted game is back to the
+    code's defaults, and the rest of the scenario would otherwise score them (late-join-* under --tune). Returns the
+    problems, one per tunable that did not take."""
+    problems = []
+    for item in RUN_TUNES:
+        side, _, pair = item.partition(":") if ":" in item.split("=", 1)[0] else ("client", "", item)
+        name, _, value = pair.partition("=")
+        for endpoint in [e for e in (tune_endpoints(side) or []) if e in restarted]:
+            reply = tune(endpoint, name, value)
+            if f"{name}=" not in reply or "error" in reply.lower():
+                problems.append(f"retune {item} after the restart: {reply.splitlines()[-1] if reply else 'no reply'}")
+    return problems
+
+
+def retune_lost() -> list[str]:
+    """Set the run's --tune items again on every game that no longer has them after a scenario's reset: a player move
+    (ensure_player's rejoin) or a start file restarts a client, which comes back on the code's defaults, and the
+    scenario would then run without the tunables the run is labelled with (park-menu-parity, three-park-meet and
+    two-families-buy in 20261205-063145). One list read per tuned game. Returns a note per tunable set again."""
+    notes = []
+    values: dict[str, dict[str, str]] = {}
+    for item in RUN_TUNES:
+        side, _, pair = item.partition(":") if ":" in item.split("=", 1)[0] else ("client", "", item)
+        name, _, value = pair.partition("=")
+        for endpoint in tune_endpoints(side) or []:
+            if endpoint not in values:
+                values[endpoint] = tunable_values(endpoint)
+            if not values[endpoint] or same_value(values[endpoint].get(name), value):
+                continue
+            reply = tune(endpoint, name, value)
+            notes.append(f"{side_of(endpoint)}: {name} was {values[endpoint].get(name) or 'gone'}, set to {value}: "
+                         f"{reply.splitlines()[-1] if reply else 'no reply'}")
+    return notes
 
 
 def lost_tunes(restore: list[tuple[str, str, str, str]]) -> list[str]:
@@ -1375,7 +1576,8 @@ def note_replay(record: dict, before: dict | None) -> None:
     import replay_check
     after = replay_snapshot(True) or {}
     record["replay"] = {"before": before.get("counters"), "after": after.get("counters"),
-                        "change": replay_check.boundary_changes(before, after)}
+                        "change": replay_check.boundary_changes(before, after),
+                        "frames": replay_check.frame_changes(before, after)}
     if before.get("error") or after.get("error"):
         record["replay"]["error"] = before.get("error") or after.get("error")
     if after.get("doubles"):
@@ -1438,14 +1640,51 @@ def rose_failure(key: str, before: int | None, after: int | None) -> str | None:
     return None if after > before else f"{key} did not rise ({before} -> {after})"
 
 
+def held_failure(key: str, before: int | None, after: int | None) -> str | None:
+    """Why a held: check fails (the counter moved during the scenario), or None when it stayed. A cumulative counter
+    read as a from-boot total fails a suite whenever an earlier scenario legitimately moved it (sting-owner, suite 12:
+    client 2 read stingsPlayed:1 from Pablo's own sting_attraction in sleep-bed); held: reads the scenario's change."""
+    if before is None or after is None:
+        return f"no {key} counter {'before the steps' if before is None else 'after them'}"
+    return None if after == before else f"{key} moved ({before} -> {after})"
+
+
 def check_endpoint(side: str, endpoints: dict[str, str], watched: list[str]) -> str:
     """The bridge an assert: or rose: check reads: the server, the scenario's first watched client, or client1/client2."""
     return (SERVER if side == "server" else endpoints[watched[0]] if side == "client"
             else compare_client.resolve(side[len("client"):]))
 
 
+AGREE_S = 10.0  # agree:'s wait for the clients to show what the server has (the stream's lag)
+
+
+def reply_field(text: str, key: str) -> str | None:
+    """A probe reply's "key = value" (or key=value) field, None when the reply has none."""
+    found = re.search(rf"^\s*{re.escape(key)}\s*=\s*(.*?)\s*$", text, re.MULTILINE)
+    return found.group(1) if found else None
+
+
+def agree_check(command: str, key: str, games: dict[str, str], read: Callable[[str, str], str] | None = None,
+                limit: float = AGREE_S, pause: float = 1.0) -> tuple[str | None, dict[str, str | None]]:
+    """agree:<bridge command>:<field>: that field on every game (server first), read again each second until all agree
+    or limit runs out. Returns the failure (None when they agree) and the last values. The server is the truth: a
+    bystander the scenario never named may start a conversation with one of its Sims (conv-group-leave, run
+    20261206-011727: a park Sim chatted with Iliana 1 s after the scenario's own conversations ended, and a literal
+    'Iliana:none' failed a client that was right)."""
+    read = read or (lambda endpoint, cmd: python("scripts/bridgectl.py", "--endpoint", endpoint, *cmd.split())[1])
+    deadline = time.time() + limit
+    while True:
+        values = {game: reply_field(read(endpoint, command), key) for game, endpoint in games.items()}
+        server = next(iter(values.values()))
+        if server is not None and all(v == server for v in values.values()):
+            return None, values
+        if time.time() >= deadline:
+            return ("; ".join(f"{game} {key}={value}" for game, value in values.items()), values)
+        time.sleep(pause)
+
+
 def read_counter(check: str, endpoints: dict[str, str], watched: list[str]) -> tuple[int | None, str]:
-    """rose:<side>:<bridge command>:<counter>: the counter's value now and the reply it came from."""
+    """rose: or held:<side>:<bridge command>:<counter>: the counter's value now and the reply it came from."""
     side, _, rest = check.partition(":")[2].partition(":")
     command, _, key = rest.partition(":")
     _, text = python("scripts/bridgectl.py", "--endpoint", check_endpoint(side, endpoints, watched), *command.split())
@@ -1475,18 +1714,34 @@ def household_diffs(readings: dict[str, dict], names: list[str], pairs: list[str
     return diffs
 
 
-def households_check(rest: str, endpoints: dict[str, str], watched: list[str]) -> tuple[list[str], str]:
+HOUSEHOLDS_SETTLE_S = 15.0  # households:'s wait for a value the server just changed: one details publish and its apply
+
+
+def households_check(rest: str, endpoints: dict[str, str], watched: list[str],
+                     limit: float = HOUSEHOLDS_SETTLE_S, pause: float = 1.0) -> tuple[list[str], str]:
     """households:<household ...> [--pair A+B ...]: the named households (funds, members) and pairs (relationship) read
     on the server and each watched client (scripts/household_read.py); the differences from the server, and the
-    readings as text."""
+    readings as text.
+
+    Read again each second until they agree or limit runs out, as agree: does. Funds reach a client in the claimed
+    Sims' details, which the server probes every few seconds (AuthoritativeSession.SimDetailsProbeInterval): a check
+    that reads once right after the server's funds changed fails clients that are a publish behind
+    (two-families-late-join, run 20261206-021809: the server's Langerak 5083 -> 5209 at about 16:07:15Z, the check
+    then, the publish at 16:07:21 and client 1's apply at 16:07:24). A client that stays different fails as before."""
     import household_read
     args = _split(rest)
     pairs = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--pair"]
     names = [a for i, a in enumerate(args) if a != "--pair" and (i == 0 or args[i - 1] != "--pair")]
     games = {"server": SERVER} | {f"client {c}": endpoints[c] for c in watched}
-    readings = {game: household_read.read(endpoint, names, None, pairs) for game, endpoint in games.items()}
+    deadline = time.time() + limit
+    while True:
+        readings = {game: household_read.read(endpoint, names, None, pairs) for game, endpoint in games.items()}
+        diffs = household_diffs(readings, names, pairs)
+        if not diffs or time.time() >= deadline:
+            break
+        time.sleep(pause)
     text = "\n".join(line for game, reading in readings.items() for line in household_read.summary(game, reading))
-    return household_diffs(readings, names, pairs), text
+    return diffs, text
 
 
 def sampled(run: Callable[..., dict], *args) -> dict:
@@ -1522,8 +1777,14 @@ def watched(run: Callable[..., dict], *args) -> dict:
         return run(*args)
     import run_watchdog
 
+    spec = args[0] if args and isinstance(args[0], dict) else {}
+    card55_mode = is_card55_scenario(spec)
+
+    def scrub(text: str) -> str:
+        return sanitize_card55_text(text) if card55_mode else text
+
     def fire(found: str) -> None:
-        print(f"   watchdog: {found}; stopping the scenario's steps", flush=True)
+        print(f"   watchdog: {scrub(found)}; stopping the scenario's steps", flush=True)
         stop_children()
 
     dog = run_watchdog.Watchdog(run_watchdog.stack_games(SERVER, [CLIENT] + EXTRA_CLIENTS), on_fire=fire)
@@ -1535,12 +1796,13 @@ def watched(run: Callable[..., dict], *args) -> dict:
         dog.stop()
         WATCH = None
     if dog.errors:
-        print(f"   watchdog: {len(dog.errors)} check(s) raised (the watch went on): {dog.errors[0]}", flush=True)
+        print(f"   watchdog: {len(dog.errors)} check(s) raised (the watch went on): {scrub(str(dog.errors[0]))}", flush=True)
     if dog.found:
         ledger_record()
         crash = newest_crash()
-        mark_crashed(record, "watchdog: " + dog.found + (f" (crash report {crash}: {crash_name(crash)}; {ledger_line(crash)})"
-                                                         if crash else ""), over="cut short")
+        problem = "watchdog: " + dog.found + (f" (crash report {crash}: {crash_name(crash)}; {ledger_line(crash)})"
+                                              if crash else "")
+        mark_crashed(record, scrub(problem), over="cut short")
     return record
 
 
@@ -1586,39 +1848,353 @@ def is_card55_scenario(spec: dict) -> bool:
     return False
 
 
+_DIGITS_RE = r"\d+(?:_\d+)*"
+_NONFINITE_RE = r"(?<![A-Za-z0-9_])[+-]?(?i:nan|inf(?:inity)?)(?![A-Za-z0-9_])"
+_FINITE_FLOAT_RE = (
+    rf"[+-]?(?:{_DIGITS_RE}(?:\.(?:{_DIGITS_RE})?)?|\.{_DIGITS_RE})"
+    rf"(?:[eE][+-]?{_DIGITS_RE})?"
+)
+_FLOAT_RE = rf"(?:{_FINITE_FLOAT_RE}|{_NONFINITE_RE})"
+_FLOAT_LIST_RE = rf"{_FLOAT_RE}(?:\s*,\s*{_FLOAT_RE})+"
+_FLOAT_TUPLE_VAL_RE = rf"(?:\[\s*{_FLOAT_LIST_RE}\s*\]|\(\s*{_FLOAT_LIST_RE}\s*\)|{_FLOAT_LIST_RE})"
+_QUOTED_OR_RAW_FLOAT_TUPLE_RE = (
+    rf"(?:\"[^\S\r\n]*{_FLOAT_TUPLE_VAL_RE}[^\S\r\n]*\""
+    rf"|'[^\S\r\n]*{_FLOAT_TUPLE_VAL_RE}[^\S\r\n]*'"
+    rf"|{_FLOAT_TUPLE_VAL_RE})"
+)
+
 _COORD_AT_RE = re.compile(
-    r"\b(?P<key>at|to|from|pos|posmm|goal|target|dest|spot)=\s*[\[(]?-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)+[\])]?"
+    rf"\b(?P<key>at|to|from|pos|posmm|goal|target|dest|spot|placed|moved|focused)=\s*{_QUOTED_OR_RAW_FLOAT_TUPLE_RE}"
+)
+_COORD_CAMERA_RE = re.compile(
+    rf"\b(?P<prefix>camera:[^:\s]+:)"
+    rf"(?:[^\S\r\n]*{_FLOAT_RE}\s*,\s*{_FLOAT_RE}(?:\s*,\s*{_FLOAT_RE})*(?:[^\S\r\n]+(?=:))?"
+    rf"|[^:\s]*,[^:\s]*)"
 )
 _COORD_POS_RE = re.compile(
-    r"\b(?P<kind>pos|posmm|facing)\|[^|\r\n]+\|-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)+"
+    rf"\b(?P<kind>pos|posmm|facing)\\?\|[^|\r\n]+\\?\|{_FLOAT_LIST_RE}"
 )
 _COORD_VP_RT_RE = re.compile(r"\bVp\|rt\|[^\r\n]+")
-_COORD_TUPLE_RE = re.compile(
-    r"(?:\[\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)*\s*\]"
-    r"|\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)*\s*\)"
-    r"|(?<![A-Za-z0-9_.-])(?:-?\d+\.\d+\s*,\s*-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)*"
-    r"|-?\d+\s*,\s*-?\d+\.\d+(?:\s*,\s*-?\d+(?:\.\d+)?)*"
-    r"|-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)*)(?![A-Za-z0-9_.-]))"
+_NON_INT_FLOAT_RE = (
+    rf"(?:[+-]?(?:{_DIGITS_RE}\.(?:{_DIGITS_RE})?|\.{_DIGITS_RE})(?:[eE][+-]?{_DIGITS_RE})?"
+    rf"|[+-]?{_DIGITS_RE}[eE][+-]?{_DIGITS_RE}"
+    rf"|{_NONFINITE_RE})"
 )
+_COORD_TUPLE_RE = re.compile(
+    rf"(?:\[\s*{_FLOAT_LIST_RE}\s*\]"
+    rf"|\(\s*{_FLOAT_LIST_RE}\s*\)"
+    rf"|(?<![A-Za-z0-9_.-])(?:(?:{_NON_INT_FLOAT_RE})\s*,\s*{_FLOAT_RE}(?:\s*,\s*{_FLOAT_RE})*"
+    rf"|{_FLOAT_RE}\s*,\s*(?:{_NON_INT_FLOAT_RE})(?:\s*,\s*{_FLOAT_RE})*"
+    rf"|{_FLOAT_RE}\s*,\s*{_FLOAT_RE}\s*,\s*{_FLOAT_RE}(?:\s*,\s*{_FLOAT_RE})*)(?![A-Za-z0-9_.-]))"
+)
+
+# Token-based option table matching scripts/sim_act.py's ArgumentParser (allow_abbrev=True by default).
+# Arity: "0" (flag/help), "1" (required value), "?" (optional value like --hold).
+_COORD_NUM_RE = re.compile(rf"^{_FLOAT_RE}[,;]?$")
+_SIM_ACT_COORD_OPTIONS: frozenset[str] = frozenset({
+    "--move",
+    "--place",
+    "--place-all",
+})
+_EXTRA_COORD_OPTIONS: frozenset[str] = frozenset({
+    "--at",
+    "--pos",
+    "--to",
+    "--from",
+    "--goal",
+    "--target",
+    "--dest",
+    "--spot",
+})
+_SIM_ACT_OPTION_ARITY: dict[str, str] = {
+    "--help": "0",
+    "--name": "1",
+    "--clear": "0",
+    "--hold": "?",
+    "--release": "1",
+    "--needs": "1",
+    "--move": "1",
+    "--fire": "1",
+    "--booths": "1",
+    "--repair": "1",
+    "--place-all": "1",
+    "--place-proof": "1",
+    "--place": "1",
+    "--own-machines": "0",
+    "--stand": "0",
+    "--list": "0",
+    "--wait": "1",
+    "--endpoint": "1",
+}
+
+
+def _resolve_act_option(opt: str) -> tuple[bool, str, bool]:
+    """Resolve a long/short option token for sim_act.py using argparse prefix-abbreviation rules.
+
+    Returns (is_known, arity, is_coord). Ambiguous abbreviations matching coordinate options fail closed.
+    """
+    if opt == "-h":
+        return True, "0", False
+    if not opt.startswith("--") or opt == "--":
+        return False, "0", False
+    if opt in _SIM_ACT_OPTION_ARITY:
+        return True, _SIM_ACT_OPTION_ARITY[opt], opt in _SIM_ACT_COORD_OPTIONS
+    if opt in _EXTRA_COORD_OPTIONS:
+        return True, "1", True
+    sim_matches = [name for name in _SIM_ACT_OPTION_ARITY if name.startswith(opt)]
+    if len(sim_matches) == 1:
+        resolved = sim_matches[0]
+        return True, _SIM_ACT_OPTION_ARITY[resolved], resolved in _SIM_ACT_COORD_OPTIONS
+    if len(sim_matches) > 1:
+        has_coord = any(name in _SIM_ACT_COORD_OPTIONS for name in sim_matches)
+        return True, "1" if has_coord else "0", has_coord
+    extra_matches = [name for name in _EXTRA_COORD_OPTIONS if name.startswith(opt)]
+    if extra_matches:
+        return True, "1", True
+    return False, "0", False
+
+
+def _is_act_option_token(tok: str) -> bool:
+    if tok == "--" or tok == "-h":
+        return True
+    opt = tok.partition("=")[0]
+    is_known, _, _ = _resolve_act_option(opt)
+    return is_known
+
+
+def _format_kept_act_token(tok: str) -> str:
+    cleaned = _sanitize_card55_plain_text(tok)
+    if cleaned == "":
+        return '""'
+    if any(ch.isspace() or ch in "\"'\\" for ch in cleaned):
+        return shlex.quote(cleaned)
+    return cleaned
+
+
+def _consume_coord_span(tokens: list[str], start: int, initial_raw: str) -> int:
+    """Return index past any split coordinate continuation tokens following initial_raw."""
+    prev_raw = initial_raw
+    j = start
+    while j < len(tokens):
+        nxt = tokens[j]
+        if _is_act_option_token(nxt):
+            break
+        if prev_raw.rstrip().endswith((",", ";")) or nxt.startswith((",", ";")) or _COORD_NUM_RE.fullmatch(nxt):
+            prev_raw = nxt
+            j += 1
+            continue
+        break
+    return j
+
+
+def _sanitize_act_args(args_text: str) -> str:
+    """Token-based Card 55 redaction for act: and assert:act: argument strings.
+
+    Uses _split() and argparse-aligned option resolution; fails closed if _split() raises ValueError.
+    """
+    try:
+        tokens = _split(args_text)
+    except ValueError:
+        return "<args-redacted>"
+    out: list[str] = []
+    after_double_dash = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if after_double_dash:
+            out.append(_format_kept_act_token(tok))
+            i += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            out.append("--")
+            i += 1
+            continue
+        if "=" in tok and tok.startswith("--"):
+            opt, _, val = tok.partition("=")
+            _, _, is_coord = _resolve_act_option(opt)
+            if is_coord:
+                out.append(f"{opt}=<coords-redacted>")
+                i = _consume_coord_span(tokens, i + 1, val)
+            else:
+                out.append(_format_kept_act_token(tok))
+                i += 1
+            continue
+        is_known, arity, is_coord = _resolve_act_option(tok)
+        if is_coord:
+            out.append(tok)
+            if i + 1 < len(tokens) and not _is_act_option_token(tokens[i + 1]):
+                out.append("<coords-redacted>")
+                i = _consume_coord_span(tokens, i + 2, tokens[i + 1])
+            else:
+                i += 1
+            continue
+        if is_known and arity == "1":
+            out.append(tok)
+            if i + 1 < len(tokens) and not _is_act_option_token(tokens[i + 1]):
+                out.append(_format_kept_act_token(tokens[i + 1]))
+                i += 2
+            else:
+                i += 1
+            continue
+        if is_known and arity == "?":
+            out.append(tok)
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+                out.append(_format_kept_act_token(tokens[i + 1]))
+                i += 2
+            else:
+                i += 1
+            continue
+        out.append(_format_kept_act_token(tok))
+        i += 1
+    return " ".join(out)
+
+
+def _sanitize_camera_rest(rest: str) -> str:
+    """Grammar-aligned Card 55 redaction for camera:<sides>:<target>[:<distance>].
+
+    Matches camera()'s coordinate-vs-Sim split (',' in target) and redacts the entire coordinate target slot.
+    """
+    sides, sep1, where = rest.partition(":")
+    if not sep1:
+        return _sanitize_card55_plain_text(rest)
+    target, sep2, distance = where.partition(":")
+    clean_sides = _sanitize_card55_plain_text(sides)
+    clean_target = "<coords-redacted>" if "," in target else _sanitize_card55_plain_text(target)
+    if sep2:
+        return f"{clean_sides}:{clean_target}:{_sanitize_card55_plain_text(distance)}"
+    return f"{clean_sides}:{clean_target}"
+
+
+def _sanitize_card55_plain_text(text: str) -> str:
+    out = _COORD_AT_RE.sub(lambda m: f"{m.group('key')}=<redacted>", text)
+    out = _COORD_CAMERA_RE.sub(lambda m: f"{m.group('prefix')}<coords-redacted>", out)
+    out = _COORD_POS_RE.sub("pos|<redacted>", out)
+    out = _COORD_VP_RT_RE.sub("Vp|rt|<redacted>", out)
+    s = out.strip()
+    if re.match(r"^[!~=k]?\s*(?:pos|posmm|facing)(?:\s|$)", s):
+        field = re.sub(r"^[!~=k]?\s*", "", s).split()[0]
+        mark = s[0] + " " if s and s[0] in "!~=k" else "  "
+        return f" {mark}{field:<26} <redacted>"
+    return _COORD_TUPLE_RE.sub("<coords-redacted>", out)
+
+
+def _sanitize_card55_line(line: str) -> str:
+    if line.startswith("act:"):
+        return "act:" + _sanitize_act_args(line[4:])
+    if line.startswith("camera:"):
+        return "camera:" + _sanitize_camera_rest(line[7:])
+    if line.startswith("assert:act:"):
+        command, sep, pattern = line[11:].partition(":")
+        clean_cmd = _sanitize_act_args(command)
+        if sep:
+            return f"assert:act:{clean_cmd}:{_sanitize_card55_plain_text(pattern)}"
+        return f"assert:act:{clean_cmd}"
+    if line.startswith("## step act:"):
+        return "## step act:" + _sanitize_act_args(line[12:])
+    if line.startswith("## step camera:"):
+        return "## step camera:" + _sanitize_camera_rest(line[15:])
+    if line.startswith("## after assert:act:"):
+        command, sep, pattern = line[20:].partition(":")
+        clean_cmd = _sanitize_act_args(command)
+        if sep:
+            return f"## after assert:act:{clean_cmd}:{_sanitize_card55_plain_text(pattern)}"
+        return f"## after assert:act:{clean_cmd}"
+    if line.startswith("assert act ") and ": no /" in line:
+        command, _, rest = line[11:].partition(": no /")
+        return f"assert act {_sanitize_act_args(command)}: no /{_sanitize_card55_plain_text(rest)}"
+    return _sanitize_card55_plain_text(line)
+
+
+def _sanitize_freeform_act_flags(text: str) -> str:
+    """Redact shell option/value spans without reformatting unrelated diagnostics.
+
+    Scan once, then decode each shell word with the execution tokenizer. Unbalanced
+    diagnostic quotes (including prose apostrophes) fail closed when options occur;
+    guessing where a command ends would expose its arguments. No suffix retries.
+    """
+    if "--" not in text:
+        return text
+    words: list[tuple[str, int, int]] = []
+    start = 0
+    i = 0
+    while i < len(text):
+        if text[i].isspace():
+            i += 1
+            continue
+        start = i
+        quote = ""
+        while i < len(text):
+            ch = text[i]
+            if ch == "\\" and quote != "'":
+                i += 2
+                continue
+            if ch in "\"'":
+                if not quote:
+                    quote = ch
+                elif quote == ch:
+                    quote = ""
+            if not quote and ch.isspace():
+                break
+            i += 1
+        if quote or i > len(text):
+            return "<args-redacted>"
+        try:
+            decoded = _split(text[start:i])
+        except ValueError:
+            return "<args-redacted>"
+        if len(decoded) != 1:
+            return "<args-redacted>"
+        words.append((decoded[0], start, i))
+    word_strs = [w[0] for w in words]
+    edits: list[tuple[int, int, str]] = []
+    i = 0
+    while i < len(words):
+        word, start, end = words[i]
+        if word == "--":
+            break
+        opt, eq, val = word.partition("=")
+        # Diagnostics sometimes quote a shell-escaped option verbatim. Be more
+        # conservative than execution for that spelling, never less conservative.
+        opt = opt.replace("\\", "")
+        _, _, coord = _resolve_act_option(opt)
+        if coord:
+            if eq:
+                next_i = _consume_coord_span(word_strs, i + 1, val)
+                span_end = words[next_i - 1][2] if next_i > i + 1 else end
+                edits.append((start, span_end, opt + "=<coords-redacted>"))
+                i = next_i
+                continue
+            if i + 1 < len(words) and not _is_act_option_token(words[i + 1][0]):
+                next_i = _consume_coord_span(word_strs, i + 2, words[i + 1][0])
+                edits.append((start, end, opt))
+                edits.append((words[i + 1][1], words[next_i - 1][2], "<coords-redacted>"))
+                i = next_i
+                continue
+        i += 1
+    out: list[str] = []
+    last = 0
+    for start, end, replacement in edits:
+        out.extend((text[last:start], replacement))
+        last = end
+    out.append(text[last:])
+    return "".join(out)
 
 
 def sanitize_card55_text(text: str) -> str:
-    """Redact any coordinate-bearing tokens (at=..., pos|..., posmm|..., Vp|rt|..., float/int coordinate tuples) from Card 55 logs."""
+    """Sanitize complete shell command spans before considering display lines."""
     if not isinstance(text, str) or not text:
         return ""
-    out = _COORD_AT_RE.sub(lambda m: f"{m.group('key')}=<redacted>", text)
-    out = _COORD_POS_RE.sub("pos|<redacted>", out)
-    out = _COORD_VP_RT_RE.sub("Vp|rt|<redacted>", out)
-    clean_lines = []
-    for line in out.splitlines():
-        s = line.strip()
-        if re.match(r"^[!~=k]?\s*(?:pos|posmm|facing)\b", s):
-            field = re.sub(r"^[!~=k]?\s*", "", s).split()[0]
-            mark = s[0] + " " if s and s[0] in "!~=k" else "  "
-            clean_lines.append(f" {mark}{field:<26} <redacted>")
-        else:
-            clean_lines.append(_COORD_TUPLE_RE.sub("<coords-redacted>", line))
-    return "\n".join(clean_lines)
+    # Bound work in the legacy numeric diagnostic patterns too: ambiguous huge
+    # diagnostics are not useful enough to justify retaining any raw payload.
+    if len(text) > 16000:
+        return "<args-redacted>"
+    prefixes = ("act:", "camera:", "assert:act:", "## step act:",
+                "## step camera:", "## after assert:act:", "assert act ")
+    if text.startswith(prefixes):
+        return _sanitize_card55_line(text)
+    text = _sanitize_freeform_act_flags(text)
+    return "\n".join(_sanitize_card55_line(line) for line in text.splitlines())
 
 
 def _parse_selector(value: str, expected_hash: str | None = None) -> tuple[str, int]:
@@ -2295,6 +2871,31 @@ def late_blocked(record: dict, blocked_late: bool) -> bool:
                                for f in record["failures"])
 
 
+def capture_reset_route_tasks(stalls: dict, folder: Path, out: Path) -> list[dict]:
+    """Read each affected native scheduler once, before the next scenario can restart the client."""
+    import presentation_status
+
+    captures = []
+    for index, (endpoint, actors) in enumerate(stalls.items(), 1):
+        capture = {"client": client_key(endpoint), "endpoint": endpoint, "actors": actors}
+        captures.append(capture)
+        path = folder / f"reset-route-tasks-{index}.json"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if path.exists():
+                raise FileExistsError(f"receipt already exists: {path.name}")
+            probe = presentation_status.prepare(route_task_portals=True)
+            native = presentation_status.capture(endpoint, probe, timeout=20, route_task_portals=True)
+            with path.open("x", encoding="utf-8") as stream:
+                json.dump(native, stream, indent=2)
+            capture["receipt"] = path.relative_to(out).as_posix()
+            if native["verdict"] != "COMPLETE":
+                capture["error"] = (native.get("error") or native["verdict"])[:400]
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            capture["error"] = str(exc)
+    return captures
+
+
 def run_scenario(spec: dict, out: Path) -> dict:
     if spec.get("soak"):
         return soak_scenario(spec)
@@ -2320,6 +2921,7 @@ def run_scenario(spec: dict, out: Path) -> dict:
         clock[0] = now
 
     card55_mode = is_card55_scenario(spec)
+    folder = out / (f"{name}-sample{spec['sample']}" if spec.get("sample", 1) > 1 else name)
 
     def scrub(text: str) -> str:
         return sanitize_card55_text(text) if card55_mode else text
@@ -2340,12 +2942,32 @@ def run_scenario(spec: dict, out: Path) -> dict:
             record.update(verdict="RESET-FAILED", met=False,
                           failures=[f"reset: player {player} not on {sim}: {scrub(reason)[:160]}"])
             return record
+    watch = None if card55_mode else spec.get("watch")
+    targets = ({n: s for n, s in start_spots(spec.get("start"), household).items()
+                if n in watch.get("sims", household)} if watch else {})
+    start_proof = {"targets": targets}
     reset_log = reset(spec.get("start"), list(endpoints.values()), note=record, household=household,
-                      player2=spec_players(spec))
+                      player2=spec_players(spec), players=players, start_proof=start_proof if targets else None)
     if card55_mode and record.get("start"):
         record["start"] = [scrub(s) for s in record["start"]]
     record["log"].append("## reset\n" + scrub(reset_log))
+    if not asks_for_pause(spec):
+        post_paused = resume_paused(spec, list(endpoints.values()))
+        if post_paused:
+            note = scrub(post_paused)
+            record["paused"] = f"{record['paused']}; {note}" if record.get("paused") else note
+            record["log"].append("## speed (post-reset)\n" + note)
+    retuned = retune_lost()
+    if retuned:
+        record["log"].append("## retune after the reset\n" + scrub("\n".join(retuned)))
     problems, gate = reset_check(household, players, list(endpoints.values()))
+    attachment_stalls = {}
+    if targets and not problems:
+        start_problems, observations = reset_start.wait_for_start(
+            targets, start_proof.get("placements", {}), [SERVER, *endpoints.values()],
+            probe_reply=checked_probe_reply, limit=SETTLE_S, attachment_stalls=attachment_stalls)
+        problems.extend(start_problems)
+        gate.extend(observations)
     record["log"].append("## reset check\n" + scrub("\n".join(gate)))
     if uses_notices(spec):
         _, text = quick_step("notices:mark")  # notice:/nonotice: read only what this scenario showed
@@ -2354,6 +2976,8 @@ def run_scenario(spec: dict, out: Path) -> dict:
     if problems:
         # the reset's own failure, and nothing about the code under test: the scenario never started
         record.update(verdict="RESET-FAILED", met=False, failures=[scrub(p) for p in problems])
+        if attachment_stalls:
+            record["resetRouteTasks"] = capture_reset_route_tasks(attachment_stalls, folder, out)
         return record
     replay_before = replay_snapshot(False)  # after the reset: its repairs are not the scenario's
     if replay_before and ("error" in replay_before or any(
@@ -2366,8 +2990,9 @@ def run_scenario(spec: dict, out: Path) -> dict:
             record["timings"]["total"] = record["timings"]["reset"]
             mark_crashed(record, problem, over="cut short")
             return record
-    # rose: excludes reset and premise effects; a successful premise refreshes this baseline after its fault injection.
-    rose_before = {c: read_counter(c, endpoints, watched)[0] for c in spec.get("after", []) if c.startswith("rose:")}
+    # rose: captures pre-premise baseline before steps run; invalidate-only premise keeps it, while probe-internal repair refreshes it.
+    rose_before = {c: read_counter(c, endpoints, watched)[0] for c in spec.get("after", [])
+                   if c.startswith("rose:") or c.startswith("held:")}
 
     def watch_args(client: str, during: bool) -> list[str]:
         args = ["scripts/motion_watch.py", *watch.get("sims", household), "--seconds", str(watch.get("seconds", 20))]
@@ -2386,7 +3011,6 @@ def run_scenario(spec: dict, out: Path) -> dict:
         if stop_file.exists():
             stop_file.unlink()
 
-    watch = None if card55_mode else spec.get("watch")
     card55_scope = spec.get("_card55_scope")
     offline_state = spec.get("_offline_state")
     watch_results: dict[str, dict] = {c: {} for c in watched}
@@ -2413,38 +3037,53 @@ def run_scenario(spec: dict, out: Path) -> dict:
     variables: dict[str, str] = {}
     for step in spec.get("steps", []):
         if WATCH is not None and WATCH.found:
-            blocked = f"step {step} not run: watchdog: {WATCH.found}"  # watched() marks it CRASHED
+            blocked = f"step {scrub(step)} not run: watchdog: {scrub(WATCH.found)}"  # watched() marks it CRASHED
             break
         if watch and watch_from and not watchers and step.startswith(watch_from):
             start_watch()
         step = rejoin_step(expand(step, variables))
+        step_label = scrub(step)
         kind, _, rest = step.partition(":")
         if kind in RUST_ONLY_KINDS:
             outcome = rust_step_result(kind, rest, scope=card55_scope)
-            record["log"].append(f"## step {step}\n{outcome['verdict']}: {outcome['reason']}")
+            record["log"].append(f"## step {step_label}\n{outcome['verdict']}: {scrub(outcome['reason'])}")
             if outcome["verdict"] == "BLOCKED":
-                blocked = f"step {step}: {outcome['reason']}"
+                blocked = f"step {step_label}: {scrub(outcome['reason'])}"
                 break
             if outcome["verdict"] == "FAIL":
-                record["failures"].append(f"step {step}: {outcome['reason']}")
+                record["failures"].append(f"step {step_label}: {scrub(outcome['reason'])}")
                 break
         elif kind in OFFLINE_STEP_ADAPTERS:
             outcome = OFFLINE_STEP_ADAPTERS[kind](rest, offline_state)
-            record["log"].append(f"## step {step}\n{outcome['verdict']}: {outcome['reason']}")
+            record["log"].append(f"## step {step_label}\n{outcome['verdict']}: {scrub(outcome['reason'])}")
             if outcome["verdict"] == "BLOCKED":
-                blocked = f"step {step}: {outcome['reason']}"
+                blocked = f"step {step_label}: {scrub(outcome['reason'])}"
                 break
             if outcome["verdict"] == "FAIL":
-                record["failures"].append(f"step {step}: {outcome['reason']}")
+                record["failures"].append(f"step {step_label}: {scrub(outcome['reason'])}")
                 break
         elif kind == "act":
-            code, text = python("scripts/sim_act.py", *_split(rest))
-            record["log"].append(f"## step {step}\n{scrub(text.strip())}")
+            try:
+                act_args = _split(rest)
+            except ValueError as exc:
+                record["log"].append(f"## step {step_label}\n{scrub(str(exc))}")
+                blocked = f"step {step_label}: {scrub(str(exc))[:160]}"
+                break
+            code, text = python("scripts/sim_act.py", *act_args)
+            record["log"].append(f"## step {step_label}\n{scrub(text.strip())}")
             if code != 0:
                 # The game would not run the pick (its test, or it dropped out when its turn came): a precondition of
                 # this scenario, not a presentation result. The rest is skipped.
                 why = next((ln.strip() for ln in text.splitlines() if "candidates:" in ln or "NOT running" in ln or "err" in ln), f"exit {code}")
-                blocked = f"step {step}: {scrub(why)[:160]}"
+                blocked = f"step {step_label}: {scrub(why)[:160]}"
+                break
+        elif kind == "idle":
+            # idle:<Sim>[,<Sim>...][:<seconds>]: the Sims' interactions are over before what follows (the compare).
+            # Still busy at the deadline: BLOCKED, since the checks after it would read a Sim mid-interaction.
+            text, late = idle_step(rest)
+            record["log"].append(f"## step {step_label}\n{scrub(text)}")
+            if late:
+                blocked = f"step {step_label}: {scrub(late)[:200]}"
                 break
         elif kind == "camera":
             # camera:<games>:<Sim or x,z>[:<distance>]: point those games' cameras (server, 1, 2, or all) there. A Sim
@@ -2453,38 +3092,48 @@ def run_scenario(spec: dict, out: Path) -> dict:
             sides, _, where = rest.partition(":")
             target, _, distance = where.partition(":")
             lines = camera(camera_games(sides, endpoints), target, float(distance) if distance else 1.0)
-            record["log"].append(f"## step {step}\n" + scrub("\n".join(lines)))
+            record["log"].append(f"## step {step_label}\n" + scrub("\n".join(lines)))
             failed = [line for line in lines if "focused" not in line]
             if failed:
-                blocked = f"step {step}: {scrub(failed[0])[:160]}"
+                blocked = f"step {step_label}: {scrub(failed[0])[:160]}"
+                break
+        elif kind == "paired-pick":
+            import client_pick
+            target_type, interaction, near = rest.split(":")
+            code, text = client_pick.pick_pair(list(endpoints.values()), target_type, interaction, near, probe_reply)
+            record["log"].append(f"## step {step_label}\n{scrub(text)}")
+            if code:
+                blocked = f"step {step_label}: {scrub(text.splitlines()[-1])}"
                 break
         elif kind == "cpick":
             # A player's pick, made the way a click makes it. A probe that finds no target or no matching interaction
             # is a precondition, like an act: the game refused nothing yet. Whether the server ran it is a later step.
             client, _, args = rest.partition(":")
             code, text = python("scripts/client_pick.py", "--client", client, *_split(args))
-            record["log"].append(f"## step {step}\n{scrub(text.strip())}")
+            record["log"].append(f"## step {step_label}\n{scrub(text.strip())}")
             if code != 0:
-                blocked = f"step {step}: {scrub(text.strip().splitlines()[-1])[:160] if text.strip() else f'exit {code}'}"
+                blocked = f"step {step_label}: {scrub(text.strip().splitlines()[-1])[:160] if text.strip() else f'exit {code}'}"
                 break
         elif kind == "households":
             # households:<household ...> [--pair A+B] as a step: the games agree before what the scenario changes
             # (two-families-buy reads both families' funds before the charge), as the after check reads them after it
             diffs, text = households_check(rest, endpoints, watched)
-            record["log"].append(f"## step {step}\n{scrub(text)}" + ("\n" + scrub("\n".join(diffs)) if diffs else ""))
+            record["log"].append(f"## step {step_label}\n{scrub(text)}" + ("\n" + scrub("\n".join(diffs)) if diffs else ""))
             if diffs:
-                record["failures"].append(f"step {step}: " + scrub("; ".join(diffs))[:200])
+                record["failures"].append(f"step {step_label}: " + scrub("; ".join(diffs))[:200])
         else:
             restarts = rejoined(step) if WATCH is not None else []
             with WATCH.hold(*restarts) if restarts else contextlib.nullcontext():
                 code, text = quick_step(step)
+            if code == 0 and RUN_TUNES and kind == "rejoin":
+                record["failures"].extend(retune_restarted(rejoined(step)))
             variables.update(step_vars(text))
-            record["log"].append(f"## step {step}\n{scrub(_tail(text))}")
+            record["log"].append(f"## step {step_label}\n{scrub(_tail(text))}")
             if code != 0:
                 why = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip()), "")
                 # a player step's own reason (hud:, notice:, until:) says what was not seen; others keep the exit code
-                failure = f"step {step}: " + (scrub(why)[:200] if kind in ("hud", "notice", "nonotice", "menudiff", "objectdiff", "until", "premise") and why
-                                              else f"exit {code}")
+                failure = f"step {step_label}: " + (scrub(why)[:200] if kind in ("hud", "notice", "nonotice", "menudiff", "objectdiff", "until", "premise") and why
+                                                    else f"exit {code}")
                 if kind in ("until", "premise"):
                     # The server never got there, so the later steps test nothing: BLOCKED at this step (P, 2026-10-21:
                     # the failed until steps were logged, and the run went on to fail or block at a later one).
@@ -2493,12 +3142,24 @@ def run_scenario(spec: dict, out: Path) -> dict:
                 record["failures"].append(failure)
                 if kind == "hud":
                     # the scenario's own assert failed: FAIL at this step; the watch and the after checks still run
-                    record["log"].append(f"## steps stopped at {step}: the rest were not run")
+                    record["log"].append(f"## steps stopped at {step_label}: the rest were not run")
                     break
             elif kind == "premise":
-                rose_before = {check: read_counter(check, endpoints, watched)[0] for check in rose_before}
-                record["log"].append("## counter baseline after premise\n"
-                                     + "\n".join(f"{check}: {value}" for check, value in rose_before.items()))
+                post_premise = {check: read_counter(check, endpoints, watched)[0] for check in rose_before}
+                if counter_value(text, "idleRepairStreamDelta") == -1 and counter_value(text, "postureValid") == 0:
+                    record["log"].append(
+                        "## counter baseline before/after premise\n"
+                        + "\n".join(
+                            f"{scrub(check)}: pre={rose_before[check]} post={post_premise[check]}"
+                            for check in rose_before
+                        )
+                    )
+                else:
+                    rose_before = post_premise
+                    record["log"].append(
+                        "## counter baseline after premise\n"
+                        + "\n".join(f"{scrub(check)}: {value}" for check, value in rose_before.items())
+                    )
 
     lap("steps")
     for stop_file in stop_files.values() if watchers else ():
@@ -2531,12 +3192,12 @@ def run_scenario(spec: dict, out: Path) -> dict:
         motions = {}
         for client in watched:
             text = watch_results[client].get("out", "")
-            record["log"].append(f"## watch{' ' + compare_client.name(endpoints[client]) if multi else ''}\n{text.strip()}")
+            record["log"].append(f"## watch{' ' + compare_client.name(endpoints[client]) if multi else ''}\n{scrub(text.strip())}")
             record["images"] += images_in(text)
             motions[client] = motion_dir(text)
             failure = motion_failure(watch_results[client].get("code", 1), text)
             if failure:
-                record["failures"].append(tag(client) + failure)
+                record["failures"].append(tag(client) + scrub(failure))
         record["motion"] = motions[watched[0]]
         record["states"] = motion_states(record["motion"])
         if multi:
@@ -2550,18 +3211,19 @@ def run_scenario(spec: dict, out: Path) -> dict:
     blocked_late = False
     for check in ordered:
         check = expand(check, variables)
+        check_label = scrub(check)
         kind, _, rest = check.partition(":")
         if kind in RUST_ONLY_KINDS:
             outcome = rust_step_result(kind, rest, scope=card55_scope)
-            record["log"].append(f"## after {check}\n{outcome['verdict']}: {outcome['reason']}")
+            record["log"].append(f"## after {check_label}\n{outcome['verdict']}: {scrub(outcome['reason'])}")
             if outcome["verdict"] != "PASS":
-                record["failures"].append(f"rust-evidence: {outcome['verdict']} {outcome['reason']}")
+                record["failures"].append(f"rust-evidence: {outcome['verdict']} {scrub(outcome['reason'])}")
                 blocked_late = blocked_late or outcome["verdict"] == "BLOCKED"
         elif kind == "sims":
             for client in watched:  # a two-client scenario compares the server with each client
                 code, text = python("scripts/sim_compare.py", *_split(rest), *(["--client", client] if multi else []))
                 clean_text = scrub(text.strip())
-                record["log"].append(f"## after {check}{' (client ' + client + ')' if multi else ''}\n{clean_text}")
+                record["log"].append(f"## after {check_label}{' (client ' + client + ')' if multi else ''}\n{clean_text}")
                 if code == 3:
                     bad = [ln.strip() for ln in clean_text.splitlines() if ln.strip().startswith("!")]
                     record["failures"].append(tag(client) + "compare: " + "; ".join(re.sub(r"\s+", " ", b)[:90] for b in bad[:4]))
@@ -2571,10 +3233,10 @@ def run_scenario(spec: dict, out: Path) -> dict:
             # a player's notices, HUD, pie menu or objects once the steps are done (quick_loop's notice:/nonotice:/hud:/
             # menudiff:/objectdiff:)
             code, text = quick_step(check)
-            record["log"].append(f"## after {check}\n{scrub(_tail(text, 4))}")
+            record["log"].append(f"## after {check_label}\n{scrub(_tail(text, 4))}")
             if code != 0:
                 why = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip()), f"exit {code}")
-                record["failures"].append(f"step {check}: {scrub(why)[:200]}")
+                record["failures"].append(f"step {check_label}: {scrub(why)[:200]}")
         elif kind == "assert":
             # assert:<server|client>:<bridge command>:<regex>: one bridge command whose reply must match (a counter, a
             # state). The regex is everything after the third colon. client is the scenario's first watched client;
@@ -2583,14 +3245,34 @@ def run_scenario(spec: dict, out: Path) -> dict:
             # Sim ended up, e.g. assert:act:Pablo:room=2; for a walk through the bathroom door).
             side, _, rest2 = rest.partition(":")
             command, _, pattern = rest2.partition(":")
+            text = ""
+            found = None
             if side == "act":
-                _, text = python("scripts/sim_act.py", *command.split())
+                if card55_mode:
+                    try:
+                        args = _split(command)
+                    except ValueError as exc:
+                        text = str(exc)
+                    else:
+                        _, text = python("scripts/sim_act.py", *args)
+                        found = re.search(pattern, text)
+                else:
+                    try:
+                        args = _split(command)
+                    except ValueError as exc:
+                        text = str(exc)
+                    else:
+                        _, text = python("scripts/sim_act.py", *command.split())
+                        found = re.search(pattern, text)
             else:
                 _, text = python("scripts/bridgectl.py", "--endpoint", check_endpoint(side, endpoints, watched), *command.split())
-            found = re.search(pattern, text)
-            record["log"].append(f"## after {check}\n" + scrub(found.group(0) if found else "NO MATCH\n" + _tail(text)))
+                found = re.search(pattern, text)
+            record["log"].append(f"## after {check_label}\n" + scrub(found.group(0) if found else "NO MATCH\n" + _tail(text)))
             if not found:
-                record["failures"].append(f"assert {side} {command}: no /{pattern}/")
+                if card55_mode and side == "act":
+                    record["failures"].append(f"assert {side} {_sanitize_act_args(command)}: no /{scrub(pattern)}/")
+                else:
+                    record["failures"].append(scrub(f"assert {side} {command}: no /{pattern}/"))
         elif kind == "rose":
             # rose:<server|client>:<bridge command>:<counter>: the counter (key=N or key:N in the reply) must be higher
             # than after the reset or last successful premise: setup repairs cannot satisfy a stream assertion.
@@ -2598,15 +3280,33 @@ def run_scenario(spec: dict, out: Path) -> dict:
             key = check.rsplit(":", 1)[1]
             after, text = read_counter(check, endpoints, watched)
             why = rose_failure(key, rose_before.get(check), after)
-            record["log"].append(f"## after {check}\n{key}: {rose_before.get(check)} -> {after}"
+            record["log"].append(f"## after {check_label}\n{scrub(key)}: {rose_before.get(check)} -> {after}"
                                  + (f"\n{scrub(_tail(text))}" if after is None else ""))
             if why:
-                record["failures"].append(f"rose {rest.split(':', 1)[0]}: {why}")
+                record["failures"].append(f"rose {scrub(rest.split(':', 1)[0])}: {scrub(why)}")
+        elif kind == "held":
+            # held:<server|client|clientN>:<bridge command>:<counter>: the counter reads the same as after the reset or
+            # last successful premise (the baseline rose: uses): nothing this scenario did moved it.
+            key = check.rsplit(":", 1)[1]
+            after, text = read_counter(check, endpoints, watched)
+            why = held_failure(key, rose_before.get(check), after)
+            record["log"].append(f"## after {check_label}\n{scrub(key)}: {rose_before.get(check)} -> {after}"
+                                 + (f"\n{scrub(_tail(text))}" if after is None else ""))
+            if why:
+                record["failures"].append(f"held {scrub(rest.split(':', 1)[0])}: {scrub(why)}")
+        elif kind == "agree":
+            # agree:<bridge command>:<field>: the field reads the same on the server and every watched client
+            command, _, key = rest.rpartition(":")
+            games = {"server": SERVER} | {compare_client.name(endpoints[c]): endpoints[c] for c in watched}
+            why, values = agree_check(command, key, games)
+            record["log"].append(f"## after {check_label}\n" + scrub("\n".join(f"{g}: {v}" for g, v in values.items())))
+            if why:
+                record["failures"].append(scrub(f"agree {command}: {why}")[:300])
         elif kind == "households":
             # households:<household ...> [--pair A+B]: fails where a watched client's funds or relationship differ from
             # the server's (scripts/household_read.py)
             diffs, text = households_check(rest, endpoints, watched)
-            record["log"].append(f"## after {check}\n{scrub(text)}" + ("\n" + scrub("\n".join(diffs)) if diffs else ""))
+            record["log"].append(f"## after {check_label}\n{scrub(text)}" + ("\n" + scrub("\n".join(diffs)) if diffs else ""))
             if diffs:
                 record["failures"].append("households: " + scrub("; ".join(diffs))[:300])
         elif kind == "drivers":
@@ -2614,10 +3314,10 @@ def run_scenario(spec: dict, out: Path) -> dict:
             # pose of 2026-10-21, d70d068); scripts/replay_check.py drivers
             import replay_check
             findings, silent = replay_check.drivers_check(drivers_games(), replay_check.pick_sims(rest) if rest else None)
-            record["log"].append(f"## after {check}\n" + ("\n".join(findings) or "no Sim has two live drivers of one machine")
+            record["log"].append(f"## after {check_label}\n" + (scrub("\n".join(findings)) or "no Sim has two live drivers of one machine")
                                  + (f"\nno reply from {', '.join(silent)}" if silent else ""))
             if findings:
-                record["failures"].append("drivers: " + "; ".join(findings)[:300])
+                record["failures"].append("drivers: " + scrub("; ".join(findings))[:300])
         elif kind == "continuity":
             # continuity: card 55 section D counters (route_continuity) over each watched client's motion run; BLOCKED
             # when the motion watch did not record an input a counter needs (walk style, leg index, door flag)
@@ -2630,15 +3330,15 @@ def run_scenario(spec: dict, out: Path) -> dict:
                 server = next(iter(sides.values())).get("server", [])
                 result = route_continuity.score(server, {c: s["client"] for c, s in sides.items()},
                                                   all(route_continuity.has_fields(Path(motions[c])) for c in sides))
-                record["log"].append(f"## after {check}\n{json.dumps(result)}")
+                record["log"].append(f"## after {check_label}\n{scrub(json.dumps(result))}")
                 if result["verdict"] != "PASS":
-                    record["failures"].append(f"continuity: {result['verdict']} {json.dumps(result)[:200]}")
+                    record["failures"].append(f"continuity: {result['verdict']} {scrub(json.dumps(result))[:200]}")
                     blocked_late = blocked_late or result["verdict"] == "BLOCKED"
         elif kind == "capture" and not record["failures"]:
-            record["log"].append(f"## after {check}\nskipped: the scenario passed (captures are evidence for failures)")
+            record["log"].append(f"## after {check_label}\nskipped: the scenario passed (captures are evidence for failures)")
         else:
             code, text = quick_step(check)
-            record["log"].append(f"## after {check}\n{scrub(_tail(text, 40))}")  # diag: its presenter line sits above the last 12
+            record["log"].append(f"## after {check_label}\n{scrub(_tail(text, 40))}")  # diag: its presenter line sits above the last 12
             record["images"] += images_in(text)
 
     lap("after")
@@ -2650,7 +3350,6 @@ def run_scenario(spec: dict, out: Path) -> dict:
     if multi:
         record["clients"] = client_verdicts(record, watched)
     # evidence next to the report
-    folder = out / (f"{name}-sample{spec['sample']}" if spec.get("sample", 1) > 1 else name)  # a --repeat sample's own
     folder.mkdir(parents=True, exist_ok=True)
     kept = []
     for image in record["images"]:
@@ -2766,6 +3465,8 @@ def report(out: Path, records: list[dict]) -> str:
         if r.get("replay"):
             body += ["Replay counters over the scenario: " + ("; ".join(f"{label} {text}" for label, text in r["replay"]["change"].items())
                                                              or "not read: " + str(r["replay"].get("error"))), ""]
+            if r["replay"].get("frames"):
+                body += ["Frame time over the scenario: " + "; ".join(f"{label} {text}" for label, text in r["replay"]["frames"].items()), ""]
         if r.get("doubles"):
             body += ["Two live drivers of one machine after it (report only; an after entry `drivers` fails on it): "
                      + "; ".join(r["doubles"]), ""]
@@ -2775,6 +3476,12 @@ def report(out: Path, records: list[dict]) -> str:
             body += ["Before the reset (report only): " + r["paused"], ""]
         if r.get("start"):
             body += ["Off its start after the reset (report only): " + "; ".join(r["start"]), ""]
+        for capture in r.get("resetRouteTasks", []):
+            sims = ", ".join(actor["name"] for actor in capture["actors"])
+            label = f"Client {capture['client']} route tasks for {sims}"
+            if "receipt" in capture:
+                label = f"[{label}]({capture['receipt']})"
+            body += [label + (f" — {capture['error']}" if "error" in capture else ""), ""]
         if r.get("load"):
             import machine_load
             body += ["Machine load over it (report only, scripts/machine_load.py): " + machine_load.text(r["load"]), ""]
@@ -4310,8 +5017,7 @@ def arms_table(names: list[str], fields: list[str], as_json: bool = False) -> in
     outside the run (boot, setup, after hook, gap), the verdict tally, where it died; with --field (exact names or
     fnmatch patterns), each field's change from the arm's start status reading to its last, per game (S server, C
     client; a value that is not a number shows as is). --json prints the same rows as JSON lines, with the --after
-    hook's NAME=N values (hook), for a script to read instead of parsing the text or arms.jsonl itself
-    (arms_values.py does, to compare two arms on any of them)."""
+    hook's NAME=N values (hook), for a script to read instead of parsing the text or arms.jsonl itself."""
     import arms_lib
     import fnmatch
 
@@ -5450,7 +6156,7 @@ def arms(names: list[str], specs: list[str], repeat: int, before: str, after: st
                 env = next((envs[n] for _, n, _ in order[index + 1:] if n != REBOOT), wide)  # the next arm's
                 print(f"== {time.strftime('%H:%M:%S')} planned reboot"
                       + (f", boot env {env_text(env)}" if uses_env else ""), flush=True)
-                code, text = python("scripts/quick_loop.py", "run", "--boot", *boot_clients_args(clients),
+                code, text = quick_run("--boot", *boot_clients_args(clients),
                                     *boot_env_args(env), timeout=1800)
                 print("   " + _tail(text, 2).replace("\n", "\n   "), flush=True)
                 history.clear()
@@ -5475,7 +6181,7 @@ def arms(names: list[str], specs: list[str], repeat: int, before: str, after: st
                 if problem and reboot:
                     print(f"== {problem}: booting again" + (f", boot env {env_text(wanted)}" if uses_env else ""),
                           flush=True)
-                    code, text = python("scripts/quick_loop.py", "run", "--boot", *boot_clients_args(clients),
+                    code, text = quick_run("--boot", *boot_clients_args(clients),
                                         *boot_env_args(wanted), timeout=1800)
                     print("   " + _tail(text, 2).replace("\n", "\n   "), flush=True)
                     history.clear()
@@ -6230,8 +6936,10 @@ def main(argv: list[str] | None = None) -> int:
                         "history and explain) with its own evidence folder (NAME-samplek); a name given twice is refused")
     r.add_argument("--boot", action="store_true", help="boot the stack first (quick_loop run --boot)")
     r.add_argument("--mod", action="store_true", help="with --boot: build and install the mod first")
-    r.add_argument("--no-fork-ok", action="store_true", help="with --boot: boot although no gameplay fork is installed (quick_loop refuses otherwise)")
-    r.add_argument("--bridge-trace", action="store_true", help="with --boot: stackctl boots with --bridge-trace (quick_loop run --bridge-trace)")
+    r.add_argument("--no-fork-ok", action="store_true",
+                   help="boot and relaunch although no gameplay fork is installed (quick_loop and stackctl refuse otherwise): "
+                        "every child of the run, the rejoins and recovery boots too")
+    r.add_argument("--bridge-trace", action="store_true", help="record bridge frames on this suite's boots and client rejoins")
     r.add_argument("--clients", type=int, choices=(1, 2, 3), default=None,
                    help="with --boot: 2 boots player 2's game too, 3 player 3's as well (quick_loop run --clients); "
                         "default 2 under --client 2")
@@ -6568,15 +7276,33 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{spec['name']:<22} {spec.get('expect', 'pass').split(':')[0]:<14} {spec.get('summary', '')}")
         return 0
 
+    import quick_loop
+    global SUITE_BRIDGE_TRACE
+    previous = SUITE_BRIDGE_TRACE
+    try:
+        SUITE_BRIDGE_TRACE = a.bridge_trace or bool(quick_loop.trace_flag(restart=not a.boot))
+        return run_suite(a)
+    finally:
+        SUITE_BRIDGE_TRACE = previous
+
+
+def run_suite(a: argparse.Namespace) -> int:
     if a.soak and a.names:  # a soak arm in an arms run gets the scenario arms' names too
         print(f"--soak runs no scenarios: {' '.join(a.names)} not run", flush=True)
     if a.server_env and not a.boot:
         raise SystemExit("--server-env needs --boot (it is the server controller's environment at launch)")
     if a.clients and not a.boot:
         raise SystemExit("--clients needs --boot (it is how many client games the boot starts)")
+    if a.no_fork_ok:
+        # The choice is the run's, not only its first boot's: the census guard (fork_census.guard) runs in every
+        # stackctl launch, and suite 9 (20261206-054136, no fork) lost client 1 at copy-flip-resend's warm rejoin
+        # when its relaunch was refused there; 46 scenarios BLOCKED. Every child inherits this.
+        os.environ["SIMSONLINE_NO_FORK_OK"] = "1"
     specs = repeat_specs([soak_spec(a.soak, a.speed, a.soak_sims)] if a.soak else load(a.names), a.repeat)
     global RUN_CLIENTS
     RUN_CLIENTS = [c.strip() for c in a.watch_clients.split(",") if c.strip()] or None
+    global RUN_TUNES
+    RUN_TUNES = list(a.tune or [])
     # health() checks every client a scenario of this run watches, not only --client's
     EXTRA_CLIENTS[:] = sorted({compare_client.resolve(c) for s in specs if not s.get("soak")
                                for c in spec_clients(s, RUN_CLIENTS)} - {CLIENT})
@@ -6593,9 +7319,8 @@ def main(argv: list[str] | None = None) -> int:
             print("FORK-MISSING: " + line + "; this run's games have no gameplay fork unless booted "
                   "with one (hook=absent: client picks stay local, two-player scenarios BLOCKED)", file=sys.stderr, flush=True)
     if a.boot:
-        code, text = python("scripts/quick_loop.py", "run", *(["--mod"] if a.mod else []), "--boot",
+        code, text = quick_run(*(["--mod"] if a.mod else []), "--boot",
                             *(["--no-fork-ok"] if a.no_fork_ok else []),
-                            *(["--bridge-trace"] if a.bridge_trace else []),
                             *(["--clients", str(a.clients)] if a.clients else []),
                             *[arg for env in a.server_env for arg in ("--server-env", env)], timeout=1800)
         print(_tail(text, 6))
@@ -6603,7 +7328,7 @@ def main(argv: list[str] | None = None) -> int:
             return code
     problem = health()
     if problem:
-        print(problem)
+        print(sanitize_card55_text(problem) if any(is_card55_scenario(s) for s in specs) else problem)
         return 6
     out = RUNS / time.strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
@@ -6613,6 +7338,7 @@ def main(argv: list[str] | None = None) -> int:
     write_json(out / PROGRESS, progress)
     print(f"   follow it: scenarios.py status {out.name} | scenarios.py wait {out.name} [--until end]", flush=True)
     records = []
+    record_card55: list[bool] = []
     module = None
     global REPAIR, WATCHED, REJOIN
     REPAIR = not a.no_repair
@@ -6657,12 +7383,19 @@ def main(argv: list[str] | None = None) -> int:
         for index, spec in enumerate(specs):
             problem = health() if index else None
             if problem:
-                mark_crashed(records[-1], problem)  # the game died in the scenario before, or right after it
+                prev_c55 = record_card55[-1]
+                mark_crashed(records[-1], sanitize_card55_text(problem) if prev_c55 else problem)  # the game died in the scenario before, or right after it
                 # The stack went down part way: the rest would only cost minutes each and say nothing.
+                any_c55 = prev_c55
                 for rest in specs[index:]:
+                    rest_c55 = is_card55_scenario(rest)
+                    any_c55 = any_c55 or rest_c55
                     records.append({"name": rest["name"], "summary": rest.get("summary", ""), "expect": rest.get("expect", "pass"),
-                                    "failures": [problem], "verdict": "BLOCKED", "met": False, "log": [], "images": [],
+                                    "failures": [sanitize_card55_text(problem) if rest_c55 else problem], "verdict": "BLOCKED", "met": False, "log": [], "images": [],
                                     **({"sample": rest["sample"]} if rest.get("sample") else {})})
+                    record_card55.append(rest_c55)
+                if any_c55:
+                    problem = sanitize_card55_text(problem)
                 print(f"   {problem}: {len(specs) - index} scenario(s) not run", flush=True)
                 break
             started = time.time()
@@ -6720,6 +7453,7 @@ def main(argv: list[str] | None = None) -> int:
             if debugged:
                 record["debugger"] = dict(sorted(debugged.items()))
             records.append(record)
+            record_card55.append(is_card55_scenario(spec))
             phases = " ".join(f"{k} {v:.0f}" for k, v in record.get("timings", {}).items() if k != "total")
             print(f"   {record['verdict']} in {time.time() - started:.0f}s ({phases})" + (f": {'; '.join(record['failures'])}" if record["failures"] else ""), flush=True)
             if record.get("clients"):
@@ -6742,8 +7476,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             died = health() if records else None  # a game that died in the last scenario: no next one would find it
             if died:
-                mark_crashed(records[-1], died)
-                print(f"   {died}: after the last scenario, which reads CRASHED", flush=True)
+                last_c55 = record_card55[-1]
+                died_text = sanitize_card55_text(died) if last_c55 else died
+                mark_crashed(records[-1], died_text)
+                print(f"   {died_text}: after the last scenario, which reads CRASHED", flush=True)
                 report(out, records)
     leave_out_if_polluted(problem)
     if catcher:

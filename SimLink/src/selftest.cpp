@@ -12,7 +12,13 @@
 
 #include "chunk_reserve_logic.h"
 #include "onscreen_logic.h"
+#include "rootmotion_logic.h"
 #include "gc_heap_logic.h"
+#include "initobj_fix_logic.h"
+#include "no_idle_logic.h"
+#include "no_present_logic.h"
+#include "pacing_logic.h"
+#include "stall_watch_logic.h"
 #include "walker_copy_logic.h"
 #include "free_ring_logic.h"
 #include "gc_gate_logic.h"
@@ -407,6 +413,262 @@ int FreeRingLogic()
     return 0;
 }
 
+// The inactive-window idle (no_idle_logic.h): the row changes the one byte it means to, a je to a jmp with the same
+// displacement, and it is written with SIMLINK_NOIDLE=1 only.
+int NoIdleLogic()
+{
+    using namespace simlink::noidle;
+    int bad = 0;
+    auto expect = [&bad](const char* what, uint32_t got, uint32_t want) {
+        if (got != want)
+        {
+            std::printf("noidle: %s: %u, want %u\n", what, got, want);
+            ++bad;
+        }
+    };
+
+    expect("rows", static_cast<uint32_t>(kNoIdleCount), 1);
+    const simlink::chunkreserve::ByteReplace& row = kNoIdleReplaces[0];
+    uint32_t differ = 0;
+    for (size_t b = 0; b < row.length; ++b)
+    {
+        differ += row.original[b] != row.replacement[b] ? 1u : 0u;
+    }
+
+    expect("bytes changed", differ, 1);
+    expect("the je", row.original[5], 0x74);
+    expect("becomes a jmp", row.replacement[5], 0xEB);
+    expect("the same displacement", row.replacement[6], row.original[6]);
+    // The je at 0xECA9E2 (+5 in the row) is 2 bytes and jumps 9: to 0xECA9ED, the byte after the row's call.
+    expect("the jump lands after the call", static_cast<uint32_t>(row.va + 5 + 2 + row.original[6]),
+           static_cast<uint32_t>(row.va + row.length));
+    expect("the row ends in the call to the idle", row.original[row.length - 5], 0xE8);
+    const int32_t rel = static_cast<int32_t>(row.original[12] | (row.original[13] << 8) | (row.original[14] << 16) |
+                                             (static_cast<uint32_t>(row.original[15]) << 24));
+    expect("which is App_IdleIfNotForeground", static_cast<uint32_t>(row.va + row.length + rel), 0x005887A0);
+
+    expect("not set: off", NoIdleWanted(L"", 0) ? 1u : 0u, 0u);
+    expect("=1: on", NoIdleWanted(L"1", 1) ? 1u : 0u, 1u);
+    expect("=0: off", NoIdleWanted(L"0", 1) ? 1u : 0u, 0u);
+    expect("=11: off", NoIdleWanted(L"11", 2) ? 1u : 0u, 0u);
+    expect("too long: off", NoIdleWanted(L"", 20) ? 1u : 0u, 0u);
+
+    if (bad != 0)
+    {
+        return 1;
+    }
+
+    std::printf("noidle ok\n");
+    return 0;
+}
+
+// The main loop's draw-and-present skip (no_present_logic.h): the row changes the one byte it means to, a je to a jmp
+// with the same displacement that lands just past the call it skips, and it is written with SIMLINK_NOPRESENT=1 only.
+int NoPresentLogic()
+{
+    using namespace simlink::nopresent;
+    int bad = 0;
+    auto expect = [&bad](const char* what, uint32_t got, uint32_t want) {
+        if (got != want)
+        {
+            std::printf("nopresent: %s: %u, want %u\n", what, got, want);
+            ++bad;
+        }
+    };
+
+    expect("rows", static_cast<uint32_t>(kNoPresentCount), 1);
+    const simlink::chunkreserve::ByteReplace& row = kNoPresentReplaces[0];
+    uint32_t differ = 0;
+    for (size_t b = 0; b < row.length; ++b)
+    {
+        differ += row.original[b] != row.replacement[b] ? 1u : 0u;
+    }
+
+    expect("bytes changed", differ, 1);
+    expect("the guard's compare", row.original[0], 0x39);
+    expect("the je", row.original[6], 0x74);
+    expect("becomes a jmp", row.replacement[6], 0xEB);
+    expect("the same displacement", row.replacement[7], row.original[7]);
+    // The je at 0xECAAF4 (+6 in the row) is 2 bytes and jumps 0x0B: to 0xECAB01, the byte after the row's call.
+    expect("the jump lands after the call", static_cast<uint32_t>(row.va + 6 + 2 + row.original[7]),
+           static_cast<uint32_t>(row.va + row.length));
+    expect("the row ends in the call", row.original[row.length - 5], 0xE8);
+    const int32_t rel = static_cast<int32_t>(row.original[15] | (row.original[16] << 8) | (row.original[17] << 16) |
+                                             (static_cast<uint32_t>(row.original[18]) << 24));
+    expect("which is Frame_RenderAndPresent", static_cast<uint32_t>(row.va + row.length + rel), 0x00EC9F00);
+
+    expect("not set: off", NoPresentWanted(L"", 0) ? 1u : 0u, 0u);
+    expect("=1: on", NoPresentWanted(L"1", 1) ? 1u : 0u, 1u);
+    expect("=0: off", NoPresentWanted(L"0", 1) ? 1u : 0u, 0u);
+    expect("=11: off", NoPresentWanted(L"11", 2) ? 1u : 0u, 0u);
+    expect("too long: off", NoPresentWanted(L"", 20) ? 1u : 0u, 0u);
+
+    if (bad != 0)
+    {
+        return 1;
+    }
+
+    std::printf("nopresent ok\n");
+    return 0;
+}
+
+// The pacing switches (pacing_logic.h): "1" alone turns one on; the request opts out of both throttles and asks for
+// none; the percentile is nearest-rank over the held samples.
+int PacingLogic()
+{
+    using namespace simlink::pacing;
+    int bad = 0;
+    auto expect = [&bad](const char* what, int64_t got, int64_t want) {
+        if (got != want)
+        {
+            std::printf("pacing: %s: %lld, want %lld\n", what, static_cast<long long>(got), static_cast<long long>(want));
+            ++bad;
+        }
+    };
+
+    expect("not set: off", SwitchOn(L"", 0) ? 1 : 0, 0);
+    expect("=1: on", SwitchOn(L"1", 1) ? 1 : 0, 1);
+    expect("=0: off", SwitchOn(L"0", 1) ? 1 : 0, 0);
+    expect("=11: off", SwitchOn(L"11", 2) ? 1 : 0, 0);
+    expect("control mask", kQosControlMask, 0x5);
+    expect("state mask: never throttle", kQosStateMask, 0);
+    expect("ProcessPowerThrottling", kProcessPowerThrottling, 4);
+
+    const int32_t none[1] = {0};
+    expect("no samples", Percentile(none, 0, 50), 0);
+    const int32_t one[1] = {15625};
+    expect("one sample p50", Percentile(one, 1, 50), 15625);
+    const int32_t mixed[5] = {15600, 1050, 1100, 15700, 1000};
+    expect("p50", Percentile(mixed, 5, 50), 1100);
+    expect("max", Percentile(mixed, 5, 100), 15700);
+    expect("min", Percentile(mixed, 5, 0), 1000);
+    expect("pct over 100 is the max", Percentile(mixed, 5, 250), 15700);
+
+    if (bad != 0)
+    {
+        return 1;
+    }
+
+    std::printf("pacing ok\n");
+    return 0;
+}
+
+// The initobj size (initobj_fix_logic.h): the rule never returns more than EA's size, changes only a closed type
+// whose storage is smaller, and the pinned target addresses match.
+int InitobjLogic()
+{
+    using namespace simlink::initobj;
+    int bad = 0;
+    auto expect = [&bad](const char* what, uint32_t got, uint32_t want) {
+        if (got != want)
+        {
+            std::printf("initobj: %s: %u, want %u\n", what, got, want);
+            ++bad;
+        }
+    };
+
+    // Int64 (kind 0x0a), UInt64 (0x0b), Double (0x0d): instance size 16, so EA's size is 12; the slot is 8.
+    expect("long: 8", static_cast<uint32_t>(InitobjSize(12, 0x0A, 8)), 8);
+    expect("ulong: 8", static_cast<uint32_t>(InitobjSize(12, 0x0B, 8)), 8);
+    expect("double: 8", static_cast<uint32_t>(InitobjSize(12, 0x0D, 8)), 8);
+    expect("int: the sizes agree", static_cast<uint32_t>(InitobjSize(4, 0x08, 4)), 4);
+    expect("a struct: the sizes agree", static_cast<uint32_t>(InitobjSize(24, 0x11, 24)), 24);
+    expect("a storage size above EA's is not taken", static_cast<uint32_t>(InitobjSize(8, 0x11, 12)), 8);
+    expect("no storage size: EA's", static_cast<uint32_t>(InitobjSize(12, 0x0B, 0)), 12);
+    expect("a negative storage size: EA's", static_cast<uint32_t>(InitobjSize(12, 0x0B, -1)), 12);
+    expect("an open type parameter: EA's", static_cast<uint32_t>(InitobjSize(12, kTypeVar, 8)), 12);
+    expect("an open method parameter: EA's", static_cast<uint32_t>(InitobjSize(12, kTypeMVar, 8)), 12);
+    expect("over-wide is what the watch counts", Overwide(12, 0x0B, 8) ? 1u : 0u, 1u);
+    expect("and not a type whose sizes agree", Overwide(8, 0x0B, 8) ? 1u : 0u, 0u);
+    for (int valueSize = 0; valueSize <= 64; ++valueSize)
+    {
+        for (int typeSize = -2; typeSize <= 64; ++typeSize)
+        {
+            if (InitobjSize(valueSize, 0x11, typeSize) > valueSize)
+            {
+                expect("never more than EA's size", 1, 0);
+            }
+        }
+    }
+
+    expect("call site address", static_cast<uint32_t>(kInitobjCallAt), 0x00E63427u);
+    expect("value-size target", static_cast<uint32_t>(kValueSizeFn), 0x00E6F5A0u);
+    expect("type-size target", static_cast<uint32_t>(kTypeSizeFn), 0x00E9C3A0u);
+    expect("the kind byte is at +6", static_cast<uint32_t>(kTypeKind), 6u);
+    expect("the class's type is at +0xa0", static_cast<uint32_t>(kClassByvalArg), 0xA0u);
+
+    expect("not set: off", static_cast<uint32_t>(ModeWanted(L"", 0)), ModeOff);
+    expect("=1: fix", static_cast<uint32_t>(ModeWanted(L"1", 1)), ModeFix);
+    expect("=w: watch", static_cast<uint32_t>(ModeWanted(L"w", 1)), ModeWatch);
+    expect("=W: watch", static_cast<uint32_t>(ModeWanted(L"W", 1)), ModeWatch);
+    expect("=0: off", static_cast<uint32_t>(ModeWanted(L"0", 1)), ModeOff);
+    expect("=11: off", static_cast<uint32_t>(ModeWanted(L"11", 2)), ModeOff);
+    expect("the type record fits its counter range", static_cast<uint32_t>(kTypeWordBase) >= 5u ? 1u : 0u, 1u);
+
+    if (bad != 0)
+    {
+        return 1;
+    }
+
+    std::printf("initobj ok\n");
+    return 0;
+}
+
+// The stall watch (stall_watch_logic.h): the limit's parse, what counts as a return address, the Simulate range and
+// the record's layout.
+int StallWatchLogic()
+{
+    using namespace simlink::stallwatch;
+    int bad = 0;
+    auto expect = [&bad](const char* what, uint32_t got, uint32_t want) {
+        if (got != want)
+        {
+            std::printf("stallwatch: %s: %u, want %u\n", what, got, want);
+            ++bad;
+        }
+    };
+
+    expect("not set: off", ThresholdWanted(L"", 0), 0);
+    expect("=0: off", ThresholdWanted(L"0", 1), 0);
+    expect("=1: the default", ThresholdWanted(L"1", 1), kDefaultMs);
+    expect("=300", ThresholdWanted(L"300", 3), 300);
+    expect("=50: held at the least", ThresholdWanted(L"50", 2), kMinMs);
+    expect("=999999: held at the most", ThresholdWanted(L"999999", 6), kMaxMs);
+    expect("=3x0: off", ThresholdWanted(L"3x0", 3), 0);
+    expect("too long: off", ThresholdWanted(L"", 20), 0);
+
+    // 7 bytes of padding, then the address after each call form.
+    const unsigned char rel32[] = {0x90, 0x90, 0xE8, 0x11, 0x22, 0x33, 0x44, 0xC3};
+    expect("call rel32", AfterCall(rel32 + 7) ? 1u : 0u, 1u);
+    const unsigned char reg[] = {0x90, 0x90, 0x90, 0x90, 0x90, 0xFF, 0xD0, 0xC3};  // call eax
+    expect("call eax", AfterCall(reg + 7) ? 1u : 0u, 1u);
+    const unsigned char disp8[] = {0x90, 0x90, 0x90, 0x90, 0xFF, 0x50, 0x08, 0xC3};  // call [eax + 8]
+    expect("call [eax + 8]", AfterCall(disp8 + 7) ? 1u : 0u, 1u);
+    const unsigned char abs32[] = {0x90, 0xFF, 0x15, 0xF8, 0x58, 0xF9, 0x00, 0xC3};  // call [0xf958f8]
+    expect("call [imm32]", AfterCall(abs32 + 7) ? 1u : 0u, 1u);
+    const unsigned char none[] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3};
+    expect("nops: not a return address", AfterCall(none + 7) ? 1u : 0u, 0u);
+    const unsigned char jump[] = {0x90, 0x90, 0x90, 0x90, 0x90, 0xFF, 0xE0, 0xC3};  // jmp eax (FF /4)
+    expect("jmp eax: not a return address", AfterCall(jump + 7) ? 1u : 0u, 0u);
+
+    expect("inside Simulate", InSimulate(0x00D819AF) ? 1u : 0u, 1u);
+    expect("its entry is not a return address inside it", InSimulate(kSimulateLo) ? 1u : 0u, 0u);
+    expect("past its end", InSimulate(kSimulateHi) ? 1u : 0u, 0u);
+
+    expect("the sim sample starts after the header", static_cast<uint32_t>(WordSim), 7);
+    expect("the main sample follows it", static_cast<uint32_t>(WordMain), static_cast<uint32_t>(WordSim + kSampleFrames + 1 + kFrames));
+    expect("the second sample follows that", static_cast<uint32_t>(WordSecondEip), static_cast<uint32_t>(WordMain + kSampleFrames + 1 + kFrames));
+    expect("words a record", static_cast<uint32_t>(WordCount), 61);
+
+    if (bad != 0)
+    {
+        return 1;
+    }
+
+    std::printf("stallwatch ok\n");
+    return 0;
+}
+
 // The chunk reserve (chunk_reserve_logic.h): each row changes the one byte it means to, it is on unless
 // SIMLINK_CHUNKRESERVE=0, and with the reserve a pool chunk's largest frame still leaves room before the descriptor.
 int ChunkReserveLogic()
@@ -460,6 +722,65 @@ int ChunkReserveLogic()
     }
 
     std::printf("chunkreserve ok\n");
+    return 0;
+}
+
+// The root-motion switch (rootmotion_logic.h): the site is the step's `test ebx, ebx; je` to the join, the thunk's
+// exits are the join and the original fall-through, the pins cover the site, and it is on unless SIMLINK_ROOTMOTION=0.
+int RootMotionLogic()
+{
+    using namespace simlink::rootmotion;
+    int bad = 0;
+    auto expect = [&bad](const char* what, uint32_t got, uint32_t want) {
+        if (got != want)
+        {
+            std::printf("rootmotion: %s: %u, want %u\n", what, got, want);
+            ++bad;
+        }
+    };
+
+    // test ebx, ebx (85 db) / je rel32 (0f 84): its target is the join, its fall-through the go-on address.
+    expect("test ebx, ebx", (static_cast<uint32_t>(kStepSiteBytes[0]) << 8) | kStepSiteBytes[1], 0x85DB);
+    expect("je rel32", (static_cast<uint32_t>(kStepSiteBytes[2]) << 8) | kStepSiteBytes[3], 0x0F84);
+    uint32_t rel = 0;
+    std::memcpy(&rel, kStepSiteBytes + 4, 4);
+    expect("je target is the join", static_cast<uint32_t>(kStepSiteVa + kStepSiteLength + rel), static_cast<uint32_t>(kStepJoinVa));
+    expect("fall-through", static_cast<uint32_t>(kStepSiteVa + kStepSiteLength), static_cast<uint32_t>(kStepGoOnVa));
+    expect("site is pinned first", static_cast<uint32_t>(kPins[0].va), static_cast<uint32_t>(kStepSiteVa));
+    expect("site pin length", static_cast<uint32_t>(kPins[0].length), static_cast<uint32_t>(kStepSiteLength));
+
+    // The setter's slot holds the setter; the setter writes [[ecx + 0x18] + 0xb8].
+    uint32_t slot = 0;
+    std::memcpy(&slot, kSetterSlot, 4);
+    expect("slot holds the setter", slot, static_cast<uint32_t>(kScaleSetterVa));
+    expect("setter reads ecx + 0x18", kScaleSetter[2], 0x18);
+    uint32_t scaleAt = 0;
+    std::memcpy(&scaleAt, kScaleSetter + 17, 4);
+    expect("setter writes + 0xb8", scaleAt, kScaleOffset);
+    expect("step reads edi + 0x24", kStepScaleRead[2], kMotionBlockOffset);
+
+    // The resolve sequence names the animation type id's address (mov edx, [0x11dc484]).
+    uint32_t typeAt = 0;
+    std::memcpy(&typeAt, kResolveSequence + 45, 4);
+    expect("type id address", typeAt, static_cast<uint32_t>(kAnimationTypeAt));
+    // ... and its three calls land on the functions RootMotion calls (rel32 from the end of each call).
+    std::memcpy(&rel, kResolveSequence + 1, 4);
+    expect("ObjectService_Get", static_cast<uint32_t>(0x0073B192 + 5 + rel), static_cast<uint32_t>(kObjectServiceGetVa));
+    std::memcpy(&rel, kResolveSequence + 18, 4);
+    expect("FindById", static_cast<uint32_t>(0x0073B192 + 17 + 5 + rel), static_cast<uint32_t>(kFindByIdVa));
+    std::memcpy(&rel, kResolveSequence + 53, 4);
+    expect("GetComponent", static_cast<uint32_t>(0x0073B192 + 52 + 5 + rel), static_cast<uint32_t>(kGetComponentVa));
+
+    expect("not set: on", RootMotionWanted(L"", 0) ? 1u : 0u, 1u);
+    expect("=0: off", RootMotionWanted(L"0", 1) ? 1u : 0u, 0u);
+    expect("=1: on", RootMotionWanted(L"1", 1) ? 1u : 0u, 1u);
+
+    if (bad != 0)
+    {
+        return 1;
+    }
+
+    std::printf("rootmotion ok\n");
     return 0;
 }
 
@@ -957,6 +1278,36 @@ int wmain(int argc, wchar_t** argv)
     if (argc >= 2 && std::wcscmp(argv[1], L"chunkreserve") == 0)
     {
         return ChunkReserveLogic();
+    }
+
+    if (argc >= 2 && std::wcscmp(argv[1], L"noidle") == 0)
+    {
+        return NoIdleLogic();
+    }
+
+    if (argc >= 2 && std::wcscmp(argv[1], L"nopresent") == 0)
+    {
+        return NoPresentLogic();
+    }
+
+    if (argc >= 2 && std::wcscmp(argv[1], L"pacing") == 0)
+    {
+        return PacingLogic();
+    }
+
+    if (argc >= 2 && std::wcscmp(argv[1], L"initobj") == 0)
+    {
+        return InitobjLogic();
+    }
+
+    if (argc >= 2 && std::wcscmp(argv[1], L"stallwatch") == 0)
+    {
+        return StallWatchLogic();
+    }
+
+    if (argc >= 2 && std::wcscmp(argv[1], L"rootmotion") == 0)
+    {
+        return RootMotionLogic();
     }
 
     if (argc >= 2 && std::wcscmp(argv[1], L"onscreen") == 0)

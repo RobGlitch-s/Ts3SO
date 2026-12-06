@@ -24,7 +24,9 @@ public enum RefusalCode
 /// </summary>
 public static class PublicLineCodecV1
 {
-    public const ulong PUBLIC_PROTOCOL_VERSION = 1;
+    public const ulong PUBLIC_PROTOCOL_VERSION = 2;
+    /// <summary>The oldest public version a server still welcomes (v2 added RequestEntityBaseline).</summary>
+    public const ulong PUBLIC_PROTOCOL_MIN_VERSION = 1;
     public const int PUBLIC_LINE_MAX_BYTES = 4_194_304;
     public const int PUBLIC_BULK_CHUNK_RAW_BYTES = 3_145_632;
     public const int WORLD_CHUNK_RAW_BYTES = WorldSave.ChunkBytes;

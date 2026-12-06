@@ -129,6 +129,12 @@ namespace SimsOnlineServerHost
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern int SacsOnScreen(int which);
 
+        // the root-motion switch (native version 21, SimLink/src/rootmotion.cpp): registered by SimLink itself in every
+        // game, clients included, once Mono is up. Modes: 0 on, 1 off, 2 read (0 off, 1000 on), 3 install state, 4 native
+        // version, 5 objects switched off so far, 6 steps skipped, 7 objects off now. See ServerHostMain.RootMotion.cs.
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int RootMotion(ulong id, int mode);
+
         // option C (native version 13, SimLink/src/walker_copy_logic.h): a driver's walker counters copied to a
         // client's copy instead of both games starting them again (see SacsWalkerCopy). Errors: -1 build bytes differ,
         // -2 exception, -3 no driver, -4 index out of range, -5 the carry's old handle unknown, -6 walker table full.
@@ -156,6 +162,32 @@ namespace SimsOnlineServerHost
         // The GC heap lever (native version 14, SimLink/src/gc_heap.cpp): SacsGcHeap reads a counter (see SacsGcHeap).
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern int SacsGcHeap(int which);
+
+        // Native version 18 (SacsNative18.cs). SacsNoIdle: the inactive-window idle's counters (SimLink/src/no_idle.cpp).
+        // SacsInitobj: the initobj size's counters and type record (initobj_fix.cpp). StallBeat: the stall watch's
+        // sim heartbeat, once a pump tick; StallCounter and StallWord: its counters and records (stall_watch.cpp).
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int SacsNoIdle(int which);
+
+        // Native version 19 (SacsPacing.cs): the pacing switches' counters (SimLink/src/pacing.cpp).
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int SacsPacing(int which);
+
+        // Native version 20 (SacsNoPresent.cs): the main loop's draw-and-present skip (SimLink/src/no_present.cpp).
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int SacsNoPresent(int which);
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int SacsInitobj(int which);
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int StallBeat();
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int StallCounter(int which);
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int StallWord(int seq, int word);
     }
 
     // Shadow mode: every recorder line (SacsRecorder.Ring) is also published to the sidecar. The bridge stream is
@@ -601,6 +633,66 @@ namespace SimsOnlineServerHost
         internal static int GcHeap(int which)
         {
             return SimLinkNative.SacsGcHeap(which);
+        }
+
+        // The inactive-window idle, the initobj size and the stall watch: their calls exist from native version 18.
+        internal static bool Native18Ready
+        {
+            get { return NativeVersion >= 18; }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static int NoIdle(int which)
+        {
+            return SimLinkNative.SacsNoIdle(which);
+        }
+
+        // The pacing switches (TIMERQOS, PACEPROBE): their call exists from native version 19.
+        internal static bool Native19Ready
+        {
+            get { return NativeVersion >= 19; }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static int Pacing(int which)
+        {
+            return SimLinkNative.SacsPacing(which);
+        }
+
+        // The main loop's draw-and-present skip (SIMLINK_NOPRESENT): its call exists from native version 20.
+        internal static bool Native20Ready
+        {
+            get { return NativeVersion >= 20; }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static int NoPresent(int which)
+        {
+            return SimLinkNative.SacsNoPresent(which);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static int Initobj(int which)
+        {
+            return SimLinkNative.SacsInitobj(which);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static int StallBeat()
+        {
+            return SimLinkNative.StallBeat();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static int StallCounter(int which)
+        {
+            return SimLinkNative.StallCounter(which);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static int StallWord(int seq, int word)
+        {
+            return SimLinkNative.StallWord(seq, word);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]

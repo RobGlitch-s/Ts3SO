@@ -28,7 +28,7 @@ internal static partial class Program
             Assert(tab > 0, "Expected wire line is malformed: " + row);
             expected[row[..tab]] = row[(tab + 1)..];
         }
-        Assert(expected.Count == 55, $"The pinned wire table should hold 18 commands and 37 events, got {expected.Count}.");
+        Assert(expected.Count == 56, $"The pinned wire table should hold 19 commands (v2 added request_entity_baseline) and 37 events, got {expected.Count}.");
 
         HashSet<string> seen = new(StringComparer.Ordinal);
         foreach ((string label, string json) in WireMessages())
@@ -77,6 +77,7 @@ internal static partial class Program
                 new List<InventoryExportPayload> { new InventoryExportPayload(0, new byte[] { 7 }, new byte[] { 8 }, new byte[] { 9 }, 1) },
                 new InventoryExportPayload(-1, new byte[] { 10 }, new byte[] { 11 }, new byte[] { 12 }, 1),
                 null)), 5L));
+        yield return Cmd("request_entity_baseline", new ClientCommand.RequestEntityBaseline(WireId, 42, 500uL));
 
         yield return Evt("session_joined", new ServerEvent.SessionJoined(42, "alice", "notice", new List<string> { "presentation_stream" }));
         yield return Evt("command_accepted", new ServerEvent.CommandAccepted(WireId));
@@ -155,6 +156,7 @@ set_client_role	{""$type"":""set_client_role"",""role"":""client"",""commandId""
 save_game	{""$type"":""save_game"",""saveName"":""Save A"",""commandId"":""11111111-2222-3333-4444-555566667777"",""playerId"":42}
 ack_snapshot	{""$type"":""ack_snapshot"",""tick"":987654321,""commandId"":""11111111-2222-3333-4444-555566667777"",""playerId"":42}
 submit_lot_export	{""$type"":""submit_lot_export"",""bundle"":{""playerId"":42,""lotId"":300,""clientTick"":1234,""sims"":[{""objectId"":500,""position"":{""x"":1.25,""y"":2,""z"":3},""currentInteractionKey"":""Chat""}],""deepExport"":{""householdId"":600,""propertyStreamBytes"":""AQID"",""resKeyTableBytes"":""BAU="",""objectIdTableBytes"":""Bg=="",""entryCount"":1,""resKeyCount"":1,""objectIdCount"":1,""simInventories"":[{""slotIndex"":0,""propertyStreamBytes"":""Bw=="",""resKeyTableBytes"":""CA=="",""objectIdTableBytes"":""CQ=="",""itemCount"":1}],""sharedFridgeInventory"":{""slotIndex"":-1,""propertyStreamBytes"":""Cg=="",""resKeyTableBytes"":""Cw=="",""objectIdTableBytes"":""DA=="",""itemCount"":1}}},""clientLastReconciledVersion"":5,""commandId"":""11111111-2222-3333-4444-555566667777"",""playerId"":42}
+request_entity_baseline	{""$type"":""request_entity_baseline"",""entityObjectId"":500,""commandId"":""11111111-2222-3333-4444-555566667777"",""playerId"":42}
 session_joined	{""$type"":""session_joined"",""playerId"":42,""displayName"":""alice"",""notice"":""notice"",""capabilities"":[""presentation_stream""]}
 command_accepted	{""$type"":""command_accepted"",""commandId"":""11111111-2222-3333-4444-555566667777""}
 command_rejected	{""$type"":""command_rejected"",""commandId"":""11111111-2222-3333-4444-555566667777"",""reason"":""nope""}

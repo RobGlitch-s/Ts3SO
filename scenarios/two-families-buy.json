@@ -14,7 +14,7 @@
   "player2": "Iliana",
   "steps": [
     "households:Martinez Langerak",
-    "probe:server:scratch/HouseholdChargeProbe.cs",
+    "probe:server:scenarios/probes/HouseholdChargeProbe.cs",
     "sleep:10"
   ],
   "after": [

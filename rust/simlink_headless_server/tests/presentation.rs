@@ -3,20 +3,32 @@
 use simlink_headless_server::presentation::{gather_history, parse_dump, Ladder, LadderStep, MAX_LINES};
 
 #[test]
-fn history_is_on_demand_caps_each_driver_and_counts_only_unfinished_drivers() {
+fn history_is_on_demand_accepts_up_to_max_dump_pages_and_fails_closed_on_overflow() {
     let mut calls = Vec::new();
     let history = gather_history(&[10, 20], |args| {
         calls.push(args.to_vec());
         if args[0] == "snapshot" { return Ok("drivers=1,2,3".into()); }
         let driver: u32 = args[1].parse().unwrap();
         let offset: i32 = args[2].parse().unwrap();
-        Ok(format!("lines=1;next={}\n0|opaque|{driver}|{offset}", if driver == 1 || (driver == 2 && offset == 15) { -1 } else { offset + 1 }))
+        Ok(format!("lines=1;next={}\n0|opaque|{driver}|{offset}", if driver == 1 || offset == 15 { -1 } else { offset + 1 }))
     }).unwrap();
-    assert_eq!(history.history_trimmed, 1);
+    assert_eq!(history.history_trimmed, 0);
     assert_eq!(history.lines.len(), 33);
     assert_eq!(calls[0], ["snapshot", "10,20"]);
     assert_eq!(calls.len(), 34);
     assert_eq!(history.batches().flatten().count(), 33);
+
+    let mut overflow_calls = Vec::new();
+    let overflow = gather_history(&[10, 20], |args| {
+        overflow_calls.push(args.to_vec());
+        if args[0] == "snapshot" { return Ok("drivers=1,2,3".into()); }
+        let driver: u32 = args[1].parse().unwrap();
+        let offset: i32 = args[2].parse().unwrap();
+        Ok(format!("lines=1;next={}\n0|opaque|{driver}|{offset}", if driver == 1 || (driver == 2 && offset == 15) { -1 } else { offset + 1 }))
+    }).unwrap_err();
+    assert!(overflow.0.contains("page limit"), "unexpected overflow error: {}", overflow.0);
+    assert_eq!(overflow_calls.len(), 34);
+
     let (seq, more, lines) = parse_dump("seq=17;more=1\n1|A\n\n2|S");
     assert_eq!((seq, more, lines.len()), (17, true, 2));
     assert_eq!(MAX_LINES, 200);

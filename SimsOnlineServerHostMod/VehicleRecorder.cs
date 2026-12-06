@@ -25,25 +25,54 @@ namespace SimsOnlineServerHost
         {
             internal WeakReference Route;
             internal uint Handle;
-            internal long LastTick = -1L;
             internal Vector3 LastPosition;
         }
 
         private static readonly Dictionary<ulong, Ride> sRides = new Dictionary<ulong, Ride>();
         private static readonly Dictionary<ulong, Moving> sVehicles = new Dictionary<ulong, Moving>();
+        private static readonly Dictionary<ulong, ulong> sReleasedVehicles = new Dictionary<ulong, ulong>();
+        private static readonly Queue<ulong> sReleasedOrder = new Queue<ulong>();
+        private const int MaxReleasedVehicles = 256;
         private static readonly CultureInfo C = CultureInfo.InvariantCulture;
 
-        internal static void Observe(Sim sim)
+        private static void NoteReleasedVehicle(ulong vehicleId, ulong simId)
+        {
+            if (vehicleId == 0uL || simId == 0uL)
+            {
+                return;
+            }
+
+            if (!sReleasedVehicles.ContainsKey(vehicleId))
+            {
+                while (sReleasedOrder.Count >= MaxReleasedVehicles)
+                {
+                    ulong oldest = sReleasedOrder.Dequeue();
+                    sReleasedVehicles.Remove(oldest);
+                }
+
+                sReleasedOrder.Enqueue(vehicleId);
+            }
+
+            sReleasedVehicles[vehicleId] = simId;
+        }
+
+        // Returns true when a dismount ("release") line was emitted so PublishPositions emits
+        // an authoritative standing Pz right after the vehicle release.
+        internal static bool Observe(Sim sim)
         {
             if (!SacsRecorder.RingEnabled || !ServerHostMain.RouteStreamOn || sim == null)
             {
-                return;
+                return false;
             }
 
             try
             {
                 SittingInVehicle posture = sim.Posture as SittingInVehicle;
                 Vehicle vehicle = posture == null ? null : posture.Container as Vehicle;
+                if (vehicle != null && vehicle.HasBeenDestroyed)
+                {
+                    vehicle = null;
+                }
                 // GetInVehicleRouteAction is internal in the shipped gameplay assembly.
                 RouteAction action = sim.RoutingComponent == null ? null : sim.RoutingComponent.GetCurrentRouteAction();
                 bool entering = action != null
@@ -52,7 +81,7 @@ namespace SimsOnlineServerHost
                 sRides.TryGetValue(sim.ObjectId.Value, out previous);
                 if (vehicle == null && !entering && previous == null)
                 {
-                    return;
+                    return false;
                 }
 
                 Ride next = new Ride();
@@ -68,7 +97,7 @@ namespace SimsOnlineServerHost
                 if (previous != null && previous.Vehicle == next.Vehicle && previous.Seat == next.Seat
                     && previous.Phase == next.Phase)
                 {
-                    return;
+                    return false;
                 }
 
                 string line = "Vh|" + sim.ObjectId.Value.ToString(C) + "|" + next.Vehicle.ToString(C)
@@ -76,17 +105,28 @@ namespace SimsOnlineServerHost
                 SacsRecorder.RingLine(line);
                 if (next.Phase == "release")
                 {
+                    NoteReleasedVehicle(next.Vehicle, sim.ObjectId.Value);
                     sRides.Remove(sim.ObjectId.Value);
                     BoundaryState.ForgetKey("Vh|" + sim.ObjectId.Value.ToString(C));
+                    return true;
                 }
                 else
                 {
+                    if (next.Vehicle != 0uL)
+                    {
+                        sReleasedVehicles[next.Vehicle] = sim.ObjectId.Value;
+                    }
+
                     sRides[sim.ObjectId.Value] = next;
                     BoundaryState.Remember(line, 2);
                     if (vehicle != null && !sVehicles.ContainsKey(next.Vehicle))
                     {
                         Moving moving = new Moving();
-                        moving.LastPosition = vehicle.Position;
+                        Vector3 pos = vehicle.Position;
+                        if (!VehicleTravel.IsOutOfWorldPosition(pos.x, pos.y, pos.z))
+                        {
+                            moving.LastPosition = pos;
+                        }
                         sVehicles[next.Vehicle] = moving;
                     }
                 }
@@ -95,6 +135,8 @@ namespace SimsOnlineServerHost
             {
                 SwallowedErrors.Note();
             }
+
+            return false;
         }
 
         internal static void Start(Sims3.SimIFace.Route route)
@@ -114,6 +156,7 @@ namespace SimsOnlineServerHost
                 }
 
                 ulong id = vehicle.ObjectId.Value;
+                RouteMotionRecorder.ArmFollower(id); // the drive is recorded where the native follower reports it (Rm, Re)
                 Moving moving;
                 if (!sVehicles.TryGetValue(id, out moving))
                 {
@@ -123,7 +166,11 @@ namespace SimsOnlineServerHost
 
                 moving.Route = new WeakReference(route);
                 moving.Handle = route.Handle;
-            moving.LastPosition = vehicle.Position;
+                Vector3 startPos = vehicle.Position;
+                if (!VehicleTravel.IsOutOfWorldPosition(startPos.x, startPos.y, startPos.z))
+                {
+                    moving.LastPosition = startPos;
+                }
                 Vector3 goal = route.PlanResult.mDestination;
                 string line = "Vs|" + id.ToString(C) + "|"
                     + (DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond).ToString(C)
@@ -138,8 +185,9 @@ namespace SimsOnlineServerHost
             }
         }
 
-        // Call from the server's simulator-update pump, after Observe for that update. One Vp per
-        // vehicle per simulation tick, independent of how many passengers it has.
+        // Call from the server's simulator-update pump, after Observe for that update: a drive's end (Ve) and the
+        // vehicles to forget. No pose is polled here: a routed vehicle's transform is recorded at the IObjects seam
+        // (RoutedObjectPoseCapture, Ob SetTransform:m), and the client's object playout plays that record.
         internal static void Publish()
         {
             if (!SacsRecorder.RingEnabled || !ServerHostMain.RouteStreamOn)
@@ -155,8 +203,13 @@ namespace SimsOnlineServerHost
                 {
                     Vehicle vehicle = new ObjectGuid(pair.Key).ObjectFromId<Vehicle>();
                     Moving moving = pair.Value;
-                Vector3 p = vehicle == null ? moving.LastPosition : vehicle.Position;
-                moving.LastPosition = p;
+                    bool inWorld = vehicle != null
+                        && !VehicleTravel.IsOutOfWorldPosition(vehicle.Position.x, vehicle.Position.y, vehicle.Position.z);
+                    Vector3 p = inWorld ? vehicle.Position : moving.LastPosition;
+                    if (inWorld)
+                    {
+                        moving.LastPosition = p;
+                    }
                     Sims3.SimIFace.Route route = moving.Route == null ? null : moving.Route.Target as Sims3.SimIFace.Route;
                     if (moving.Route != null && (vehicle == null || route == null || !route.IsActive))
                     {
@@ -180,22 +233,7 @@ namespace SimsOnlineServerHost
                     if (vehicle == null || (moving.Route == null && !occupied))
                     {
                         gone.Add(pair.Key);
-                        BoundaryState.ForgetKey("Vp|" + pair.Key.ToString(C));
-                        continue;
                     }
-
-                    if (moving.LastTick == tick)
-                    {
-                        continue;
-                    }
-
-                    moving.LastTick = tick;
-                    Vector3 f = vehicle.ForwardVector;
-                    string line = "Vp|" + pair.Key.ToString(C) + "|" + tick.ToString(C)
-                        + "|" + p.x.ToString("R", C) + "|" + p.y.ToString("R", C) + "|" + p.z.ToString("R", C)
-                        + "|" + f.x.ToString("R", C) + "|" + f.z.ToString("R", C);
-                    SacsRecorder.RingLine(line);
-                    BoundaryState.Remember(line, 2);
                 }
 
                 for (int i = 0; i < gone.Count; i++)
@@ -218,10 +256,11 @@ namespace SimsOnlineServerHost
             foreach (ulong vehicle in sVehicles.Keys)
             {
                 BoundaryState.ForgetKey("Vs|" + vehicle.ToString(C));
-                BoundaryState.ForgetKey("Vp|" + vehicle.ToString(C));
             }
             sRides.Clear();
             sVehicles.Clear();
+            sReleasedVehicles.Clear();
+            sReleasedOrder.Clear();
         }
 
         internal static bool Concerns(ulong vehicle, Dictionary<ulong, bool> targets)
@@ -236,6 +275,11 @@ namespace SimsOnlineServerHost
                 {
                     return true;
                 }
+            }
+            ulong releasedRider;
+            if (sReleasedVehicles.TryGetValue(vehicle, out releasedRider) && targets.ContainsKey(releasedRider))
+            {
+                return true;
             }
             return false;
         }

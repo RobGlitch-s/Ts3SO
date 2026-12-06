@@ -1,0 +1,1393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sims3Online Launcher</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0f14;
+    --bg-elev: #111720;
+    --glass: rgba(17, 24, 34, 0.82);
+    --glass-strong: rgba(20, 29, 41, 0.94);
+    --card: rgba(22, 30, 42, 0.78);
+    --border: rgba(120, 148, 178, 0.18);
+    --border-bright: rgba(120, 210, 195, 0.35);
+    --fg: #eaf1f8;
+    --fg-muted: #9eb0c3;
+    --fg-dim: #6f8296;
+    --accent: #5eead4;
+    --accent-2: #38bdf8;
+    --accent-text: #07221e;
+    --ok: #6ee7b7;
+    --warn: #fbbf24;
+    --fail: #fb7185;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: "Segoe UI", system-ui, -apple-system, Roboto, Ubuntu, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  :focus-visible,
+  :root[data-gamepad-input] :focus {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    font-family: var(--sans);
+    color: var(--fg);
+    background:
+      radial-gradient(circle at 15% 12%, rgba(56, 189, 248, 0.12), transparent 45%),
+      radial-gradient(circle at 88% 8%, rgba(94, 234, 212, 0.13), transparent 45%),
+      radial-gradient(circle at 50% 100%, rgba(30, 41, 59, 0.55), transparent 60%),
+      var(--bg);
+    line-height: 1.5;
+  }
+
+  .app-shell {
+    display: grid;
+    grid-template-columns: 256px 1fr;
+    min-height: 100vh;
+  }
+
+  /* Dark glass sidebar */
+  aside.sidebar {
+    background: var(--glass);
+    backdrop-filter: blur(18px);
+    border-right: 1px solid var(--border);
+    padding: 20px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 6px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .brand svg {
+    width: 38px;
+    height: 38px;
+    flex-shrink: 0;
+  }
+
+  .brand-title {
+    font-size: 1.08rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin: 0;
+  }
+
+  .version-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 3px;
+    font-size: 0.76rem;
+    color: var(--fg-muted);
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.71rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--fg-muted);
+  }
+
+  .pill.stable { border-color: rgba(110, 231, 183, 0.4); color: var(--ok); background: rgba(110, 231, 183, 0.1); }
+  .pill.beta { border-color: rgba(251, 191, 36, 0.45); color: var(--warn); background: rgba(251, 191, 36, 0.1); }
+  .pill.ok { border-color: rgba(110, 231, 183, 0.4); color: var(--ok); background: rgba(110, 231, 183, 0.1); }
+  .pill.warn { border-color: rgba(251, 191, 36, 0.45); color: var(--warn); background: rgba(251, 191, 36, 0.1); }
+  .pill.fail { border-color: rgba(251, 113, 133, 0.45); color: var(--fail); background: rgba(251, 113, 133, 0.1); }
+  .pill.info { border-color: rgba(56, 189, 248, 0.45); color: var(--accent-2); background: rgba(56, 189, 248, 0.1); }
+
+  nav.nav-tabs {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .nav-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--fg-muted);
+    font: inherit;
+    font-size: 0.9rem;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .nav-btn:hover {
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--fg);
+  }
+
+  .nav-btn.active {
+    background: linear-gradient(135deg, rgba(94, 234, 212, 0.16), rgba(56, 189, 248, 0.12));
+    border-color: var(--border-bright);
+    color: var(--fg);
+  }
+
+  .sidebar-footer {
+    margin-top: auto;
+    padding: 12px;
+    border-radius: 12px;
+    background: rgba(12, 17, 24, 0.72);
+    border: 1px solid var(--border);
+    display: grid;
+    gap: 8px;
+    font-size: 0.8rem;
+  }
+
+  .status-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  /* Main content */
+  main.workspace {
+    padding: 20px 26px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    max-width: 1180px;
+    width: 100%;
+  }
+
+  .update-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 12px 16px;
+    border-radius: 12px;
+    background: linear-gradient(120deg, rgba(56, 189, 248, 0.16), rgba(94, 234, 212, 0.12));
+    border: 1px solid var(--border-bright);
+  }
+
+  .update-banner.visible { display: flex; }
+
+  .banner-copy strong { color: var(--accent); }
+  .banner-copy span { display: block; font-size: 0.82rem; color: var(--fg-muted); }
+
+  .btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  button.btn {
+    font: inherit;
+    font-size: 0.84rem;
+    font-weight: 600;
+    padding: 8px 14px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--fg);
+    cursor: pointer;
+    transition: transform 0.08s ease, border-color 0.15s ease, background 0.15s ease;
+  }
+
+  button.btn:hover:not(:disabled) {
+    border-color: var(--border-bright);
+    background: rgba(255, 255, 255, 0.09);
+  }
+
+  button.btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  button.btn.primary {
+    background: linear-gradient(135deg, var(--accent), #34d399);
+    border-color: transparent;
+    color: var(--accent-text);
+  }
+
+  button.btn.primary:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+
+  button.btn.danger {
+    background: rgba(251, 113, 133, 0.14);
+    border-color: rgba(251, 113, 133, 0.4);
+    color: var(--fail);
+  }
+
+  button.btn.ghost {
+    background: transparent;
+  }
+
+  .tab-panel { display: none; gap: 16px; flex-direction: column; }
+  .tab-panel.active { display: flex; }
+
+  .panel-header h2 {
+    margin: 0;
+    font-size: 1.32rem;
+    letter-spacing: -0.02em;
+  }
+
+  .panel-header p {
+    margin: 4px 0 0;
+    color: var(--fg-muted);
+    font-size: 0.9rem;
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 16px;
+  }
+
+  .card {
+    background: var(--card);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px;
+    display: grid;
+    gap: 14px;
+    align-content: start;
+  }
+
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .card-title h3 {
+    margin: 0;
+    font-size: 1.04rem;
+  }
+
+  .field {
+    display: grid;
+    gap: 5px;
+    font-size: 0.82rem;
+    color: var(--fg-muted);
+  }
+
+  .field[hidden] { display: none; }
+  #sim-list-status:empty { display: none; }
+
+  input, select {
+    width: 100%;
+    font: inherit;
+    font-size: 0.88rem;
+    padding: 9px 11px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: rgba(10, 15, 22, 0.85);
+    color: var(--fg);
+  }
+
+  input:focus, select:focus {
+    border-color: var(--accent);
+  }
+
+  .inline-input {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .inline-input input, .inline-input select { flex: 1; }
+
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .chip {
+    font-size: 0.76rem;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--fg-muted);
+    cursor: pointer;
+  }
+
+  .chip:hover {
+    border-color: var(--border-bright);
+    color: var(--fg);
+  }
+
+  /* Step progress bar */
+  .progress-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px 18px;
+    display: grid;
+    gap: 10px;
+  }
+
+  .steps-track {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 8px;
+  }
+
+  .step-item {
+    padding: 8px 10px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: rgba(12, 17, 24, 0.65);
+    font-size: 0.77rem;
+    color: var(--fg-dim);
+    text-align: center;
+  }
+
+  .step-item.active {
+    border-color: var(--accent-2);
+    color: var(--accent-2);
+    background: rgba(56, 189, 248, 0.1);
+    font-weight: 600;
+  }
+
+  .step-item.done {
+    border-color: rgba(110, 231, 183, 0.45);
+    color: var(--ok);
+    background: rgba(110, 231, 183, 0.08);
+  }
+
+  .checklist {
+    display: grid;
+    gap: 8px;
+  }
+
+  .check-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: rgba(11, 16, 23, 0.7);
+    border: 1px solid var(--border);
+    font-size: 0.85rem;
+  }
+
+  .explain-box {
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    font-size: 0.85rem;
+    color: var(--fg-muted);
+  }
+
+  .log-box {
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    background: #070a0e;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    height: 240px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #cbd5e1;
+  }
+
+  .share-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: rgba(10, 15, 22, 0.9);
+    border: 1px dashed var(--border-bright);
+    font-family: var(--mono);
+    font-size: 0.86rem;
+  }
+
+  .toast {
+    padding: 10px 14px;
+    border-radius: 10px;
+    font-size: 0.84rem;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .toast:not(.visible) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .toast.err { border-color: rgba(251, 113, 133, 0.5); color: var(--fail); background: rgba(251, 113, 133, 0.1); }
+  .toast.ok { border-color: rgba(110, 231, 183, 0.45); color: var(--ok); background: rgba(110, 231, 183, 0.1); }
+
+  /* Modal dialog */
+  .modal::backdrop {
+    background: rgba(4, 7, 11, 0.75);
+    backdrop-filter: blur(6px);
+  }
+
+  .modal {
+    width: min(640px, calc(100% - 40px));
+    color: var(--fg);
+    max-height: 82vh;
+    background: var(--glass-strong);
+    border: 1px solid var(--border-bright);
+    border-radius: 16px;
+    padding: 20px;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .modal[open] { display: flex; }
+
+  .modal-body {
+    overflow-y: auto;
+    padding: 12px;
+    border-radius: 10px;
+    background: rgba(7, 10, 14, 0.8);
+    border: 1px solid var(--border);
+    font-size: 0.86rem;
+    white-space: pre-wrap;
+  }
+
+  @media (max-width: 820px) {
+    .app-shell { grid-template-columns: 1fr; }
+    aside.sidebar { border-right: none; border-bottom: 1px solid var(--border); }
+    .steps-track { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .nav-btn, button.btn { transition: none; }
+    button.btn:hover:not(:disabled) { transform: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="plumbob" x1="12" y1="6" x2="52" y2="58" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#5eead4"/>
+            <stop offset="55%" stop-color="#34d399"/>
+            <stop offset="100%" stop-color="#38bdf8"/>
+          </linearGradient>
+        </defs>
+        <polygon points="32,4 52,32 32,60 12,32" fill="url(#plumbob)" opacity="0.92"/>
+        <polygon points="32,4 52,32 32,32" fill="#ffffff" opacity="0.22"/>
+        <polygon points="32,60 12,32 32,32" fill="#06201c" opacity="0.24"/>
+        <polygon points="32,4 52,32 32,60 12,32" stroke="#ccfbf1" stroke-width="1.5"/>
+      </svg>
+      <div>
+        <h1 class="brand-title">Sims3Online</h1>
+        <div class="version-row">
+          <span id="sidebar-version">v0.1.0</span>
+          <span id="sidebar-channel" class="pill stable">stable</span>
+        </div>
+      </div>
+    </div>
+
+    <nav class="nav-tabs" role="tablist" aria-label="Launcher navigation" aria-orientation="vertical">
+      <button id="nav-play" class="nav-btn active" data-tab="play" role="tab" aria-controls="tab-play" aria-selected="true">Play</button>
+      <button id="nav-setup" class="nav-btn" data-tab="setup" role="tab" aria-controls="tab-setup" aria-selected="false" tabindex="-1">Game Setup</button>
+      <button id="nav-updates" class="nav-btn" data-tab="updates" role="tab" aria-controls="tab-updates" aria-selected="false" tabindex="-1">Updates</button>
+      <button id="nav-settings" class="nav-btn" data-tab="settings" role="tab" aria-controls="tab-settings" aria-selected="false" tabindex="-1">Settings &amp; Logs</button>
+    </nav>
+
+    <div class="sidebar-footer">
+      <div class="status-line">
+        <span style="color:var(--fg-muted)">Game Copy</span>
+        <span id="side-game-pill" class="pill warn">Checking</span>
+      </div>
+      <div class="status-line">
+        <span style="color:var(--fg-muted)">Session</span>
+        <span id="side-session-pill" class="pill">Idle</span>
+      </div>
+      <div class="status-line">
+        <span style="color:var(--fg-muted)">Kit Tools</span>
+        <span id="side-kit-pill" class="pill">Checking</span>
+      </div>
+    </div>
+  </aside>
+
+  <main class="workspace">
+    <div id="update-banner" class="update-banner">
+      <div class="banner-copy">
+        <strong id="banner-title">Update Available</strong>
+        <span id="banner-subtitle">A new release is ready on GitHub.</span>
+      </div>
+      <div class="btn-row">
+        <button class="btn" id="btn-banner-notes">Release Notes</button>
+        <button class="btn primary" id="btn-banner-apply">Update Now</button>
+        <button class="btn ghost" id="btn-banner-dismiss">Dismiss</button>
+      </div>
+    </div>
+
+    <div id="global-toast" class="toast" role="status"></div>
+
+    <!-- TAB 1: PLAY -->
+    <section id="tab-play" class="tab-panel active" role="tabpanel" aria-labelledby="nav-play">
+      <div class="panel-header">
+        <h2>Play Together</h2>
+        <p>Join a friend's Sunset Valley world or host your own multiplayer session.</p>
+      </div>
+
+      <div class="progress-card">
+        <div class="card-title">
+          <strong id="session-stage-text" role="status">Ready to play</strong>
+          <span id="session-pid-badge" class="pill">Idle</span>
+        </div>
+        <div id="session-detail" role="status" hidden></div>
+        <div class="steps-track" id="join-steps-track">
+          <div class="step-item" data-step="Starting The Sims 3">1. Starting The Sims 3</div>
+          <div class="step-item" data-step="Downloading host world">2. Downloading host world</div>
+          <div class="step-item" data-step="Loading world">3. Loading world</div>
+          <div class="step-item" data-step="Joining session">4. Joining session</div>
+          <div class="step-item" data-step="Playing">5. Playing</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <h3>Join a Session</h3>
+            <span class="pill info">Client</span>
+          </div>
+
+          <label class="field">
+            Host Address (IP:Port)
+            <input id="join-server" type="text" placeholder="100.101.102.103:34019">
+          </label>
+
+          <div id="recent-servers-chips" class="chips"></div>
+
+          <div class="grid-2" style="grid-template-columns: 1fr 110px; gap: 10px;">
+            <label class="field">
+              Display Name
+              <input id="join-display" type="text" placeholder="Player">
+            </label>
+            <label class="field">
+              Player Slot
+              <input id="join-player" type="number" min="1" max="16" value="2">
+            </label>
+          </div>
+
+          <div class="field">
+            <label for="join-sim-select">Pick Your Sim</label>
+            <div class="inline-input">
+              <select id="join-sim-select" aria-describedby="sim-list-status" disabled>
+                <option value="">Refresh to see Sims</option>
+              </select>
+              <button class="btn" id="btn-refresh-sims" type="button">Refresh Sims</button>
+            </div>
+            <span id="sim-list-status" role="status"></span>
+          </div>
+
+          <label class="field" id="manual-sim-field">
+            Sim Name or Numeric ID
+            <input id="join-sim-input" type="text" placeholder="e.g. Agnes or 123456789">
+          </label>
+
+          <div class="btn-row">
+            <button class="btn primary" id="btn-join-start" type="button" disabled>Join Session</button>
+            <button class="btn" id="btn-rejoin" type="button" hidden>Retry Previous Join</button>
+            <button class="btn danger" id="btn-session-stop-1" type="button">Stop Session</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <h3>Host a Session</h3>
+            <span class="pill ok">Host</span>
+          </div>
+
+          <label class="field">
+            Save World (.sims3)
+            <select id="host-save">
+              <option value="">(Auto-detect saves)</option>
+            </select>
+          </label>
+
+          <label class="field">
+            Listen Address (Bind IP:Port)
+            <input id="host-bind" type="text" value="0.0.0.0:34019">
+          </label>
+
+          <div>
+            <div style="font-size:0.82rem; color:var(--fg-muted); margin-bottom:5px;">Share with friends</div>
+            <div class="share-box">
+              <span id="host-share-addr">Start server to view share IP:Port</span>
+              <button class="btn" id="btn-copy-share" type="button">Copy</button>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <button class="btn primary" id="btn-host-start" type="button" disabled>Start Server</button>
+            <button class="btn danger" id="btn-session-stop-2" type="button">Stop Session</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: GAME SETUP -->
+    <section id="tab-setup" class="tab-panel" role="tabpanel" aria-labelledby="nav-setup">
+      <div class="panel-header">
+        <h2>Game Setup &amp; Local Compiler</h2>
+        <p>Verify your The Sims 3 (1.67) install and build your multiplayer game patch locally.</p>
+      </div>
+
+      <div class="explain-box">
+        <strong>How local compilation works:</strong> Zero EA game files are distributed by Sims3Online.
+        Your PC verifies your own The Sims 3 1.67 Steam install by SHA-256, extracts your local script assemblies,
+        compiles <code>SimsOnlineGameplay02Cold.package</code> deterministically, and backs up any replaced files so
+        <strong>Uninstall / Restore</strong> can cleanly revert everything.
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <h3>Installation Status</h3>
+            <span id="setup-ready-pill" class="pill warn">Checking</span>
+          </div>
+          <div class="checklist" id="setup-checklist"></div>
+          <div class="btn-row">
+            <button class="btn primary" id="btn-compile-game" type="button">Compile My Game Copy</button>
+            <button class="btn danger" id="btn-uninstall-game" type="button">Uninstall / Restore</button>
+            <button class="btn" id="btn-refresh-setup" type="button">Re-check</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <h3>Compile Output</h3>
+            <span id="compile-stage-pill" class="pill">Idle</span>
+          </div>
+          <div id="setup-log-box" class="log-box">Waiting for setup action...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: UPDATES -->
+    <section id="tab-updates" class="tab-panel" role="tabpanel" aria-labelledby="nav-updates">
+      <div class="panel-header">
+        <h2>Updates</h2>
+        <p>Sync launcher and runtime kits directly from GitHub Releases with SHA-256 verification.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <h3>GitHub Releases Sync</h3>
+          <span id="updates-repo-label" class="pill info">ObsidianNetwork/Sims3Online</span>
+        </div>
+
+        <div class="grid-2">
+          <label class="field">
+            Update Channel
+            <select id="updates-channel">
+              <option value="stable">Stable (recommended)</option>
+              <option value="beta">Beta (includes prereleases)</option>
+            </select>
+          </label>
+          <label class="field">
+            Available Versions
+            <select id="updates-version-picker">
+              <option value="">(Click Check for Updates)</option>
+            </select>
+          </label>
+        </div>
+
+        <div id="updates-summary" style="font-size:0.88rem; color:var(--fg-muted);">
+          Click <strong>Check for Updates</strong> to query GitHub Releases.
+        </div>
+
+        <div class="btn-row">
+          <button class="btn primary" id="btn-check-updates" type="button">Check for Updates</button>
+          <button class="btn" id="btn-apply-update" type="button">Apply Selected Update</button>
+          <button class="btn" id="btn-view-release-notes" type="button">View Release Notes</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: SETTINGS & LOGS -->
+    <section id="tab-settings" class="tab-panel" role="tabpanel" aria-labelledby="nav-settings">
+      <div class="panel-header">
+        <h2>Settings &amp; Logs</h2>
+        <p>Configure local paths, player defaults, and inspect live session logs.</p>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <h3>Launcher Configuration</h3>
+            <span class="pill">launcher.json</span>
+          </div>
+
+          <div class="grid-2" style="gap:10px;">
+            <label class="field">
+              Player Name
+              <input id="cfg-player-name" type="text">
+            </label>
+            <label class="field">
+              Default Player Slot
+              <input id="cfg-player-slot" type="number" min="1" max="16">
+            </label>
+          </div>
+
+          <label class="field">
+            The Sims 3 Game Folder (contains Game\Bin\TS3W.exe)
+            <input id="cfg-game-dir" type="text" placeholder="Auto-detected if blank">
+          </label>
+
+          <label class="field">
+            Sims 3 Profile Folder (Documents\Electronic Arts\The Sims 3)
+            <input id="cfg-profile-dir" type="text" placeholder="Auto-detected if blank">
+          </label>
+
+          <label class="field">
+            Runtime / Kit Folder
+            <input id="cfg-runtime-dir" type="text" placeholder="Auto-detected or managed by Updates">
+          </label>
+
+          <label class="field">
+            Default Host Bind Address
+            <input id="cfg-host-bind" type="text" placeholder="0.0.0.0:34019">
+          </label>
+
+          <label style="display:flex; align-items:center; gap:8px; font-size:0.86rem; color:var(--fg-muted);">
+            <input id="cfg-auto-updates" type="checkbox" style="width:auto;">
+            Automatically check for updates on launch
+          </label>
+
+          <div class="btn-row">
+            <button class="btn primary" id="btn-save-settings" type="button">Save Settings</button>
+            <button class="btn" id="btn-clear-recents" type="button">Clear Recent Servers</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <h3>Live Streaming Logs</h3>
+            <button class="btn" id="btn-copy-logs" type="button">Copy Logs</button>
+          </div>
+          <div id="main-log-box" class="log-box" style="height:360px;">Waiting for logs...</div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Release Notes Modal -->
+<dialog id="notes-modal" class="modal" aria-labelledby="modal-title">
+    <div class="card-title">
+      <h3 id="modal-title" style="margin:0;">Release Notes</h3>
+      <button class="btn" id="btn-close-modal" type="button" autofocus>Close</button>
+    </div>
+    <div id="modal-body" class="modal-body">No release notes loaded.</div>
+    <div class="btn-row" style="justify-content:flex-end;">
+      <button class="btn primary" id="btn-modal-update" type="button">Install This Release</button>
+    </div>
+</dialog>
+
+<script>
+(() => {
+  let state = null;
+  let logCursor = 0;
+  let logLines = [];
+  let cachedUpdate = null;
+  let statusRequest = 0;
+
+  const $ = (id) => document.getElementById(id);
+
+  let toastTimer;
+  function showToast(msg, kind) {
+    const el = $('global-toast');
+    el.className = 'toast visible ' + (kind || 'ok');
+    if (el.textContent !== msg) el.textContent = msg;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.classList.remove('visible');
+      el.textContent = '';
+    }, 6000);
+  }
+
+  async function api(method, url, body) {
+    const opts = { method, headers: {} };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || ('Request failed (' + res.status + ')'));
+    }
+    return data;
+  }
+
+  // Navigation tabs
+  const tabs = Array.from(document.querySelectorAll('[role=tab]'));
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => {
+      for (const candidate of tabs) {
+        const selected = candidate === tab;
+        candidate.classList.toggle('active', selected);
+        candidate.setAttribute('aria-selected', String(selected));
+        candidate.tabIndex = selected ? 0 : -1;
+        $(candidate.getAttribute('aria-controls')).classList.toggle('active', selected);
+      }
+    });
+    tab.addEventListener('keydown', (event) => {
+      let next;
+      switch (event.key) {
+        case 'ArrowDown': next = tabs[(index + 1) % tabs.length]; break;
+        case 'ArrowUp': next = tabs[(index + tabs.length - 1) % tabs.length]; break;
+        case 'Home': next = tabs[0]; break;
+        case 'End': next = tabs[tabs.length - 1]; break;
+        default: return;
+      }
+      event.preventDefault();
+      next.focus();
+      next.click();
+    });
+  });
+
+  function setPill(el, text, cls) {
+    el.textContent = text;
+    el.className = 'pill ' + (cls || '');
+  }
+
+  function updateOptions(select, choices, fallback = '') {
+    if (select.options.length === choices.length && choices.every(([value, label], i) =>
+      select.options[i].value === value && select.options[i].text === label)) return;
+    const keep = select.value || fallback;
+    select.replaceChildren(...choices.map(([value, label]) => new Option(label, value)));
+    if (choices.some(([value]) => value === keep)) select.value = keep;
+  }
+
+  function renderStatus(data) {
+    const previousConfig = state && state.config;
+    state = data;
+    const cfg = data.config || {};
+    const det = data.detection || {};
+    const game = det.game || {};
+    const prof = det.profile || {};
+    const rt = det.runtime || {};
+    const sess = data.session || {};
+
+    $('sidebar-version').textContent = 'v' + (data.version || '0.1.0');
+    const ch = cfg.update_channel || 'stable';
+    setPill($('sidebar-channel'), ch, ch === 'beta' ? 'beta' : 'stable');
+    $('updates-repo-label').textContent = cfg.release_repo || 'ObsidianNetwork/Sims3Online';
+
+    if (prof.ready_to_play && game.version_ok) {
+      setPill($('side-game-pill'), 'Ready', 'ok');
+      setPill($('setup-ready-pill'), 'Ready to Play', 'ok');
+    } else if (game.detected) {
+      setPill($('side-game-pill'), 'Needs Compile', 'warn');
+      setPill($('setup-ready-pill'), 'Compile Required', 'warn');
+    } else {
+      setPill($('side-game-pill'), 'Not Found', 'fail');
+      setPill($('setup-ready-pill'), 'TS3 Missing', 'fail');
+    }
+
+    setPill($('side-kit-pill'), rt.join_ready || rt.compiler_ready ? 'Found' : 'Missing',
+      rt.join_ready || rt.compiler_ready ? 'ok' : 'warn');
+
+    const stage = sess.stage || (sess.active ? 'Starting' : 'Ready to play');
+    if (sess.active) {
+      let label = 'Joining';
+      if (sess.kind === 'host') label = stage.startsWith('Hosting') ? 'Hosting' : 'Starting';
+      else if (stage === 'Playing') label = 'Playing';
+      else if (stage === 'Sim claim refused') label = 'Claim refused';
+      setPill($('side-session-pill'), label, stage === 'Sim claim refused' ? 'warn' : 'info');
+      setPill($('session-pid-badge'), 'PID ' + sess.pid, 'info');
+    } else {
+      setPill($('side-session-pill'), sess.error ? stage : 'Idle', sess.error ? 'warn' : '');
+      setPill($('session-pid-badge'), sess.stage || 'Idle', '');
+    }
+    if ($('session-stage-text').textContent !== stage) $('session-stage-text').textContent = stage;
+    const detail = sess.error || (stage === 'Sim claim refused'
+      ? 'Stop the session, refresh the Sim list, and choose an available Sim.' : '');
+    $('session-detail').hidden = !detail;
+    if ($('session-detail').textContent !== detail) $('session-detail').textContent = detail;
+    const retry = $('btn-rejoin');
+    retry.hidden = sess.active || !sess.retry_join;
+    const retryLabel = sess.sim_name ? 'Retry as ' + sess.sim_name : 'Retry Previous Join';
+    if (retry.textContent !== retryLabel) retry.textContent = retryLabel;
+    updateSessionActions();
+
+    if (sess.share_address) {
+      $('host-share-addr').textContent = sess.share_address;
+    }
+
+    // Join step progress bar
+    const stages = ['Starting The Sims 3', 'Downloading host world', 'Loading world', 'Joining session', 'Playing'];
+    const curIdx = stages.indexOf(sess.stage);
+    document.querySelectorAll('#join-steps-track .step-item').forEach((el, idx) => {
+      el.classList.remove('active', 'done');
+      if (sess.active && curIdx >= 0) {
+        if (idx < curIdx) el.classList.add('done');
+        else if (idx === curIdx) el.classList.add('active');
+      }
+    });
+
+    // Populate form defaults if empty
+    const oldServer = $('join-server').value;
+    const oldSlot = $('join-player').value;
+    if (!$('join-server').dataset.dirty && !oldServer && cfg.last_server) $('join-server').value = cfg.last_server;
+    if (!$('join-display').value && cfg.player_name) $('join-display').value = cfg.player_name;
+    if (!$('join-player').dataset.dirty) $('join-player').value = cfg.player_slot || 2;
+    if (oldServer !== $('join-server').value || oldSlot !== $('join-player').value) resetSimChoices();
+    if (!$('host-bind').dataset.dirty) $('host-bind').value = cfg.host_bind || '0.0.0.0:34019';
+
+    // Recent server chips
+    const chips = $('recent-servers-chips');
+    const recentServers = cfg.recent_servers || [];
+    const oldServers = (previousConfig && previousConfig.recent_servers) || [];
+    if (oldServers.length !== recentServers.length || recentServers.some((srv, i) => srv !== oldServers[i])) {
+      const focusedServer = chips.contains(document.activeElement) ? document.activeElement.textContent : null;
+      chips.replaceChildren(...recentServers.map((srv) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'chip';
+        b.textContent = srv;
+        b.addEventListener('click', () => {
+          if ($('join-server').value === srv) return;
+          $('join-server').value = srv;
+          $('join-server').dispatchEvent(new Event('input'));
+        });
+        return b;
+      }));
+      if (focusedServer !== null) {
+        const nextIndex = recentServers.indexOf(focusedServer);
+        (chips.children[nextIndex] || $('join-server')).focus();
+      }
+    }
+
+    // Host saves dropdown
+    const saves = prof.saves || [];
+    updateOptions($('host-save'), saves.length ? saves.map(save => [save, save])
+      : [['', '(No .sims3 saves found in profile)']], cfg.last_save);
+
+    // Setup checklist
+    const rows = [
+      ['The Sims 3 (1.67 Steam)', game.detected ? (game.version_ok ? 'Verified (1.67)' : 'Hash Mismatch') : 'Not Found', game.version_ok ? 'ok' : 'fail'],
+      ['SimLink.asi in Game\\Bin', game.simlink_asi_installed ? 'Installed' : 'Not Installed', game.simlink_asi_installed ? 'ok' : 'warn'],
+      ['Mods\\Resource.cfg', prof.resource_cfg_installed ? 'Installed' : 'Not Installed', prof.resource_cfg_installed ? 'ok' : 'warn'],
+      ['Compiled Fork (SimsOnlineGameplay02Cold.package)', prof.fork_package_installed ? 'Installed' : 'Needs Compile', prof.fork_package_installed ? 'ok' : 'warn'],
+      ['Server Host Mod (SimsOnlineServerHostMod.package)', prof.host_mod_installed ? 'Installed' : 'Not Installed', prof.host_mod_installed ? 'ok' : 'warn'],
+      ['Compiler Kit Scripts (install.ps1 / build-fork.ps1)', rt.compiler_ready ? 'Ready' : 'Missing', rt.compiler_ready ? 'ok' : 'warn'],
+    ];
+    const list = $('setup-checklist');
+    list.innerHTML = '';
+    rows.forEach(([label, val, cls]) => {
+      const row = document.createElement('div');
+      row.className = 'check-row';
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = label;
+      const pillSpan = document.createElement('span');
+      pillSpan.className = 'pill ' + cls;
+      pillSpan.textContent = val;
+      row.append(nameSpan, pillSpan);
+      list.appendChild(row);
+    });
+
+    // Settings inputs (only populate when not actively edited)
+    if (!$('cfg-player-name').dataset.dirty) $('cfg-player-name').value = cfg.player_name || '';
+    if (!$('cfg-player-slot').dataset.dirty) $('cfg-player-slot').value = cfg.player_slot || 2;
+    if (!$('cfg-game-dir').dataset.dirty) $('cfg-game-dir').value = cfg.game_dir || game.game_dir || '';
+    if (!$('cfg-profile-dir').dataset.dirty) $('cfg-profile-dir').value = cfg.profile_dir || prof.profile_dir || '';
+    if (!$('cfg-runtime-dir').dataset.dirty) $('cfg-runtime-dir').value = cfg.runtime_dir || rt.runtime_dir || '';
+    if (!$('cfg-host-bind').dataset.dirty) $('cfg-host-bind').value = cfg.host_bind || '0.0.0.0:34019';
+    if (!$('cfg-auto-updates').dataset.dirty) $('cfg-auto-updates').checked = cfg.auto_check_updates !== false;
+    if (!$('updates-channel').dataset.dirty) $('updates-channel').value = ch;
+
+    if (data.update) renderUpdateResult(data.update);
+  }
+
+  function renderUpdateResult(up) {
+    cachedUpdate = up;
+    $('updates-summary').textContent = up.message || '';
+    const rels = up.releases || [];
+    updateOptions($('updates-version-picker'), rels.length
+      ? rels.map(r => [r.tag_name, r.tag_name + ' [' + r.channel + '] — ' + (r.name || r.tag_name)])
+      : [['', 'No releases published yet']]);
+
+    const banner = $('update-banner');
+    const dismissed = state && state.config ? state.config.dismissed_release_notes : null;
+    if (up.update_available && up.latest && up.latest.tag_name !== dismissed) {
+      $('banner-title').textContent = 'Update Available: ' + up.latest.tag_name;
+      $('banner-subtitle').textContent = up.message;
+      banner.classList.add('visible');
+    } else {
+      banner.classList.remove('visible');
+    }
+  }
+
+  async function refreshStatus() {
+    const request = ++statusRequest;
+    try {
+      const data = await api('GET', '/api/status');
+      if (request === statusRequest) renderStatus(data);
+    } catch (e) {
+      if (request === statusRequest) showToast(e.message, 'err');
+    }
+  }
+
+  async function pollLogs() {
+    try {
+      const snap = await api('GET', '/api/logs?since=' + logCursor);
+      if (snap.next_since > logCursor) logCursor = snap.next_since;
+      if (snap.lines && snap.lines.length > 0) {
+        snap.lines.forEach((entry) => {
+          logLines.push('[' + entry.stream + '] ' + entry.line);
+        });
+        if (logLines.length > 800) logLines = logLines.slice(-800);
+        const text = logLines.join('\n');
+        $('main-log-box').textContent = text;
+        $('setup-log-box').textContent = text;
+        $('main-log-box').scrollTop = $('main-log-box').scrollHeight;
+        $('setup-log-box').scrollTop = $('setup-log-box').scrollHeight;
+      }
+      if (snap.job) {
+        const pill = $('compile-stage-pill');
+        setPill(pill, snap.job.stage || snap.job.phase,
+          snap.job.phase === 'failed' ? 'fail' : (snap.job.phase === 'succeeded' ? 'ok' : 'info'));
+      }
+    } catch (_) {}
+  }
+
+  // Dirty trackers for inputs
+  ['join-server', 'join-player', 'host-bind', 'cfg-player-name', 'cfg-player-slot', 'cfg-game-dir',
+   'cfg-profile-dir', 'cfg-runtime-dir', 'cfg-host-bind', 'cfg-auto-updates', 'updates-channel'].forEach((id) => {
+    $(id).addEventListener('input', () => { $(id).dataset.dirty = '1'; });
+  });
+
+  let simRequest = 0;
+  let startPending = false;
+  const simPicker = $('join-sim-select');
+  const manualSim = $('join-sim-input');
+  const simStatus = $('sim-list-status');
+
+  function selectedSim() {
+    if (!$('manual-sim-field').hidden) return manualSim.value.trim();
+    const opt = simPicker.selectedOptions[0];
+    return opt && !opt.disabled ? opt.value : '';
+  }
+
+  function updateSessionActions() {
+    const slot = $('join-player');
+    const busy = !state || state.session?.active || startPending;
+    $('btn-host-start').disabled = busy;
+    $('btn-rejoin').disabled = busy || !state?.session?.retry_join;
+    $('btn-join-start').disabled = busy || !$('join-server').value.trim() ||
+      !slot.value || !slot.validity.valid || !selectedSim();
+  }
+
+  function resetSimChoices() {
+    simRequest++;
+    simPicker.replaceChildren(new Option('Refresh to see Sims', ''));
+    simPicker.disabled = true;
+    manualSim.value = '';
+    $('manual-sim-field').hidden = false;
+    simStatus.textContent = '';
+    $('btn-refresh-sims').disabled = false;
+    updateSessionActions();
+  }
+
+  $('join-server').addEventListener('input', resetSimChoices);
+  $('join-player').addEventListener('input', resetSimChoices);
+  simPicker.addEventListener('change', updateSessionActions);
+  manualSim.addEventListener('input', updateSessionActions);
+
+  $('btn-refresh-sims').addEventListener('click', async () => {
+    const server = $('join-server').value.trim();
+    const slot = $('join-player');
+    if (!server) { simStatus.textContent = 'Enter the host address first.'; return; }
+    if (!slot.value || !slot.reportValidity()) { simStatus.textContent = 'Choose a player slot from 1 to 16.'; return; }
+    const player = String(slot.valueAsNumber);
+    const previous = selectedSim();
+    const request = ++simRequest;
+    simPicker.replaceChildren(new Option('Loading Sims…', ''));
+    simPicker.disabled = true;
+    $('manual-sim-field').hidden = true;
+    simStatus.textContent = 'Checking who is available…';
+    $('btn-refresh-sims').disabled = true;
+    updateSessionActions();
+    try {
+      const res = await api('GET', '/api/sims?server=' + encodeURIComponent(server) + '&player=' + encodeURIComponent(player));
+      if (request !== simRequest) return;
+      const options = res.sims.map(sim => {
+        const yours = sim.owner != null && String(sim.owner) === player;
+        const owner = sim.owner == null ? 'Available' : yours ? 'Yours' : 'Player ' + sim.owner;
+        const opt = new Option(sim.name + ' — ' + owner, sim.id);
+        opt.disabled = sim.owner != null && !yours;
+        return opt;
+      });
+      const ownSim = res.sims.find(sim => sim.owner != null && String(sim.owner) === player);
+      const preferred = options.find(opt => opt.value === previous && !opt.disabled);
+      const firstFree = options.find(opt => !opt.disabled);
+      simPicker.replaceChildren(...options);
+      if (firstFree) {
+        simPicker.value = preferred ? preferred.value : ownSim ? ownSim.id : firstFree.value;
+        simPicker.disabled = false;
+        simStatus.textContent = options.filter(opt => !opt.disabled).length + ' of ' + options.length + ' available to you.';
+      } else {
+        simPicker.insertBefore(new Option('No available Sims', ''), simPicker.firstChild);
+        simPicker.value = '';
+        simPicker.disabled = options.length === 0;
+        manualSim.value = '';
+        $('manual-sim-field').hidden = options.length > 0;
+        simStatus.textContent = options.length ? 'All Sims belong to other players. Refresh to check again.' :
+          'The host returned an empty list. Refresh when the world is ready.';
+      }
+    } catch (e) {
+      if (request !== simRequest) return;
+      resetSimChoices();
+      simStatus.textContent = e.message + ' Refresh to retry or enter a Sim manually.';
+    } finally {
+      if (request === simRequest) {
+        $('btn-refresh-sims').disabled = false;
+        updateSessionActions();
+      }
+    }
+  });
+
+  async function startSession(kind, request) {
+    if (!state || !request || startPending || state.session?.active) return;
+    startPending = true;
+    updateSessionActions();
+    try {
+      const data = await api('POST', '/api/' + kind, request);
+      if (data.session) {
+        ++statusRequest;
+        renderStatus({ ...state, session: data.session });
+      }
+      showToast(kind === 'join' ? 'Joining session...' : 'Starting dedicated server...', 'ok');
+      await refreshStatus();
+    } catch (e) {
+      showToast(e.message, 'err');
+    } finally {
+      startPending = false;
+      updateSessionActions();
+    }
+  }
+
+  $('btn-join-start').addEventListener('click', () => {
+    if (!$('btn-join-start').disabled) startSession('join', {
+      server: $('join-server').value.trim(),
+      sim: selectedSim(),
+      player: Number($('join-player').value || 2),
+      display: $('join-display').value.trim()
+    });
+  });
+
+  $('btn-rejoin').addEventListener('click', () => {
+    startSession('join', state?.session?.retry_join);
+  });
+  $('btn-host-start').addEventListener('click', () => {
+    startSession('host', { save: $('host-save').value, bind: $('host-bind').value.trim() });
+  });
+
+  async function stopSession() {
+    try {
+      const res = await api('POST', '/api/stop', {});
+      showToast(res.stopped_pid ? ('Stopped session PID ' + res.stopped_pid) : 'No active session.', 'ok');
+      await refreshStatus();
+    } catch (e) {
+      showToast(e.message, 'err');
+    }
+  }
+  $('btn-session-stop-1').addEventListener('click', stopSession);
+  $('btn-session-stop-2').addEventListener('click', stopSession);
+
+  $('btn-copy-share').addEventListener('click', async () => {
+    const txt = $('host-share-addr').textContent;
+    if (navigator.clipboard) await navigator.clipboard.writeText(txt).catch(() => {});
+    showToast('Copied: ' + txt, 'ok');
+  });
+
+  $('btn-compile-game').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/compile', {});
+      showToast('Local game compilation started — watch Compile Output.', 'ok');
+    } catch (e) {
+      showToast(e.message, 'err');
+    }
+  });
+
+  $('btn-uninstall-game').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/uninstall', {});
+      showToast('Uninstall / restore started.', 'ok');
+    } catch (e) {
+      showToast(e.message, 'err');
+    }
+  });
+
+  $('btn-refresh-setup').addEventListener('click', refreshStatus);
+
+  async function checkUpdates() {
+    try {
+      const ch = $('updates-channel').value;
+      const res = await api('POST', '/api/updates/check', { channel: ch });
+      renderUpdateResult(res);
+      showToast(res.message, 'ok');
+    } catch (e) {
+      showToast(e.message, 'err');
+    }
+  }
+  $('btn-check-updates').addEventListener('click', checkUpdates);
+
+  async function applySelectedUpdate(tag) {
+    try {
+      await api('POST', '/api/updates/apply', {
+        channel: $('updates-channel').value,
+        version: tag || $('updates-version-picker').value || undefined
+      });
+      showToast('Downloading and SHA-256 verifying release...', 'ok');
+    } catch (e) {
+      showToast(e.message, 'err');
+    }
+  }
+  $('btn-apply-update').addEventListener('click', () => applySelectedUpdate());
+  $('btn-banner-apply').addEventListener('click', () => {
+    const tag = cachedUpdate && cachedUpdate.latest ? cachedUpdate.latest.tag_name : undefined;
+    applySelectedUpdate(tag);
+  });
+
+  function openReleaseNotesModal() {
+    const pickerTag = $('updates-version-picker').value;
+    const rel = (cachedUpdate && cachedUpdate.releases || []).find((r) => r.tag_name === pickerTag)
+      || (cachedUpdate && cachedUpdate.latest);
+    if (!rel) {
+      $('modal-title').textContent = 'Release Notes';
+      $('modal-body').textContent = 'No release notes available yet. Click Check for Updates first.';
+      $('btn-modal-update').style.display = 'none';
+    } else {
+      $('modal-title').textContent = rel.name + ' (' + rel.tag_name + ')';
+      $('modal-body').textContent = rel.body || '(No release notes provided.)';
+      $('btn-modal-update').style.display = 'inline-flex';
+      $('btn-modal-update').onclick = () => {
+        $('notes-modal').close();
+        applySelectedUpdate(rel.tag_name);
+      };
+    }
+    $('notes-modal').showModal();
+    const body = $('modal-body');
+    body.tabIndex = body.scrollHeight > body.clientHeight ? 0 : -1;
+  }
+  $('btn-view-release-notes').addEventListener('click', openReleaseNotesModal);
+  $('btn-banner-notes').addEventListener('click', openReleaseNotesModal);
+  $('btn-close-modal').addEventListener('click', () => $('notes-modal').close());
+  $('notes-modal').addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    const stops = Array.from($('notes-modal').querySelectorAll('button:not(:disabled), [tabindex="0"]'))
+      .filter(el => el.getClientRects().length > 0);
+    const first = stops[0], last = stops[stops.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+
+  $('btn-banner-dismiss').addEventListener('click', async () => {
+    const tag = cachedUpdate && cachedUpdate.latest ? cachedUpdate.latest.tag_name : '';
+    if (tag) await api('POST', '/api/updates/dismiss', { tag }).catch(() => {});
+    $('update-banner').classList.remove('visible');
+    await refreshStatus();
+  });
+
+  $('btn-save-settings').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/config', {
+        player_name: $('cfg-player-name').value.trim(),
+        player_slot: Number($('cfg-player-slot').value || 2),
+        game_dir: $('cfg-game-dir').value.trim(),
+        profile_dir: $('cfg-profile-dir').value.trim(),
+        runtime_dir: $('cfg-runtime-dir').value.trim(),
+        host_bind: $('cfg-host-bind').value.trim(),
+        update_channel: $('updates-channel').value,
+        auto_check_updates: $('cfg-auto-updates').checked
+      });
+      ['cfg-player-name', 'cfg-player-slot', 'cfg-game-dir', 'cfg-profile-dir', 'cfg-runtime-dir', 'cfg-host-bind',
+       'cfg-auto-updates', 'updates-channel']
+        .forEach((id) => { delete $(id).dataset.dirty; });
+      showToast('Settings saved to launcher.json.', 'ok');
+      await refreshStatus();
+    } catch (e) {
+      showToast(e.message, 'err');
+    }
+  });
+
+  $('btn-clear-recents').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/config', { last_server: '', recent_servers: [] });
+      showToast('Recent servers cleared.', 'ok');
+      await refreshStatus();
+    } catch (e) {
+      showToast(e.message, 'err');
+    }
+  });
+
+  $('btn-copy-logs').addEventListener('click', async () => {
+    const txt = $('main-log-box').textContent;
+    if (navigator.clipboard) await navigator.clipboard.writeText(txt).catch(() => {});
+    showToast('Logs copied to clipboard.', 'ok');
+  });
+
+  // Initial load + polling
+  refreshStatus().then(() => {
+    if (state && state.config && state.config.auto_check_updates) {
+      api('POST', '/api/updates/check', { channel: state.config.update_channel || 'stable' })
+        .then(renderUpdateResult)
+        .catch(() => {});
+    }
+  });
+  pollLogs();
+  setInterval(refreshStatus, 2500);
+  setInterval(pollLogs, 1200);
+})();
+</script>
+<script src="/gamepad.js" defer></script>
+</body>
+</html>

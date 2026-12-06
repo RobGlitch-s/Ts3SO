@@ -10,14 +10,7 @@
     "Pablo",
     "Iliana"
   ],
-  "start": {
-    "Iliana": [
-      1257.3,
-      1206.0,
-      0.0,
-      1.0
-    ]
-  },
+  "start": "langeraks",
   "player2": "Iliana",
   "steps": [
     "act:Jennifer lot:9038443088839058560 GoToLot --clear --wait 30",
@@ -46,5 +39,5 @@
     "nonotice:2:Can't do",
     "drivers"
   ],
-  "expect": "known-failing: GoToLot drives for a far lot and vehicle presentation is open; this run says whether 164 m and 319 m are walks or drives. Tickets: (vehicle presentation), ."
+  "expect": "known-failing: the walk to the park still drives for part of the way and the client's copy jumps on the vehicle machine f974c01809e2e249:577793763 (SittingInVehicle; suite 11: 1.73 m and 5.94 m on client 1, 3.38 m on client 2) after closed. Tickets: (vehicle jumps), (separate lots)."
 }

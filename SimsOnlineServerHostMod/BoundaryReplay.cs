@@ -25,7 +25,10 @@ namespace SimsOnlineServerHost
             public long LotApplied;
             public long OtherApplied; // calls other than placements (a scenario asserts a setter reached the client)
             public string LastOther = "-";
-            public string LastLot = "-"; // the last lot-keyed method applied (Wl): scenarios burnt-floor, holiday-lights
+            public string LastLot = "-"; // the last lot-keyed method applied (Wl)
+            // Lot-keyed calls applied, per method (Wl): scenario holiday-lights asks for its own method's count. The
+            // last one alone is whichever lot line came last, and the game sends floor features at any time.
+            public readonly Dictionary<string, long> LotCalls = new Dictionary<string, long>();
 
             public Target(Type iface, FieldInfo holder)
             {
@@ -206,6 +209,9 @@ namespace SimsOnlineServerHost
                 target.Applied++;
                 target.LotApplied++;
                 target.LastLot = method.Name;
+                long calls;
+                target.LotCalls.TryGetValue(method.Name, out calls);
+                target.LotCalls[method.Name] = calls + 1L;
                 return true;
             }
             catch (Exception)
@@ -260,7 +266,35 @@ namespace SimsOnlineServerHost
                     args[i + 1] = Parse(f[4 + i], codes[i], ps[i + 1].ParameterType, alias);
                 }
 
+                bool checkedOutOfWorld = false;
+                if ((name == "SetPosition" || name == "ObjectSetPosition") && args.Length >= 2 && args[1] is Vector3)
+                {
+                    checkedOutOfWorld = true;
+                    Vector3 targetPos = (Vector3)args[1];
+                    if (VehicleTravel.IsOutOfWorldPosition(targetPos.x, targetPos.y, targetPos.z))
+                    {
+                        ServerHostMain.DetachSimsFromParent(obj, false);
+                    }
+                }
+                else if (name == "SetTransform" && args.Length >= 2 && args[1] is Matrix44)
+                {
+                    checkedOutOfWorld = true;
+                    Matrix44 targetMat = (Matrix44)args[1];
+                    if (VehicleTravel.IsOutOfWorldPosition(targetMat.pos.x, targetMat.pos.y, targetMat.pos.z))
+                    {
+                        ServerHostMain.DetachSimsFromParent(obj, false);
+                    }
+                }
+
                 method.Invoke(target.Instance, args);
+                if (!checkedOutOfWorld && IsPlacement(name) && Sims3.SimIFace.Objects.IsValid(obj))
+                {
+                    Vector3 placed = Sims3.SimIFace.Objects.GetPosition(obj);
+                    if (VehicleTravel.IsOutOfWorldPosition(placed.x, placed.y, placed.z))
+                    {
+                        ServerHostMain.DetachSimsFromParent(obj, false);
+                    }
+                }
                 target.Applied++;
                 if (!IsPlacement(name))
                 {
@@ -277,11 +311,30 @@ namespace SimsOnlineServerHost
             }
         }
 
+        // "SetFloorFeatures:3+LotSnowUpdate:1", or "-": one count per lot-keyed method applied, in name order.
+        private static string LotCallsText(Target target)
+        {
+            if (target.LotCalls.Count == 0)
+            {
+                return "-";
+            }
+
+            List<string> names = new List<string>(target.LotCalls.Keys);
+            names.Sort(StringComparer.Ordinal);
+            for (int i = 0; i < names.Count; i++)
+            {
+                names[i] = names[i] + ":" + target.LotCalls[names[i]].ToString(CultureInfo.InvariantCulture);
+            }
+
+            return string.Join("+", names.ToArray());
+        }
+
         internal static string Report(Target target)
         {
             CultureInfo c = CultureInfo.InvariantCulture;
             return "applied:" + target.Applied.ToString(c) + "/failed:" + target.Failed.ToString(c) + "/walking:" + target.Walking.ToString(c)
-                + "/lots:" + target.LotApplied.ToString(c) + "/other:" + target.OtherApplied.ToString(c) + "/lastOther:" + target.LastOther + "/lastLot:" + target.LastLot;
+                + "/lots:" + target.LotApplied.ToString(c) + "/other:" + target.OtherApplied.ToString(c) + "/lastOther:" + target.LastOther + "/lastLot:" + target.LastLot
+                + "/lotCalls:" + LotCallsText(target);
         }
     }
 }

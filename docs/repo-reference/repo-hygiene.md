@@ -26,6 +26,8 @@ To extend the scanner, add focused tests to `scripts/proprietary_input_guard_tes
 
 `scripts/check_docs.py` detects broken relative links, invalid local Markdown heading fragments, and stale repository paths mentioned in backticks. `--anchors` checks heading fragments; `--strict` turns stale path mentions from warnings into errors; `--json` emits a machine-readable report; optional paths narrow the scope. CI runs strict anchor checking over the public documentation and selected READMEs, then independently runs `mkdocs build --strict`.
 
+`scripts/doc_gaps.py` covers what that checker cannot see: scripts and tools that no page names, pages left behind by the source they name, file counts that no longer match git, and tools or flags a branch adds without a page. `python scripts/dev.py check` and the `docs-check` workflow run it; a tool added without a page fails a pull request, the standing backlog only prints. The command center shows the same totals under `sim_docs`.
+
 Validate this section and the checker itself with:
 
 ```sh

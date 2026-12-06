@@ -66,6 +66,23 @@ __pycache__/
 
 # Scratch experiments (tracked tooling remains tracked)
 /scratch/*
+# The gameplay-fork build chain is ours and tracked; the public mirror denies scratch/.
+!/scratch/GameplayForkMultipartLoader.cs
+!/scratch/apply-g02-route-slice.py
+!/scratch/apply-g02-seating-slice.py
+!/scratch/build-g02-cs73.ps1
+!/scratch/check-g02-contracts.ps1
+!/scratch/check-g02-startup.ps1
+!/scratch/deploy-g02-cold.ps1
+!/scratch/fix_g02_wave5.py
+!/scratch/g02_overlay.py
+!/scratch/load_g02_fork.py
+!/scratch/prepare-g02-cold.ps1
+!/scratch/restore-g02-metadata.ps1
+!/scratch/ui_fork.py
+!/scratch/ui_fork/
+/scratch/ui_fork/*
+!/scratch/ui_fork/SimsOnlineDialogHook.cs
 
 # Rust build output
 rust/**/target*/

@@ -17,6 +17,11 @@ rerunning interaction implementation on clients.
 generate competing outcomes.
 - Keep presentation records ordered; do not coalesce emitted interaction
 events if that changes replay semantics.
+- Clients can show different native postures for distant town Sims. When a
+  town Sim enters an active player's lot or street interest, the shared recorder
+  samples its current posture and container. The resulting ordered event reaches
+  the connected presenters through their normal history and join gates. A Sim
+  that stays in another player's active area remains on the existing stream.
 - Treat local menu construction as a separate UI consistency problem. Mirror
 state read by menu tests where practical and relay server refusals when local
 tests disagree.

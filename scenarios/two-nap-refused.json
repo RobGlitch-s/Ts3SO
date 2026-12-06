@@ -13,7 +13,7 @@
     "notice:2:20:Can't do",
     "sleep:3",
     "menudiff:2:Pablo:id:7787005372684539664:only=Nap",
-    "probe:server:scratch/CancelAllProbe.cs",
+    "probe:server:scenarios/probes/CancelAllProbe.cs",
     "sleep:12",
     "menudiff:2:Pablo:id:7787005372684539664:only=Nap"
   ],

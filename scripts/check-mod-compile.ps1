@@ -47,14 +47,25 @@ $References = @(
     "scripts_00.dll", "scripts_01.dll", "scripts_02.dll",
     "gameplay_00.dll", "gameplay_01.dll", "gameplay_02.dll", "gameplay_03.dll"
 ) | ForEach-Object { Join-Path $Assemblies $_ }
-foreach ($r in $References) {
+$CoreReferences = @(
+    "simcore_00.dll", "simcore_01.dll", "simcore_02.dll"
+) | ForEach-Object { Join-Path $Assemblies $_ }
+$presentationSources = @()
+$presentationDir = Join-Path $ModRoot "Presentation"
+if (Test-Path $presentationDir) {
+    $presentationSources = @(Get-ChildItem $presentationDir -Filter "*.cs" -File | ForEach-Object { $_.FullName })
+}
+$requiredRefs = if ($presentationSources.Count -gt 0) { $CoreReferences + $References } else { $References }
+foreach ($r in $requiredRefs) {
     if (-not (Test-Path $r)) {
         Stop-Gate "missing reference assembly $r"
     }
 }
 
 $refArgs = $References | ForEach-Object { "/reference:$_" }
+$presentationRefArgs = ($CoreReferences + $References) | ForEach-Object { "/reference:$_" }
 $failed = $false
+$shellFailed = $false
 
 # Step 1: swappable handler assembly (Handlers/*.cs, engine refs only) -- same as
 # make-handlers.ps1 -DllOnly but into scratch output.
@@ -73,15 +84,29 @@ if ($handlerSources) {
 $shellSources = Get-ChildItem $ModRoot -Filter "*.cs" -File |
     Where-Object { $_.Name -ne "Sims3PackageBuilder.cs" } |
     ForEach-Object { $_.FullName }
+$shellOut = Join-Path $OutDir 'gate-shell.dll'
 Write-Host "gate: compiling $($shellSources.Count) shell source(s)..."
 $cscArgs = @("/nologo", "/target:library", "/platform:x86", "/optimize+",
-           "/out:$(Join-Path $OutDir 'gate-shell.dll')") + $refArgs + $shellSources
+           "/out:$shellOut") + $refArgs + $shellSources
 & $csc.Exe @($csc.Args) @cscArgs
-if ($LASTEXITCODE -ne 0) { $failed = $true }
+if ($LASTEXITCODE -ne 0) {
+    $failed = $true
+    $shellFailed = $true
+}
+
+# Step 3: client presentation module (Presentation/*.cs) -- matches build-presentation-module.ps1
+# (/nostdlib+ /noconfig against TS3 simcore + engine refs + compiled shell).
+if ($presentationSources.Count -gt 0 -and -not $shellFailed) {
+    Write-Host "gate: compiling $($presentationSources.Count) presentation source(s)..."
+    $cscArgs = @("/nostdlib+", "/noconfig", "/nologo", "/target:library", "/platform:x86", "/optimize+",
+               "/out:$(Join-Path $OutDir 'gate-presentation.dll')") + $presentationRefArgs + @("/reference:$shellOut") + $presentationSources
+    & $csc.Exe @($csc.Args) @cscArgs
+    if ($LASTEXITCODE -ne 0) { $failed = $true }
+}
 
 if ($failed) {
     Write-Host "MOD COMPILE GATE FAILED -- fix the errors above before committing." -ForegroundColor Red
     exit 1
 }
-Write-Host "mod compile gate OK (handler + shell, full mod sources)" -ForegroundColor Green
+Write-Host "mod compile gate OK (handler + shell + presentation, full mod sources)" -ForegroundColor Green
 exit 0

@@ -1,7 +1,6 @@
 # make-probe.ps1 — compile a scratch-probe .cs into a .NET 2 assembly for hot-injection ( T5).
 #
-# Mirrors build-server-host-mod.ps1's toolchain exactly: csc v2.0.50727 + the same
-# refs/sims3 reference set (reference-only stubs), so a probe can call any engine type the mod can.
+# csc v2.0.50727 on Windows or Wine, using the game's own simcore and engine API surface.
 # Each build gets a UNIQUE assembly name (there is no assembly unload in .NET 2 — every uploaded
 # probe stays resident in TS3's AppDomain; a colliding name would shadow or fail to load).
 #
@@ -24,7 +23,9 @@ $ErrorActionPreference = "Stop"
 
 $ScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Resolve-Path (Join-Path $ScriptRoot "..")
-$Assemblies = Join-Path $RepoRoot "refs/sims3"
+$Assemblies = if ($env:SIMSONLINE_GAME_ASSEMBLIES) {
+    $env:SIMSONLINE_GAME_ASSEMBLIES
+} else { Join-Path $RepoRoot "refs/sims3" }
 $OutputDir = Join-Path $RepoRoot ".omo/cache/probes"
 
 if (-not (Test-Path $Source)) {
@@ -49,7 +50,7 @@ if (-not $Stamp) {
 $AssemblyName = ($Name -replace "[^A-Za-z0-9_]", "_") + "_" + $Stamp
 $OutputDll = Join-Path $OutputDir ($AssemblyName + ".dll")
 
-$References = @(
+$Engine = @(
     "scripts_00.dll",
     "scripts_01.dll",
     "scripts_02.dll",
@@ -59,6 +60,12 @@ $References = @(
     "gameplay_03.dll"
 ) | ForEach-Object { Join-Path $Assemblies $_ }
 
+$Runtime = @("simcore_00.dll", "simcore_01.dll", "simcore_02.dll") | ForEach-Object { Join-Path $Assemblies $_ }
+$RuntimePresent = @($Runtime | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+# Older setups installed just the seven engine references. Preserve their existing build mode,
+# but identify that compile as unchecked. A partially provisioned or explicit runtime must be complete.
+$CheckRuntime = $RuntimePresent.Count -gt 0 -or [bool]$env:SIMSONLINE_GAME_ASSEMBLIES
+$References = if ($CheckRuntime) { $Runtime + $Engine } else { $Engine }
 foreach ($Reference in $References) {
     if (-not (Test-Path $Reference)) {
         throw "Missing Sims 3 reference assembly: $Reference"
@@ -72,6 +79,11 @@ $CompilerArgs = @(
     "/optimize+",
     "/out:$OutputDll"
 )
+if ($CheckRuntime) {
+    $CompilerArgs += @("/nostdlib+", "/noconfig")
+} else {
+    [Console]::Error.WriteLine("Probe runtime unchecked: no simcore_00..02 references in $Assemblies; using desktop .NET 2.")
+}
 foreach ($Reference in $References) {
     $CompilerArgs += "/reference:$Reference"
 }

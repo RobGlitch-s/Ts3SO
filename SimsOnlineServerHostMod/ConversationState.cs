@@ -38,11 +38,13 @@ namespace SimsOnlineServerHost
         public ulong WhoTalkedLast;
         public List<ulong> ExtraMembers;
         public List<string> Topics;
+        public List<string> LotTopics;
 
         public ConversationState()
         {
             ExtraMembers = new List<ulong>();
             Topics = new List<string>();
+            LotTopics = new List<string>();
         }
 
         // Adds one active topic; a name the line cannot carry is left out (false), never sent half-split.
@@ -216,7 +218,124 @@ namespace SimsOnlineServerHost
                 sb.Append('-');
             }
 
+            if (LotTopics != null && LotTopics.Count > 0)
+            {
+                sb.Append('|');
+                for (int i = 0; i < LotTopics.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        sb.Append(',');
+                    }
+                    sb.Append(LotTopics[i]);
+                }
+            }
+
             return sb.ToString();
+        }
+
+        public bool AddLotTopic(ulong lotId, string topicType, bool active)
+        {
+            string entry = FormatLotTopic(lotId, topicType, active);
+            if (entry == null)
+            {
+                return false;
+            }
+
+            if (LotTopics == null)
+            {
+                LotTopics = new List<string>();
+            }
+
+            if (!LotTopics.Contains(entry))
+            {
+                LotTopics.Add(entry);
+            }
+
+            return true;
+        }
+
+        public static string FormatLotTopic(ulong lotId, string topicType, bool active)
+        {
+            if (lotId == 0uL || !IsTopicName(topicType))
+            {
+                return null;
+            }
+
+            return lotId.ToString(CultureInfo.InvariantCulture) + ":" + topicType + ":" + (active ? "1" : "0");
+        }
+
+        public static bool TryParseLotTopic(string entry, out ulong lotId, out string topicType, out bool active)
+        {
+            lotId = 0uL;
+            topicType = null;
+            active = false;
+            if (string.IsNullOrEmpty(entry))
+            {
+                return false;
+            }
+
+            string[] parts = entry.Split(':');
+            if (parts.Length != 3)
+            {
+                return false;
+            }
+
+            if (!ulong.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out lotId) || lotId == 0uL)
+            {
+                return false;
+            }
+
+            if (!IsTopicName(parts[1]))
+            {
+                return false;
+            }
+
+            if (parts[2] == "1")
+            {
+                active = true;
+            }
+            else if (parts[2] == "0")
+            {
+                active = false;
+            }
+            else
+            {
+                return false;
+            }
+
+            topicType = parts[1];
+            return true;
+        }
+
+        public static bool IsLotTopicActive(float durationHours, float nowHours, float recencyHours)
+        {
+            if (durationHours <= 0f)
+            {
+                return true;
+            }
+
+            return (nowHours - recencyHours) <= durationHours;
+        }
+
+        public static float ReconcileTopicRecency(bool serverActive, float durationHours, float clientNowHours, float currentRecencyHours)
+        {
+            if (durationHours <= 0f)
+            {
+                return currentRecencyHours;
+            }
+
+            if (!serverActive)
+            {
+                return clientNowHours - durationHours - 1f;
+            }
+
+            if ((clientNowHours - currentRecencyHours) > durationHours * 0.9f || currentRecencyHours > clientNowHours)
+            {
+                return clientNowHours;
+            }
+
+            return currentRecencyHours;
         }
 
         // A ring line as the replay splits it: f[0] the ring sequence, f[1] "Cv", then the fields above.
@@ -224,7 +343,7 @@ namespace SimsOnlineServerHost
         {
             CultureInfo c = CultureInfo.InvariantCulture;
             state = null;
-            if (f == null || f.Length != 9 || f[1] != Kind)
+            if (f == null || (f.Length != 9 && f.Length != 10) || f[1] != Kind)
             {
                 return false;
             }
@@ -283,6 +402,23 @@ namespace SimsOnlineServerHost
                     }
 
                     s.Topics.Add(topicArr[i]);
+                }
+            }
+
+            if (f.Length == 10 && f[9] != "-")
+            {
+                string[] lotTopicArr = f[9].Split(',');
+                for (int i = 0; i < lotTopicArr.Length; i++)
+                {
+                    ulong lotId;
+                    string topicType;
+                    bool active;
+                    if (!TryParseLotTopic(lotTopicArr[i], out lotId, out topicType, out active))
+                    {
+                        return false;
+                    }
+
+                    s.LotTopics.Add(lotTopicArr[i]);
                 }
             }
 

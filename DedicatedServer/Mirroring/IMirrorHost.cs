@@ -31,6 +31,14 @@ public interface IMirrorHost
     /// <summary>M4 P4.3: client-role state write for Sim autonomy (idempotent absolute-set; disabled=true wraps Sim.Autonomy.IncrementAutonomyDisabled when currently enabled).</summary>
     Task ApplyAutonomyAsync(ulong simObjectId, bool disabled, CancellationToken cancellationToken);
 
+    Task ApplyGuardedPositionsAsync(IReadOnlyList<(ulong SimObjectId, Vector3Dto Position)> positions, CancellationToken token) =>
+        throw new NotSupportedException("Snapshot guards were not negotiated.");
+    Task ReleaseSnapshotGuardAsync(ulong id, CancellationToken token) =>
+        throw new NotSupportedException("Snapshot guards were not negotiated.");
+    bool SupportsAutonomyBatch => false;
+    Task<IReadOnlyList<AutonomySuppressionOutcome>> SuppressAutonomyBatchAsync(IReadOnlyList<ulong> simObjectIds, CancellationToken cancellationToken) =>
+        throw new NotSupportedException("This host does not support snapshot autonomy batches.");
+
     Task ApplyInteractionQueueAsync(InteractionRequest interaction, CancellationToken cancellationToken);
 
     /// <summary>batched interaction replay — one or more APPLY_INTERACTIONS bridge round-trips.</summary>
@@ -112,9 +120,28 @@ public interface IMirrorHost
         bool reset,
         CancellationToken cancellationToken) => Task.FromResult<string?>(null);
 
+    /// <summary>Whether this host can apply groups of ordinary replay frames in order with one acknowledgement.</summary>
+    bool SupportsBulkReplay => false;
+    int MaxBulkReplayBatches => SupportsBulkReplay ? SimsOnlineServerHost.ReplayBatchGroup.MaxBatches : 0;
+
+    Task<string?> SacsReplayGroupAsync(string[][] batches, CancellationToken cancellationToken) =>
+        throw new NotSupportedException("This host does not support grouped replay.");
+
     /// <summary> presentation stream: replay the server's recorded animation calls on this
     /// client's instances (SACS_REPLAY, one bridge frame). Returns the mod's report, or null on hosts
     /// without a bridge.</summary>
     Task<string?> SacsReplayAsync(IReadOnlyList<string> lines, CancellationToken cancellationToken) =>
         Task.FromResult<string?>(null);
+}
+
+public enum AutonomySuppressionOutcome { Applied, Missing, Failed }
+
+/// <summary>The native host rejected the whole command without applying any row.</summary>
+internal sealed class AutonomyBatchRejectedException(string reason) : InvalidOperationException(reason);
+internal sealed class AutonomyBatchUnacknowledgedException(string message, Exception? cause = null) : IOException(message, cause);
+
+/// <summary>The native consumer may still be replaying. The connection must keep its ring fenced until teardown.</summary>
+public sealed class ReplayAcknowledgementException : IOException
+{
+    public ReplayAcknowledgementException(string message, Exception? inner = null) : base(message, inner) { }
 }

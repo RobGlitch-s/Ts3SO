@@ -15,6 +15,8 @@ hide:
 Build, run, and understand an experimental multiplayer project for **The Sims 3**. The host
 runs shared gameplay. Clients send player input, show the host's results, and can play local cosmetic idles.
 
+New to the project? The [Sims3Online home page](https://sims3online.dev/) explains what it is and where it stands.
+
 !!! note "Naming compatibility"
     The project is branded **Sims3Online**. Solution, project, assembly, namespace, and
     environment-variable identifiers (`SimsOnline.sln`, `SimsOnlineServerHostMod`,

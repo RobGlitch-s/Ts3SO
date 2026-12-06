@@ -254,7 +254,9 @@ namespace SimsOnline.Handlers
             catch { SendError(svc, corrId, "Unknown CommodityKind: " + motiveName); return "err"; }
 
             if (sim.Motives == null) { SendError(svc, corrId, "Sim has no Motives collection: " + simObjectId.ToString(CultureInfo.InvariantCulture)); return "err"; }
-            sim.Motives.SetValue(kind, value);
+            Motive motive = sim.Motives.GetMotive(kind);
+            if (motive == null) { SendError(svc, corrId, "Sim has no motive: " + motiveName); return "err"; }
+            svc(new object[] { "WriteMotive", motive, value });
             SendOk(svc, corrId);
             return "ok";
         }

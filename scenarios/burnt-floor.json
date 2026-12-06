@@ -1,8 +1,8 @@
 {
   "name": "burnt-floor",
-  "summary": "The tile 2 m in front of Jennifer is burnt by the game's FireManager.BurnTile (scratch/BurnTileProbe.cs): the client draws the burn too (a lot-keyed Wl SetFloorFeatures line, seam-gaps row 5)",
+  "summary": "The tile 2 m in front of Jennifer is burnt by the game's FireManager.BurnTile (scenarios/probes/BurnTileProbe.cs): the client draws the burn too (a lot-keyed Wl SetFloorFeatures line, seam-gaps row 5)",
   "steps": [
-    "probe:server:scratch/BurnTileProbe.cs",
+    "probe:server:scenarios/probes/BurnTileProbe.cs",
     "sleep:3",
     "capture:Jennifer:1"
   ],

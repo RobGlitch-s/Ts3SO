@@ -3,8 +3,8 @@
 Several sessions can work at once (a decompile job, a test series, a debugger on one game), but there is one pair of
 games. A session that boots, restarts, drives or attaches to the games first takes the claim; the others read it and
 wait. The claim is the file .omo/run/stack-claim.txt in the main checkout (every worktree of the repo reads the same
-one), one line `<session> <ISO time> <purpose>` (the convention the handoffs already use, so a hand-written line counts
-too). Nothing is locked: quick_loop's boots and
+one). Its first line is `<session> <ISO time> <purpose>` (so a hand-written line counts too). A new claim adds
+`worktree <absolute checkout path>` for tools that need that holder's run files. Nothing is locked: quick_loop's boots and
 scenarios.py runs print a warning when another session holds it, and a claim older than STALE_HOURS is reported as
 stale (its session probably ended without releasing it).
 
@@ -25,7 +25,7 @@ is someone else's. `stackctl status`
 leaves the bridge alone (listeners only) while another session holds it, and it and the session brief name the holder
 (holder(): a quiet window as one, and the line behind the claim) and this session's id; the holder's own brief shows
 who waits behind it (waiting()). The SessionEnd hook (scripts/hooks/session_end.py) takes an ending session out of
-the line and, when it still holds the claim, adds a second line `ended <ISO time> <reason>` (mark_ended) that
+the line and, when it still holds the claim, replaces the worktree line with `ended <ISO time> <reason>` (mark_ended) that
 holder(), status and the quiet-window refusal repeat, so the others know a `release --force` is safe once its games
 are idle; the claim itself stays (a series may still be running, and a resumed session keeps its id).
 
@@ -68,10 +68,13 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+WORKTREE = Path(__file__).resolve().parents[1]
+
+
 def main_checkout() -> Path:
     """The repo's main checkout (the parent of git's common directory), the same from every worktree; this checkout
     when git cannot say."""
-    here = Path(__file__).resolve().parent.parent
+    here = WORKTREE
     try:
         common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=here,
                                 capture_output=True, text=True, timeout=10).stdout.strip()
@@ -81,6 +84,27 @@ def main_checkout() -> Path:
 
 
 CLAIM = main_checkout() / ".omo" / "run" / "stack-claim.txt"
+_OWN_CLAIM = CLAIM
+# A copy of the claim outside the repository, where a tester kit's controller and join.ps1 can find it: they refuse to
+# join a server on this computer while it names a holder (SimsOnline.Client/KitJoinGuard.cs; 2026-12-05, a kit check's
+# controller joined the live server as player 1 and ended the holder's suite).
+MIRROR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SimsOnline-dev" / "stack-claim.txt"
+
+
+def mirror(to: Path | None = None) -> None:
+    """Make the copy say what CLAIM says (gone when there is no claim). Without `to`, only for the real claim file: a
+    test that points CLAIM elsewhere leaves the computer's copy alone. Never fails the caller."""
+    if to is None and CLAIM is not _OWN_CLAIM:
+        return
+    target = MIRROR if to is None else to
+    try:
+        if CLAIM.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(CLAIM.read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            target.unlink(missing_ok=True)
+    except OSError:
+        pass
 STALE_HOURS = 4
 DOWN_REFUSED = "stackctl down refused"  # the first words of down_refusal()
 
@@ -91,7 +115,7 @@ ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]?\S*$")
 def parse(line: str) -> tuple[str, datetime, str] | None:
     """(session, when, purpose) from a claim line. The session is every word before the first ISO time, so a session
     named with spaces ("Session C: ") needs no quotes; quotes around it are dropped."""
-    words = line.strip().split(" ")
+    words = line.partition("\n")[0].strip().split(" ")
     for i, word in enumerate(words[1:], 1):
         if not ISO_TIME.match(word):
             continue
@@ -106,7 +130,7 @@ def parse(line: str) -> tuple[str, datetime, str] | None:
 
 
 def format_line(session: str, when: datetime, purpose: str) -> str:
-    return f"{session} {when.isoformat(timespec='seconds')} {purpose}".rstrip()
+    return " ".join(f"{session} {when.isoformat(timespec='seconds')} {purpose}".splitlines()).rstrip()
 
 
 def read(path: Path = CLAIM) -> tuple[str, datetime, str] | None:
@@ -373,7 +397,8 @@ def refuse_build(force: bool = False) -> bool:
 def claim_for(session: str, purpose: str, now: datetime) -> None:
     """Write the claim and take session out of the line."""
     CLAIM.parent.mkdir(parents=True, exist_ok=True)
-    CLAIM.write_text(format_line(session, now, purpose) + "\n", encoding="utf-8")
+    CLAIM.write_text(f"{format_line(session, now, purpose)}\nworktree {WORKTREE}\n", encoding="utf-8")
+    mirror()
     turn_path().unlink(missing_ok=True)
     queue = read_queue()
     if any(entry[0] == session for entry in queue):
@@ -619,4 +644,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    mirror()  # after a release, and so that any status call brings a stale copy up to date
+    sys.exit(code)

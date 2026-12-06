@@ -65,6 +65,9 @@ public sealed class MirrorAutonomyController
     // Membership == "we are responsible for one outstanding suppression on this mirrored Sim". This
     // is the controller's source of truth for first-sight dedupe and leak-free un-suppress.
     private readonly HashSet<ulong> _suppressed = new();
+    // A submitted absolute-set whose outcome was lost must be retried or balanced on release.
+    private readonly HashSet<ulong> _unacknowledged = new();
+    private readonly HashSet<ulong> _explicit = new();
 
     // Sims absent from the client sandbox (ApplyAutonomy rejected: Sim not found). Skip future
     // suppression attempts so ephemeral host-only townies do not wedge the bridge every delta.
@@ -107,12 +110,21 @@ public sealed class MirrorAutonomyController
     /// seen for the FIRST time; already-suppressed Sims emit nothing (first-sight dedupe). Order follows
     /// snapshot order.
     /// </summary>
-    public IReadOnlyList<BridgeCommand> OnMirroredSnapshotSims(IReadOnlyList<SimSnapshot> mirroredSims)
+    public IReadOnlyList<BridgeCommand> OnMirroredSnapshotSims(IReadOnlyList<SimSnapshot> mirroredSims, bool batch = false)
     {
         ArgumentNullException.ThrowIfNull(mirroredSims);
         if (mirroredSims.Count == 0)
         {
             return Array.Empty<BridgeCommand>();
+        }
+
+        if (batch)
+        {
+            // Planning a later chunk does not confer ownership of a native suppression.
+            return mirroredSims.Select(sim => sim.ObjectId).Distinct()
+                .Where(id => id != 0 && !BaselineAllowed(id) && !_autonomyUnavailable.Contains(id))
+                .Chunk(SimsOnline.Handlers.SnapshotAutonomyBatch.MaxIds)
+                .Select(ids => new BridgeCommand.SuppressAutonomyBatch(Guid.NewGuid(), ids)).ToArray();
         }
 
         List<BridgeCommand> commands = new();
@@ -132,6 +144,39 @@ public sealed class MirrorAutonomyController
         return commands.Count == 0 ? Array.Empty<BridgeCommand>() : commands;
     }
 
+    internal bool BaselineAllowed(ulong id) => _suppressed.Contains(id) || _explicit.Contains(id);
+    internal bool IsUnavailable(ulong id) => _autonomyUnavailable.Contains(id);
+
+    internal void ResetNegotiatedSession()
+    {
+        _explicit.Clear();
+        _unacknowledged.Clear();
+        _autonomyUnavailable.Clear();
+        _suppressed.Clear();
+    }
+
+    internal void ForgetIncarnation(ulong id)
+    {
+        _suppressed.Remove(id);
+        _unacknowledged.Remove(id);
+        _autonomyUnavailable.Remove(id);
+        _explicit.Remove(id);
+    }
+
+    internal void MarkExplicit(ulong id)
+    {
+        ForgetIncarnation(id);
+        _explicit.Add(id);
+    }
+
+    internal void MarkConfirmed(ulong id)
+    {
+        _unacknowledged.Remove(id);
+        _suppressed.Add(id);
+    }
+
+    internal void MarkUnacknowledged(IReadOnlyList<ulong> ids) => _unacknowledged.UnionWith(ids);
+
     /// <summary>
     /// A Sim has left the mirrored set — this client CLAIMED it (mirrored -> self-owned) or a claim was
     /// RELEASED. If the controller had it suppressed, returns the balancing
@@ -139,13 +184,16 @@ public sealed class MirrorAutonomyController
     /// onto a now-owned Sim, and clears the first-sight flag so a released Sim re-suppresses on its next
     /// delta sight. Returns null when the Sim was not suppressed (nothing to unwind). Idempotent.
     /// </summary>
-    public BridgeCommand? OnSimNoLongerMirrored(ulong simObjectId)
+    public BridgeCommand? OnSimNoLongerMirrored(ulong simObjectId, bool batch = false)
     {
-        _autonomyUnavailable.Remove(simObjectId);
+        bool missing = _autonomyUnavailable.Remove(simObjectId);
+        _explicit.Remove(simObjectId);
 
-        if (_suppressed.Remove(simObjectId))
+        bool confirmed = _suppressed.Remove(simObjectId);
+        if (_unacknowledged.Remove(simObjectId) || confirmed || (batch && missing))
         {
-            return new BridgeCommand.ApplyAutonomy(Guid.NewGuid(), simObjectId, Disabled: false);
+            return batch ? new BridgeCommand.ReleaseSnapshotGuard(Guid.NewGuid(), simObjectId)
+                : new BridgeCommand.ApplyAutonomy(Guid.NewGuid(), simObjectId, Disabled: false);
         }
 
         return null;
@@ -160,20 +208,27 @@ public sealed class MirrorAutonomyController
     /// Sim) and forget them, so the engine refcount on the client returns to what it was before the
     /// controller touched it. Used when the client authority gate takes over (Enforce).
     /// </summary>
-    public IReadOnlyList<BridgeCommand> ReleaseAll()
+    public IReadOnlyList<BridgeCommand> ReleaseAll(bool batch = false)
     {
-        if (_suppressed.Count == 0)
+        if (batch)
+        {
+            ulong[] ids = _suppressed.Union(_unacknowledged).Union(_autonomyUnavailable).ToArray();
+            foreach (ulong id in ids) ForgetIncarnation(id);
+            return ids.Select(id => new BridgeCommand.ReleaseSnapshotGuard(Guid.NewGuid(), id)).ToArray();
+        }
+        if (_suppressed.Count == 0 && _unacknowledged.Count == 0)
         {
             return Array.Empty<BridgeCommand>();
         }
 
         List<BridgeCommand> commands = new(_suppressed.Count);
-        foreach (ulong simObjectId in _suppressed)
+        foreach (ulong simObjectId in _suppressed.Union(_unacknowledged))
         {
             commands.Add(new BridgeCommand.ApplyAutonomy(Guid.NewGuid(), simObjectId, Disabled: false));
         }
 
         _suppressed.Clear();
+        _unacknowledged.Clear();
         return commands;
     }
 
@@ -181,5 +236,9 @@ public sealed class MirrorAutonomyController
     {
         _autonomyUnavailable.Add(simObjectId);
         _suppressed.Remove(simObjectId);
+        _unacknowledged.Remove(simObjectId);
     }
+
+    /// <summary>A confirmed native spawn/existing instance lets the next snapshot retry first-sight suppression.</summary>
+    public void MarkAutonomyAvailable(ulong simObjectId) => _autonomyUnavailable.Remove(simObjectId);
 }

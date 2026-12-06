@@ -5,6 +5,9 @@ The table is transcribed from the earlier bridge verb catalog and checked agains
 | Verb | Controller representation | In `KnownCommands` | Mod handler / dispatch | Notes |
 |---|---|---:|---|---|
 | `APPLY_AUTONOMY` | `DedicatedServer\HostBridge\BridgeCommand.cs` | yes | `SimsOnlineServerHostMod\Handlers\HandlerSet.cs` | mod: swappable handler assembly |
+| `SUPPRESS_AUTONOMY_BATCH` | `DedicatedServer\HostBridge\BridgeCommand.cs` | yes | `SimsOnlineServerHostMod\ServerHostMain.cs` | Requires `snapshot-autonomy-batch=16`; 1–16 distinct nonzero IDs. Ordered result characters are A (applied/already disabled), M (missing) and F (failed). |
+| `BASELINE_GUARDED_POSITIONS` | `DedicatedServer\HostBridge\BridgeCommand.cs` | yes | `SimsOnlineServerHostMod\ServerHostMain.SnapshotGuards.cs` | Up to 16 finite position rows. At most 128 pending baselines survive for 240 bridge ticks. The native client verifies identity and ownership and establishes the guard before writing the position. |
+| `RELEASE_SNAPSHOT_GUARD` | `DedicatedServer\HostBridge\BridgeCommand.cs` | yes | `SimsOnlineServerHostMod\ServerHostMain.SnapshotGuards.cs` | One Sim ID. Cancels a pending guarded baseline and balances only a native increment acquired by this feature. |
 | `APPLY_CASH` | `DedicatedServer\HostBridge\BridgeCommand.cs` | yes | `SimsOnlineServerHostMod\Handlers\HandlerSet.cs` | mod: swappable handler assembly |
 | `APPLY_FORCE_ALIGN` | `DedicatedServer\HostBridge\BridgeCommand.cs` | yes | `SimsOnlineServerHostMod\ServerHostMain.cs` | - |
 | `APPLY_INTERACTIONS` | `DedicatedServer\HostBridge\BridgeCommand.cs` | yes | `SimsOnlineServerHostMod\ServerHostMain.cs` | - |

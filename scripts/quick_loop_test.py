@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -354,7 +355,7 @@ class GcWatch(unittest.TestCase):
                     (world / "Meta.data").write_bytes(b"client-world")
                     if name == "marked":
                         (world / "simsonline-world.txt").write_text("joined", encoding="utf-8")
-            with (mock.patch.object(ql, "stack_down", return_value="ok"), mock.patch.object(ql, "run", return_value="Restore: ok\n"),
+            with (mock.patch.object(ql, "stack_down", return_value="ok"), mock.patch.object(ql, "run", return_value="COLD_RESTORED sha256=x\n"),
                   mock.patch.object(ql, "say"), mock.patch.object(ql, "MAIN", root),
                   mock.patch.object(ql, "REAL", root / "profile"), mock.patch.object(ql, "BOXES", ("marked", "unmarked")),
                   mock.patch.object(ql, "box", lambda name: root / "boxes" / name)):
@@ -389,7 +390,7 @@ class GcWatch(unittest.TestCase):
             def run(cmd: list[str], **kw: object) -> str:
                 calls.append(cmd)
                 if "down" not in cmd:
-                    return "Restore: ok\n"
+                    return "COLD_RESTORED sha256=x\n"
                 return ('{"ok": true, "verb": "down", "receipt": "TS3W remaining = 0", '
                         '"gcWatch": "gc watch: stopped: reader pid 9 (boot, server)"}\n')
 
@@ -460,7 +461,7 @@ class DownRefusal(unittest.TestCase):
 
 class SequentialBoot(unittest.TestCase):
     def test_a_failed_boot_still_records_its_row_with_the_load_and_why(self) -> None:
-        with (mock.patch.object(ql, "TS3", "TS3W.exe"), mock.patch.object(ql, "say"), mock.patch.object(ql, "ensure_boot_save"),
+        with (mock.patch.object(ql, "TS3", "TS3W.exe"), mock.patch.object(ql, "say"), mock.patch.object(ql, "ensure_boot_save"), mock.patch.object(ql, "ensure_controllers_built"), mock.patch.object(ql, "ensure_disk_space"),
               mock.patch.object(ql.stack_claim, "warning", return_value=None), mock.patch.object(ql, "run", return_value="{}\n"),
               mock.patch.object(ql, "controller_failed", return_value="Fatal: no world"),
               mock.patch.object(ql.machine_load, "Sampler", FakeSampler), mock.patch.object(ql, "record_boot") as record,
@@ -487,7 +488,7 @@ class SequentialBoot(unittest.TestCase):
     def test_boot_order_marks_record_and_one_dismiss(self) -> None:
         calls: list[list[str]] = []
         environments: list[dict | None] = []
-        with (mock.patch.object(ql, "TS3", "TS3W.exe"), mock.patch.object(ql, "say"), mock.patch.object(ql, "ensure_boot_save"),
+        with (mock.patch.object(ql, "TS3", "TS3W.exe"), mock.patch.object(ql, "say"), mock.patch.object(ql, "ensure_boot_save"), mock.patch.object(ql, "ensure_controllers_built"), mock.patch.object(ql, "ensure_disk_space"),
               mock.patch.object(ql.stack_claim, "warning", return_value=None), mock.patch.object(ql.machine_load, "Sampler", FakeSampler),
               mock.patch.object(ql, "run", side_effect=lambda cmd, **kw: calls.append(cmd) or environments.append(kw.get("env")) or "{}\n"),
               mock.patch.object(ql, "controller_failed", return_value=None), mock.patch.object(ql, "server_in_world", return_value=True),
@@ -515,8 +516,11 @@ class SequentialBoot(unittest.TestCase):
 class RejoinWarm(unittest.TestCase):
     """rejoin:warm takes the client's running TS3W from crash_catch.live_games, not client-ts3.pid alone."""
 
-    def rejoin(self, games: dict, controller: int | None = 7001) -> list[tuple[list[str], dict | None]]:
-        import crash_catch
+    def rejoin(self, games: dict, controller: int | None = 7001, launch_code: int = 0) -> list[tuple[list[str], dict | None]]:
+        try:
+            import crash_catch
+        except ImportError:
+            raise unittest.SkipTest('internal crash_catch helper excluded in public mirror') from None
 
         calls: list[tuple[list[str], dict | None]] = []
         with tempfile.TemporaryDirectory() as folder:
@@ -534,8 +538,15 @@ class RejoinWarm(unittest.TestCase):
                     os.utime(log, (time.time() + 1, time.time() + 1))
                 return ""
 
+            def fake_run_code(cmd: list[str], env: dict | None = None, **kw: object) -> tuple[int, str]:
+                if launch_code:
+                    calls.append((cmd, env))
+                    return launch_code, "FORK-MISSING: fork: stock. Deliberate stock: --no-fork-ok or SIMSONLINE_NO_FORK_OK=1.\n"
+                return 0, fake_run(cmd, env)
+
             with (mock.patch.object(crash_catch, "live_games", return_value=games), mock.patch.object(ql, "ROOT", root),
                   mock.patch.object(ql, "run", side_effect=fake_run), mock.patch.object(ql, "say"),
+                  mock.patch.object(ql, "run_code", side_effect=fake_run_code),
                   mock.patch("socket.create_connection", side_effect=OSError("gone")),
                   mock.patch.object(ql.time, "sleep")):
                 ql.rejoin_warm()
@@ -547,6 +558,13 @@ class RejoinWarm(unittest.TestCase):
         cmd, env = calls[1]
         self.assertIn("client", cmd)
         self.assertEqual(env["SIMSONLINE_CLIENT_ATTACH_PID"], "58848")
+
+    def test_a_refused_relaunch_stops_the_step_with_its_words(self) -> None:
+        """Suite 9 (no fork): the census refused the relaunch and the step waited 80 s for a claim instead."""
+        with self.assertRaises(SystemExit) as raised:
+            self.rejoin({"client": {"pid": 58848, "source": "client.state.json gamePid", "refused": []}}, launch_code=2)
+        self.assertIn("stackctl client exit 2", str(raised.exception))
+        self.assertIn("FORK-MISSING", str(raised.exception))
 
     def test_no_running_client_game_names_why(self) -> None:
         refused = ["client.state.json gamePid 99999: not running", "client-ts3.pid 4212: not running"]
@@ -901,6 +919,109 @@ class FakeProc:
         return self.code
 
 
+class RejoinTraceReceipt(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.run_dir = Path(scratch.name)
+        self.history = self.run_dir / "boot-times.jsonl"
+        self.claim = self.run_dir / "stack-claim.txt"
+        self.since = datetime.now().replace(microsecond=0)
+        self.server = {"role": "server", "phase": "ready", "pid": 701, "gamePid": 702,
+                       "startedUtc": "2026-12-01T03:04:05.123Z"}
+        self.state = self.run_dir / "server.state.json"
+        self.state.write_text(json.dumps(self.server), encoding="utf-8")
+        self.claim.write_text(ql.stack_claim.format_line("holder", self.since, "trace test") + "\n", encoding="utf-8")
+        self.row = {"server": self.server, "bridge_trace": True, "trace_claim": ["holder", self.since.isoformat()]}
+        self.rows(self.row)
+        for patch in (mock.patch.object(ql, "RUN", self.run_dir), mock.patch.object(ql, "BOOT_TIMES", self.history),
+                      mock.patch.object(ql.stack_claim, "CLAIM", self.claim), mock.patch.object(ql, "BRIDGE_TRACE", False),
+                      mock.patch.object(ql, "pid_alive", side_effect=lambda pid: pid in (701, 702)),
+                      mock.patch.dict(os.environ, {"SIMSONLINE_SESSION": "holder", "SIMSONLINE_RUN_DIR": str(self.run_dir)})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop("SIMSONLINE_BRIDGE_TRACE", None)
+        os.environ.pop("OMO_SIMSONLINE_SESSION", None)
+
+    def rows(self, *items: dict) -> None:
+        self.history.write_text("".join(json.dumps(item) + "\n" for item in items), encoding="utf-8")
+
+    def test_rejoin_can_recover_a_traced_preboot_but_fresh_boot_stays_off(self) -> None:
+        self.assertTrue(ql.active_boot_trace())
+        self.assertIn("--bridge-trace", ql.client_boot_args(True))
+        self.assertNotIn("--bridge-trace", ql.server_boot_args())
+        self.assertNotIn("--bridge-trace", ql.client_boot_args(False))
+
+    def test_explicit_trace_switches_take_precedence_over_the_receipt(self) -> None:
+        with mock.patch.dict(os.environ, {"SIMSONLINE_BRIDGE_TRACE": "0"}):
+            self.assertNotIn("--bridge-trace", ql.client_boot_args(True))
+            with mock.patch.object(ql, "BRIDGE_TRACE", True):
+                self.assertIn("--bridge-trace", ql.client_boot_args(True))
+        self.rows(dict(self.row, bridge_trace=False))
+        with mock.patch.dict(os.environ, {"SIMSONLINE_BRIDGE_TRACE": "1"}):
+            self.assertIn("--bridge-trace", ql.client_boot_args(True))
+
+    def test_later_client_rejoins_and_a_warm_reattach_keep_the_standalone_preboot_trace(self) -> None:
+        with (mock.patch.object(ql, "say"), mock.patch.object(ql, "wait_claim"),
+              mock.patch.object(ql, "sim_ref", return_value="123"), mock.patch.object(ql.stack_claim, "warning"),
+              mock.patch.object(ql, "dismiss_startup_dialogs"), mock.patch.object(ql, "run", return_value="") as run):
+            for player in ("2", "2", "3"):
+                ql.boot_client2_restart("Test Sim", player)
+            ql.boot_client2({}, restart=False, sim="Test Sim", player="3")
+        boots = [call.args[0] for call in run.call_args_list if call.args[0][2].startswith("boot-client")]
+        self.assertEqual([(cmd[2], "--bridge-trace" in cmd) for cmd in boots],
+                         [("boot-client2", True), ("boot-client2", True), ("boot-client3", True), ("boot-client3", False)])
+        games = {"client": {"pid": 58848, "source": "client.state.json gamePid", "refused": []}}
+        warm = RejoinWarm.rejoin(self, games)
+        attach = [cmd for cmd, _env in warm if "client" in cmd and "scripts/stackctl.py" in cmd]
+        self.assertEqual(len(attach), 1)
+        self.assertIn("--bridge-trace", attach[0])
+
+    def test_boot_writer_records_explicit_trace_and_claim_identity(self) -> None:
+        with mock.patch.object(ql, "say"), mock.patch.object(ql, "BRIDGE_TRACE", True):
+            ql.record_boot("parallel", {"server_launch": self.server["startedUtc"]}, self.history)
+        receipt = json.loads(self.history.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertIs(receipt["bridge_trace"], True)
+        self.assertEqual(receipt["trace_claim"], self.row["trace_claim"])
+        self.assertTrue(ql.active_boot_trace())
+
+    def test_latest_attempt_is_authoritative_even_when_it_lacks_trace_evidence(self) -> None:
+        for latest in (dict(self.row, bridge_trace=False), dict(self.row, failed="startup failed"),
+                       {"server": self.server}, dict(self.row, bridge_trace="true")):
+            with self.subTest(latest=latest):
+                self.rows(self.row, latest)
+                self.assertFalse(ql.active_boot_trace())
+        self.rows(self.row)
+        with self.history.open("a", encoding="utf-8") as stream:
+            stream.write('{"server":')
+        self.assertFalse(ql.active_boot_trace())
+
+    def test_changed_or_dead_server_cannot_lend_its_previous_boot_trace(self) -> None:
+        for field, value in (("pid", 703), ("gamePid", 704), ("startedUtc", "2026-12-01T03:04:06.123Z")):
+            with self.subTest(field=field):
+                self.state.write_text(json.dumps(dict(self.server, **{field: value})), encoding="utf-8")
+                self.assertFalse(ql.active_boot_trace())
+        self.state.write_text(json.dumps(self.server), encoding="utf-8")
+        for dead_pid in (701, 702):
+            with self.subTest(dead_pid=dead_pid), mock.patch.object(ql, "pid_alive", side_effect=lambda pid: pid != dead_pid):
+                self.assertFalse(ql.active_boot_trace())
+
+    def test_released_reacquired_ended_and_other_sessions_do_not_inherit(self) -> None:
+        with mock.patch.dict(os.environ, {"SIMSONLINE_SESSION": "other"}):
+            self.assertFalse(ql.active_boot_trace())
+        self.assertTrue(ql.stack_claim.mark_ended("holder", path=self.claim))
+        self.assertFalse(ql.active_boot_trace())
+        self.claim.write_text(ql.stack_claim.format_line("holder", self.since + timedelta(seconds=1), "again") + "\n",
+                              encoding="utf-8")
+        self.assertFalse(ql.active_boot_trace())
+        self.claim.unlink()
+        self.assertFalse(ql.active_boot_trace())
+        stale = self.since - timedelta(hours=ql.stack_claim.STALE_HOURS + 1)
+        self.claim.write_text(ql.stack_claim.format_line("holder", stale, "old claim") + "\n", encoding="utf-8")
+        self.rows(dict(self.row, trace_claim=["holder", stale.isoformat()]))
+        self.assertFalse(ql.active_boot_trace())
+
+
 class BridgeTrace(unittest.TestCase):
     """--bridge-trace: stackctl's shared flags are parents of each verb's subparser, so they parse only after the verb.
     Every launch's argv goes through stackctl's real parser (its main(), stopped at parse_args)."""
@@ -909,6 +1030,10 @@ class BridgeTrace(unittest.TestCase):
         self.env = mock.patch.dict(os.environ)
         self.env.start()
         os.environ.pop("SIMSONLINE_BRIDGE_TRACE", None)
+        # These parser checks exercise explicit flags, independently of the checkout's active claim and boot history.
+        history = mock.patch.object(ql, "active_boot_trace", return_value=False)
+        history.start()
+        self.addCleanup(history.stop)
 
     def tearDown(self) -> None:
         self.env.stop()
@@ -1090,6 +1215,42 @@ class StepReplies(unittest.TestCase):
             ql.say_reply("server X", [], True)
             self.assertEqual(say.call_args[0][0], "server X: (no reply)")
         self.assertEqual(out.getvalue(), "    first\n    " + "x" * 300 + "\n")
+
+
+class PolledProbe(unittest.TestCase):
+    """probe:<game>:<file>[:<seconds>]: a polled probe tries until ok=true (two-look-at, suite 10: the server's Jennifer
+    turned her head after the one probe a fixed sleep allowed)."""
+
+    @staticmethod
+    def reply(ok: bool) -> list[str]:
+        return ["upload", "loaded=1", f"  ok = {ok}", "  own = -"]
+
+    def test_polls_until_ok(self) -> None:
+        replies = [self.reply(False), self.reply(False), self.reply(True)]
+        with mock.patch.object(ql, "bridge", side_effect=replies) as bridge, mock.patch.object(ql, "say") as said, \
+                mock.patch.object(ql.time, "sleep"), mock.patch.object(ql.time, "monotonic", side_effect=[0, 1, 2]):
+            ql.step_probe("server:scenarios/probes/LookAtCompareProbe.cs:20")
+        self.assertEqual(bridge.call_count, 3)
+        self.assertEqual(bridge.call_args.args[2], "scenarios/probes/LookAtCompareProbe.cs")
+        self.assertIn("(try 3)", said.call_args[0][0])
+
+    def test_polled_probe_fails_when_the_time_runs_out(self) -> None:
+        with mock.patch.object(ql, "bridge", return_value=self.reply(False)) as bridge, mock.patch.object(ql, "say"), \
+                mock.patch.object(ql.time, "sleep"), mock.patch.object(ql.time, "monotonic", side_effect=[0, 1, 2, 9.5]):
+            with self.assertRaises(SystemExit) as stop:
+                ql.step_probe("server:x.cs:10")
+        self.assertEqual(bridge.call_count, 3)
+        self.assertIn("after 3 tries in 10 s", str(stop.exception))
+
+    def test_without_seconds_one_try(self) -> None:
+        with mock.patch.object(ql, "bridge", return_value=self.reply(False)) as bridge, mock.patch.object(ql, "say"), \
+                mock.patch.object(ql.time, "sleep") as slept:
+            with self.assertRaises(SystemExit) as stop:
+                ql.step_probe("server:scratch/C:/x.cs")  # a colon in the path is not a time
+        self.assertEqual(bridge.call_count, 1)
+        self.assertEqual(bridge.call_args.args[2], "scratch/C:/x.cs")
+        slept.assert_not_called()
+        self.assertNotIn("tries", str(stop.exception))
 
 
 class PlayerSteps(unittest.TestCase):
@@ -1345,15 +1506,247 @@ class ForkReceiptUnreadable(unittest.TestCase):
         self.assertIn("fork-cycle", err.getvalue())
         self.assertIn("cold-test-001", err.getvalue())
 
+    def test_fork_cycle_stops_on_a_missing_tree_with_the_readme(self):
+        (Path(self.tmp.name) / ".omo/cache/fork/gameplay_02_cs73/SimsOnlineHooks").mkdir(parents=True)
+        with mock.patch.object(ql, "run") as run, self.assertRaises(SystemExit) as stop:
+            ql.fork_cycle(None)
+        run.assert_not_called()
+        self.assertIn("fork tree missing: regenerate (", str(stop.exception))
+        self.assertIn("README.md", str(stop.exception))
+
     def test_fork_cycle_skips_restore_and_installs(self):
+        tree = Path(self.tmp.name) / ".omo/cache/fork/gameplay_02_cs73"
+        tree.mkdir(parents=True)
+        (tree / "wave5-journal.json").write_text("{}", encoding="utf-8")
         err = io.StringIO()
         with mock.patch.object(ql, "run", return_value="out: x\n"), mock.patch.object(ql, "fork_restore") as restore, \
                 mock.patch.object(ql, "fork_install") as install, mock.patch.object(ql, "say"), \
-                contextlib.redirect_stderr(err):
+                mock.patch.object(ql, "fork_load_gate") as gate, contextlib.redirect_stderr(err):
             ql.fork_cycle(None)
+        gate.assert_called_once_with()
         restore.assert_not_called()
         install.assert_called_once_with("cold-test-002")
         self.assertIn("cold-test-001", err.getvalue())
+
+class ForkInstallAllOrNone(unittest.TestCase):
+    """2026-12-06: the deploy scripts refused the attempt name "cold-test-recovered" halfway through, and a failed
+    install left the server and the boxes on different forks. A fork install now lands on the server and every box or on
+    none of them; a restore leaves the boxes alone when the server's restore did not finish. No script or game runs."""
+
+    @unittest.skip('internal scratch/ fork scripts excluded in public mirror')
+    def test_attempt_names_are_numbers_or_words_and_the_scripts_agree(self) -> None:
+        for name in ("cold-test", "cold-test-092", "cold-test-recovered", "cold-test-recovered-2"):
+            self.assertEqual(ql.attempt_name(name), name)
+        for name in ("cold-test-", "cold-test-../x", "cold-test-a b", "warm-test-1", "cold-test-1/2"):
+            with self.assertRaises(ql.argparse.ArgumentTypeError):
+                ql.attempt_name(name)
+        for script in ("deploy-g02-cold.ps1", "prepare-g02-cold.ps1"):
+            text = (ql.ROOT / "scratch" / script).read_text(encoding="utf-8")
+            self.assertIn("[ValidatePattern('" + ql.ATTEMPT_NAME.pattern + "')]", text, script)
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.folder = self.root / ".omo/cache/fork/cold-test-recovered"
+        self.folder.mkdir(parents=True)
+        (self.root / "profile/Mods/Packages").mkdir(parents=True)
+        (self.root / "profile/Mods/Packages" / ql.FORK_PACKAGE).write_bytes(b"fork")
+        for name in ("one", "two"):
+            (self.root / "boxes" / name / "Mods/Packages").mkdir(parents=True)
+            (self.root / "boxes" / name / "scriptCache.package").write_bytes(b"cache-" + name.encode())
+        self.calls: list[list[str]] = []
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def patches(self, run: object) -> contextlib.ExitStack:
+        stack = contextlib.ExitStack()
+        for name, value in (("stack_down", lambda: "ok"), ("set_aside_stock_save", lambda: None), ("say", lambda *a: None),
+                            ("run", run), ("MAIN", self.root), ("REAL", self.root / "profile"), ("TS3", None),
+                            ("BOXES", ("one", "two")), ("box", lambda name: self.root / "boxes" / name)):
+            stack.enter_context(mock.patch.object(ql, name, value))
+        return stack
+
+    def deploy(self, install_ok: bool) -> object:
+        def run(cmd: list[str], **kw: object) -> str:
+            self.calls.append(cmd)
+            if "prepare-g02-cold.ps1" in " ".join(cmd):
+                return "COLD_PACKAGE_PREPARED resource=x\n"
+            if "Install" in cmd:
+                (self.folder / "deployment.json").write_text(
+                    '{"status": "%s"}' % ("installed" if install_ok else "installing"), encoding="utf-8")
+                return "COLD_INSTALLED sha256=x\n" if install_ok else "Installed cold-test package hash mismatch\n"
+            if "Restore" in cmd:
+                (self.folder / "deployment.json").write_text('{"status": "restored"}', encoding="utf-8")
+                return "COLD_RESTORED sha256=x\n"
+            raise AssertionError(cmd)
+        return run
+
+    def assert_boxes_as_before(self) -> None:
+        for name in ("one", "two"):
+            self.assertFalse((self.root / "boxes" / name / "Mods/Packages" / ql.FORK_PACKAGE).exists(), name)
+            self.assertEqual((self.root / "boxes" / name / "scriptCache.package").read_bytes(), b"cache-" + name.encode())
+
+    def test_a_failed_deploy_restores_the_server_and_never_reaches_the_boxes(self) -> None:
+        with self.patches(self.deploy(install_ok=False)), self.assertRaises(SystemExit) as stop:
+            ql.fork_install("cold-test-recovered")
+        self.assertIn("server restored", str(stop.exception))
+        self.assertIn("Restore", self.calls[-1])
+        self.assert_boxes_as_before()
+
+    def test_a_box_that_fails_undoes_every_box_and_the_server(self) -> None:
+        real_copy = ql.shutil.copyfile
+
+        def copy(source: object, target: object) -> object:
+            if "two" in str(target):
+                raise PermissionError("box two locked")
+            return real_copy(source, target)
+
+        with self.patches(self.deploy(install_ok=True)), mock.patch.object(ql.shutil, "copyfile", copy), \
+                self.assertRaises(SystemExit) as stop:
+            ql.fork_install("cold-test-recovered")
+        self.assertIn("box two locked", str(stop.exception))
+        self.assertIn("one undone", str(stop.exception))
+        self.assertIn("server restored", str(stop.exception))
+        self.assert_boxes_as_before()
+        self.assertEqual(ql.receipt_status(self.folder), "restored")
+
+    def test_a_deploy_stopped_before_its_receipt_touches_nothing_more(self) -> None:
+        def run(cmd: list[str], **kw: object) -> str:
+            self.calls.append(cmd)
+            return "COLD_PACKAGE_PREPARED\n" if "prepare-g02-cold.ps1" in " ".join(cmd) else "TS3W is still running\n"
+
+        with self.patches(run), self.assertRaises(SystemExit) as stop:
+            ql.fork_install("cold-test-recovered")
+        self.assertIn("server untouched (receipt absent)", str(stop.exception))
+        self.assertFalse(any("Restore" in c for c in self.calls))
+        self.assert_boxes_as_before()
+
+    def test_a_good_install_reaches_every_box(self) -> None:
+        with self.patches(self.deploy(install_ok=True)):
+            ql.fork_install("cold-test-recovered")
+        for name in ("one", "two"):
+            self.assertEqual((self.root / "boxes" / name / "Mods/Packages" / ql.FORK_PACKAGE).read_bytes(), b"fork")
+            self.assertFalse((self.root / "boxes" / name / "scriptCache.package").exists())
+
+    def test_a_restore_the_server_refused_leaves_the_boxes_on_the_fork(self) -> None:
+        (self.folder / "manifest.json").write_text("{}", encoding="utf-8")  # a prepared attempt: the deploy restores it
+        for name in ("one", "two"):
+            (self.root / "boxes" / name / "Mods/Packages" / ql.FORK_PACKAGE).write_bytes(b"fork")
+        with self.patches(lambda cmd, **kw: "Installed package changed independently\n"), \
+                self.assertRaises(SystemExit) as stop:
+            ql.fork_restore("cold-test-recovered")
+        self.assertIn("boxes left as they are", str(stop.exception))
+        for name in ("one", "two"):
+            self.assertTrue((self.root / "boxes" / name / "Mods/Packages" / ql.FORK_PACKAGE).exists())
+
+    def recovered_receipt(self, package: Path) -> None:
+        (self.folder / "deployment.json").write_text(json.dumps({"status": "installed", "overridePackage": True,
+                                                                 "deploymentPackage": str(package)}), encoding="utf-8")
+
+    def test_an_attempt_without_a_manifest_is_retired_on_the_server_and_every_box(self) -> None:
+        # Suite 11's fork-cycle (2026-12-06): cold-test-recovered has only a receipt, and the deploy's Restore stopped.
+        package = self.root / "profile/Mods/Packages" / ql.FORK_PACKAGE
+        self.recovered_receipt(package)
+        (self.root / "profile/scriptCache.package").write_bytes(b"server-cache")
+        (self.folder / "one-fork-override.package").write_bytes(b"an earlier restore's")
+        for name in ("one", "two"):
+            (self.root / "boxes" / name / "Mods/Packages" / ql.FORK_PACKAGE).write_bytes(b"fork")
+        with self.patches(lambda cmd, **kw: self.calls.append(cmd) or ""):
+            ql.fork_restore("cold-test-recovered")
+        self.assertEqual(self.calls, [])  # no deploy script: it needs the manifest
+        self.assertFalse(package.exists())
+        self.assertFalse((self.root / "profile/scriptCache.package").exists())
+        self.assertEqual((self.folder / "server-fork-override.package").read_bytes(), b"fork")
+        self.assertEqual((self.folder / "server-profile-scriptCache.fork").read_bytes(), b"server-cache")
+        receipt = json.loads((self.folder / "deployment.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt["status"], "restored")
+        self.assertEqual(receipt["retired"]["moved"], ["package", "scriptCache"])
+        self.assertEqual(ql.receipt_status(self.folder), "restored")
+        for name in ("one", "two"):
+            self.assertFalse((self.root / "boxes" / name / "Mods/Packages" / ql.FORK_PACKAGE).exists())
+        self.assertEqual((self.folder / "one-fork-override.package").read_bytes(), b"an earlier restore's")
+        self.assertEqual(len(list(self.folder.glob("one-fork-override.*.package"))), 1)  # this restore's, stamped
+
+    def test_a_receipt_naming_another_package_is_refused(self) -> None:
+        self.recovered_receipt(self.root / "elsewhere" / ql.FORK_PACKAGE)
+        for name in ("one", "two"):
+            (self.root / "boxes" / name / "Mods/Packages" / ql.FORK_PACKAGE).write_bytes(b"fork")
+        with self.patches(lambda cmd, **kw: ""), self.assertRaises(SystemExit) as stop:
+            ql.fork_restore("cold-test-recovered")
+        self.assertIn("boxes left as they are", str(stop.exception))
+        self.assertTrue((self.root / "profile/Mods/Packages" / ql.FORK_PACKAGE).exists())
+        self.assertEqual(ql.receipt_status(self.folder), "installed")
+        for name in ("one", "two"):
+            self.assertTrue((self.root / "boxes" / name / "Mods/Packages" / ql.FORK_PACKAGE).exists())
+
+
+class ForkLoadGate(unittest.TestCase):
+    """The install's live load gate runs inside fork-cycle, before the stack goes down (it needs the server)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.dll = self.root / ".omo/cache/fork/gameplay_02_fork.dll"
+        self.dll.parent.mkdir(parents=True)
+        self.dll.write_bytes(b"fork build 2")
+        for name, value in (("MAIN", self.root), ("say", lambda *a: None), ("run", lambda *a, **kw: "out: 12 bytes\n")):
+            patch = mock.patch.object(ql, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def result(self, content: bytes, ok: bool = True) -> None:
+        import hashlib
+        report = "verdict=SIDE-BY-SIDE-LOADED;loaderErrors=0" if ok else "verdict=FAILED"
+        (self.root / ".omo/cache/fork/gameplay_02-load-result.json").write_text(json.dumps({
+            "dll": str(self.dll), "sha256": hashlib.sha256(content).hexdigest(),
+            "response": {"ok": ok, "accepted": ok, "report": report}}), encoding="utf-8")
+
+    def test_passed_for_this_build_runs_nothing(self) -> None:
+        self.result(b"fork build 2")
+        with mock.patch.object(ql, "run_staged") as staged, mock.patch.object(ql, "server_answers") as answers:
+            ql.fork_load_gate()
+        staged.assert_not_called()
+        answers.assert_not_called()
+
+    def test_an_earlier_build_with_no_server_stops_before_any_change(self) -> None:
+        self.result(b"fork build 1")
+        with mock.patch.object(ql, "run_staged") as staged, mock.patch.object(ql, "server_answers", return_value=False), \
+                self.assertRaises(SystemExit) as stop:
+            ql.fork_load_gate()
+        staged.assert_not_called()
+        self.assertIn("the last gate was for an earlier build", str(stop.exception))
+        self.assertIn("Nothing was changed", str(stop.exception))
+
+    def test_with_the_server_up_the_gate_runs_and_must_pass(self) -> None:
+        def gate(cmd: list[str], cwd: Path, timeout: int, head: str) -> tuple[int, str]:
+            self.assertTrue(cmd[-1].endswith("load_g02_fork.py"))
+            self.result(b"fork build 2")
+            return 0, "GAMEPLAY_LOAD_RESULT ok\n"
+        with mock.patch.object(ql, "run_staged", side_effect=gate) as staged, \
+                mock.patch.object(ql, "server_answers", return_value=True):
+            ql.fork_load_gate()
+        staged.assert_called_once()
+
+    def test_a_failed_gate_stops(self) -> None:
+        with mock.patch.object(ql, "run_staged", side_effect=lambda *a: (self.result(b"fork build 2", ok=False), (1, "x\n"))[1]), \
+                mock.patch.object(ql, "server_answers", return_value=True), self.assertRaises(SystemExit) as stop:
+            ql.fork_load_gate()
+        self.assertIn("did not pass", str(stop.exception))
+
+    def test_a_killed_upload_reads_as_never_finished(self) -> None:
+        (self.root / ".omo/cache/fork/gameplay_02-load-result.json").write_text(json.dumps({
+            "dll": str(self.dll), "sha256": "x", "response": {"ok": False, "reason": "started: upload in progress"}}),
+            encoding="utf-8")
+        self.assertIn("never finished", ql.load_gate_problem())
+
+    def test_run_staged_kills_at_the_limit(self) -> None:
+        code, text = ql.run_staged([sys.executable, "-c", "import time; print('GAMEPLAY_UPLOAD_STAGE 1', flush=True); "
+                                    "time.sleep(30)"], self.root, 1, "gate")
+        self.assertNotEqual(code, 0)
+        self.assertIn("killed at the 1 s limit", text)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -1378,3 +1771,74 @@ class MoveAside(unittest.TestCase):
             with mock.patch.object(Path, "replace", side_effect=PermissionError(13, "denied")):
                 with self.assertRaises(PermissionError):
                     ql.move_aside(source, Path(tmp) / "b.package")
+
+
+class DiskSpace(unittest.TestCase):
+    # 2026-12-05: C: at 0.4 GB stopped every TS3 launch at its low-disk dialog; the boot now refuses first
+    def test_no_boot_when_a_drive_is_nearly_full(self) -> None:
+        usage = mock.Mock(free=int(0.4 * 2**30))
+        with mock.patch.object(ql.shutil, "disk_usage", return_value=usage):
+            with self.assertRaises(SystemExit) as stop:
+                ql.ensure_disk_space()
+        self.assertIn("0.4 GB free", str(stop.exception))
+        self.assertIn("no boot", str(stop.exception))
+
+    def test_boot_goes_on_with_room(self) -> None:
+        with mock.patch.object(ql.shutil, "disk_usage", return_value=mock.Mock(free=50 * 2**30)):
+            ql.ensure_disk_space()
+
+
+class ControllerBuild(unittest.TestCase):
+    def test_a_boot_builds_both_controllers_and_stops_on_a_failed_build(self) -> None:
+        calls: list[list[str]] = []
+        with (mock.patch.object(ql, "slot_pointer", return_value=None), mock.patch.object(ql, "say"),
+              mock.patch.object(ql, "run", side_effect=lambda cmd, **_: calls.append(cmd) or "Build succeeded.")):
+            ql.ensure_controllers_built()
+        self.assertEqual([c[2] for c in calls], list(ql.CONTROLLER_PROJECTS))
+        with (mock.patch.object(ql, "slot_pointer", return_value=None), mock.patch.object(ql, "say"),
+              mock.patch.object(ql, "run", return_value="error CS1002"), self.assertRaises(SystemExit)):
+            ql.ensure_controllers_built()
+
+    def test_an_installed_build_slot_is_not_built_over(self) -> None:
+        with (mock.patch.object(ql, "slot_pointer", return_value={"slot": "s1"}), mock.patch.object(ql, "say"),
+              mock.patch.object(ql, "run") as run):
+            ql.ensure_controllers_built()
+        run.assert_not_called()
+
+
+class NoForkRunChoice(unittest.TestCase):
+    """Suite 9 (20261206-054136): --no-fork-ok reached only the first boot; a warm rejoin's relaunch was refused by the
+    census guard and 46 scenarios BLOCKED. The choice is now the whole run's, in every child's environment."""
+
+    def test_the_suite_and_a_step_pass_the_choice_to_their_children(self) -> None:
+        scenarios = (ql.ROOT / "scripts/scenarios.py").read_text(encoding="utf-8")
+        start = scenarios.index("    if a.no_fork_ok:\n")
+        self.assertIn('os.environ["SIMSONLINE_NO_FORK_OK"] = "1"', scenarios[start:start + 600])
+        with (mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(ql, "run_steps"), mock.patch.object(ql, "say"),
+              mock.patch.object(sys, "argv", ["quick_loop.py", "run", "--no-fork-ok", "--step", "rejoin:warm"])):
+            os.environ.pop("SIMSONLINE_NO_FORK_OK", None)
+            ql.main()
+            self.assertEqual(os.environ.get("SIMSONLINE_NO_FORK_OK"), "1")
+
+
+@unittest.skip('internal scratch/ fork scripts excluded in public mirror')
+class LoadGateReceipt(unittest.TestCase):
+    """2026-12-06: load_g02_fork.py was killed by a 10-minute call limit at chunk 5928 of 7455 and left no receipt. It
+    now writes a started receipt first and stage lines to stdout; the deploy refuses a started receipt by name."""
+
+    def test_a_killed_load_gate_leaves_a_started_receipt_the_deploy_refuses(self) -> None:
+        import importlib.util
+        import io
+        spec = importlib.util.spec_from_file_location("load_g02_fork", ql.ROOT / "scratch/load_g02_fork.py")
+        load = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(load)
+        log, out = io.StringIO(), io.StringIO()
+        stages = load.StageLines(log, out)
+        for done in (499, 500, 501):
+            print(f"  [{done}/7455] blobId=1;received={done}/7455;state=partial", file=stages)
+        self.assertEqual(out.getvalue().count("GAMEPLAY_UPLOAD_STAGE"), 1)
+        self.assertEqual(len(log.getvalue().splitlines()), 3)
+        main = (ql.ROOT / "scratch/load_g02_fork.py").read_text(encoding="utf-8")
+        self.assertLess(main.index('reason="started:'), main.index("bridgectl.connect("))
+        deploy = (ql.ROOT / "scratch/deploy-g02-cold.ps1").read_text(encoding="utf-8")
+        self.assertIn("$load.response.reason.StartsWith('started')", deploy)

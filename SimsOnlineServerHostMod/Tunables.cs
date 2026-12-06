@@ -7,7 +7,7 @@ namespace SimsOnlineServerHost
     // Live-tunable numbers (scripts/tune.py; SACS_RECORDER tune [name value]): a constant read through Get keeps its
     // default until a tune sets it in the running game, so a threshold or a delay is tried without a build or a boot.
     // Not saved: a restart is back to the defaults (change the default in code once a value is settled). Names are
-    // dotted, by area: mirror.settle, walk.overrun.share.
+    // dotted, by area: mirror.settle, walk.track-max-step.
     public static class Tunables
     {
         private static readonly Dictionary<string, double> sValues = new Dictionary<string, double>();

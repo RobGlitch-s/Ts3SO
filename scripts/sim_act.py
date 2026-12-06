@@ -47,7 +47,11 @@ recorder lists that is not here is the replay's; one listed here dead animates n
 a Sim stays seated after its Sit finishes, and --clear does not change that; a scenario reset that only teleported a
 seated Sim left the seat taken (phone-seated BLOCKED after late-join-seated). With --clear it waits for the queue to empty.
 Any read of an actor that is not standing says posture=<Posture>, with or without --stand, so a read can check what a
-stand-up left without queuing another.
+stand-up left without queuing another. An orphaned SocializingPosture (its conversation gone, nothing running or
+in transition) is the exception: every interaction queued on it fails its posture transition at start, the stand-up
+(LeaveConversationImmediately) too, so --stand sets the posture to null, the game's own unwind to Standing (OnExitPosture),
+as the mod's RepairOrphanedSocializingPosture does, and says orphan=SocializingPosture (two-park-meet RESET-FAILED on
+Iliana, 20261205-234018).
 
 --fire start[:metres] starts a fire that far in front of the actor (default 2.5; Fire.CreateFire, as the game's own
 fires: the lot's emergency, alarms and spreading follow), --fire out puts every fire out at once (ExtinguishFireNow). For
@@ -83,6 +87,8 @@ PROBE = ROOT / ".omo" / "run" / "act" / "SimActProbe.cs"
 
 TEMPLATE = r'''using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Reflection;
 using System.Text;
 using Sims3.Gameplay.Abstracts;
 using Sims3.Gameplay.Actors;
@@ -112,6 +118,7 @@ namespace SimsOnline.Scratch
         private const string BoothsOp = "__BOOTHS__";     // "off": every DJ booth that plays or has a DJ stopped
         private const string Place = "__PLACE__";         // "x,z[,fx,fz]": put the actor there, facing that way
         private const string PlaceAll = "__PLACEALL__";   // "Name=x,z,fx,fz;Name=...": put each there (no actor needed)
+        private static readonly string[] PlaceProofNames = "__PLACEPROOF__".Split(',');
         private const bool OwnMachines = __OWN__;         // report the actor's own posture machines
         private const bool Stand = __STAND__;             // queue the posture's own stand-up when not standing
         private const string HoldKey = "SimsOnline.SimActHolds";
@@ -159,6 +166,43 @@ namespace SimsOnline.Scratch
             }
 
             return any;
+        }
+
+        // Publish the native reset pose on the same ordered stream as ordinary server positions.
+        // DIAG_RUN executes on the simulator thread; the last ring row identifies this exact write.
+        private static long PublishResetPosition(Sim sim)
+        {
+            try
+            {
+                Type host = null;
+                foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    Type candidate = assembly.GetType("SimsOnlineServerHost.ServerHostMain");
+                    if (candidate == null) continue;
+                    if (host != null) return 0;
+                    host = candidate;
+                }
+                const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                if (host == null || (string)host.GetField("sCurrentRole", flags).GetValue(null) != "server") return 0;
+                Type recorder = host.Assembly.GetType("SimsOnlineServerHost.SacsRecorder");
+                FieldInfo sequence = recorder.GetField("Sequence", flags);
+                string[] rows = (string[])recorder.GetField("sRing", flags).GetValue(null);
+                MethodInfo write = recorder.GetMethod("RingLine", flags, null, new Type[] { typeof(string) }, null);
+                CultureInfo inv = CultureInfo.InvariantCulture;
+                Vector3 p = sim.Position, f = sim.ForwardVector;
+                string line = "Pz|" + sim.ObjectId.Value.ToString(inv) + "|" + p.x.ToString("R", inv) + "|"
+                    + p.y.ToString("R", inv) + "|" + p.z.ToString("R", inv) + "|" + f.x.ToString("R", inv)
+                    + "|" + f.y.ToString("R", inv) + "|" + f.z.ToString("R", inv);
+                long before = (long)sequence.GetValue(null);
+                write.Invoke(null, new object[] { line });
+                long after = (long)sequence.GetValue(null);
+                // RingLine may also write the tick's leading Ck. A disabled ring writes neither.
+                return after > before && rows[(int)(after % rows.Length)] == after.ToString(inv) + "|" + line ? after : 0;
+            }
+            catch (Exception)
+            {
+                return 0; // A missing or incompatible recorder cannot establish a reset receipt.
+            }
         }
 
         private static Dictionary<ulong, bool> Holds()
@@ -345,6 +389,166 @@ namespace SimsOnline.Scratch
             return best;
         }
 
+        // What a reaction the actor runs or has queued reacts to: the game's ReactionInteraction runs its Sim to its look-at
+        // target when routeToTarget is set and the target is over 3 m away, whatever autonomy says (ReactionInteraction.Run).
+        // Suite 13 conv-client-cancel: after the park place the server's Jennifer had one queued, the reset cleared it, and
+        // she and Iliana still ended 5.9 m off their start with an idle check of Ok. ";reaction=<type>@<target type>:<id>
+        // <x>,<z> <metres> m,route=0|1", one per reaction in the queue; nothing when there is none.
+        private static string Reactions(Sim actor)
+        {
+            StringBuilder text = new StringBuilder();
+            try
+            {
+                BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                FieldInfo target = typeof(Sims3.Gameplay.ActorSystems.ReactionInteraction).GetField("mLookAtTarget", flags);
+                FieldInfo route = typeof(Sims3.Gameplay.ActorSystems.ReactionInteraction).GetField("mRouteToTarget", flags);
+                foreach (InteractionInstance entry in actor.InteractionQueue.InteractionList)
+                {
+                    Sims3.Gameplay.ActorSystems.ReactionInteraction reaction = entry as Sims3.Gameplay.ActorSystems.ReactionInteraction;
+                    if (reaction == null)
+                    {
+                        continue;
+                    }
+
+                    GameObject at = target == null ? null : target.GetValue(reaction) as GameObject;
+                    object routes = route == null ? null : route.GetValue(reaction);
+                    text.Append(";reaction=").Append(reaction.ReactionType.ToString()).Append('@');
+                    if (at == null || at.HasBeenDestroyed)
+                    {
+                        text.Append('-');
+                    }
+                    else
+                    {
+                        Vector3 p = at.Position;
+                        text.Append(Short(at.GetType().FullName)).Append(':').Append(at.ObjectId.Value).Append(' ')
+                            .Append(p.x.ToString("F2", CultureInfo.InvariantCulture)).Append(',').Append(p.z.ToString("F2", CultureInfo.InvariantCulture))
+                            .Append(' ').Append((p - actor.Position).Length().ToString("F1", CultureInfo.InvariantCulture)).Append(" m");
+                    }
+
+                    text.Append(",route=").Append(routes is bool ? ((bool)routes ? "1" : "0") : "-");
+                }
+            }
+            catch (Exception)
+            {
+                text.Append(";reaction=unreadable");
+            }
+
+            return text.ToString();
+        }
+
+        // A situation that put an interaction in the actor's queue moves the actor on its own, so the reset takes the actor out
+        // of it the way the engine does when a participant goes (Situation.NotifyParticipantDeleted, Sim.Destroy's call),
+        // before it cancels the queue. Suite 14 conv-client-cancel: Iliana came to the reset in a town Play Tag game; the
+        // clear cancelled its interaction, but PlayTagInteraction.Cleanup leaves the game only outside a yielding context,
+        // so the game stayed and pushed its interaction on her again at the park (1.84 m off her start). Situations that
+        // have none of the actor's queued interactions (a visit) are left alone. ";left=<type>,..." per situation left.
+        private static string LeaveQueueSituations(Sim actor)
+        {
+            StringBuilder text = new StringBuilder();
+            try
+            {
+                if (actor.Autonomy == null || actor.Autonomy.SituationComponent == null)
+                {
+                    return "";
+                }
+
+                // The situations behind the queue: one that forced a queued interaction (Situation.Interactions), or the
+                // situation a queued interaction holds in a field of its own (a game's continuation push keeps it there).
+                List<Situation> owners = new List<Situation>();
+                List<Situation> situations = new List<Situation>(actor.Autonomy.SituationComponent.Situations);
+                foreach (InteractionInstance instance in actor.InteractionQueue.InteractionList)
+                {
+                    if (instance == null)
+                    {
+                        continue;
+                    }
+
+                    foreach (Situation root in situations)
+                    {
+                        for (Situation s = root; s != null; s = s.Child)
+                        {
+                            foreach (InteractionInstance forced in s.Interactions)
+                            {
+                                if (object.ReferenceEquals(forced, instance) && !owners.Contains(root))
+                                {
+                                    owners.Add(root);
+                                }
+                            }
+                        }
+                    }
+
+                    for (Type type = instance.GetType(); type != null && type != typeof(object); type = type.BaseType)
+                    {
+                        foreach (FieldInfo field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                        {
+                            if (!typeof(Situation).IsAssignableFrom(field.FieldType))
+                            {
+                                continue;
+                            }
+
+                            Situation held = field.GetValue(instance) as Situation;
+                            while (held != null && held.GenericParent != null)
+                            {
+                                held = held.GenericParent;
+                            }
+
+                            if (held != null && situations.Contains(held) && !owners.Contains(held))
+                            {
+                                owners.Add(held);
+                            }
+                        }
+                    }
+                }
+
+                foreach (Situation root in owners)
+                {
+                    root.NotifyParticipantDeleted(actor);
+                    text.Append(text.Length == 0 ? ";left=" : ",").Append(Short(root.GetType().FullName));
+                }
+            }
+            catch (Exception)
+            {
+                text.Append(";left=unreadable");
+            }
+
+            return text.ToString();
+        }
+
+        // The game's idle check on a Sim with nothing queued: Sim.QueueIdleLogic arms the Sim's "IdleLogicTimer" alarm
+        // (5 sim-minutes for a human) each time its queue runs empty (InteractionQueue) and on every posture change (the
+        // Posture setter), gated only by the global autonomy level, so a held Sim's autonomy off does not stop it. When
+        // it fires, Sim.RunIdleLogic asks Route.IsOkToIdleAtCurrentLocation (0.5 m) and on any flag but Ok or InRoad
+        // queues a hidden autonomous Terrain.RouteAway. The reset's own clear and stand-up arm it, so it lands after the
+        // place: suite 12 two-hud-server-away (Jennifer) and two-lots-apart (Pablo) ended 1.19 m off their starts, idle,
+        // and the reset failed. On a Sim the clear left idle (empty queue, standing) the reset takes that alarm off the
+        // way the engine does (GameObject.RemoveAlarm) and leaves the handle invalid, as RunIdleLogic does, so the game's
+        // next empty queue or posture change arms it again. ";idleLogic=held|none|unreadable".
+        private static string HoldIdleLogic(Sim actor)
+        {
+            try
+            {
+                FieldInfo field = typeof(Sim).GetField("mIdleLogicTimer", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (field == null)
+                {
+                    return ";idleLogic=unreadable";
+                }
+
+                Sims3.Gameplay.Utilities.AlarmHandle handle = (Sims3.Gameplay.Utilities.AlarmHandle)field.GetValue(actor);
+                if (handle == Sims3.Gameplay.Utilities.AlarmHandle.kInvalidHandle)
+                {
+                    return ";idleLogic=none";
+                }
+
+                actor.RemoveAlarm(handle);
+                field.SetValue(actor, Sims3.Gameplay.Utilities.AlarmHandle.kInvalidHandle);
+                return ";idleLogic=held";
+            }
+            catch (Exception)
+            {
+                return ";idleLogic=unreadable";
+            }
+        }
+
         private static string Short(string type)
         {
             int dot = type.LastIndexOf('.');
@@ -426,7 +630,7 @@ namespace SimsOnline.Scratch
                     // Every Sim of a scenario start in one call (scenarios.py reset: one call per game, not one per Sim).
                     System.Globalization.CultureInfo inv = System.Globalization.CultureInfo.InvariantCulture;
                     // One field each: the bridge keeps one value per field, so a placed= per Sim showed only the last.
-                    string placed = "", missing = "";
+                    string placed = "", missing = "", proof = "";
                     foreach (string spot in PlaceAll.Split(';'))
                     {
                         string[] kv = spot.Split('=');
@@ -441,10 +645,19 @@ namespace SimsOnline.Scratch
                         float px = float.Parse(q[0], inv), pz = float.Parse(q[1], inv);
                         // The ground floor's height at the spot, not the Sim's own: a Sim back from another lot kept
                         // that lot's height and stood 3.8 m above the home floor on every game (, 2026-10-21).
-                        who.SetPosition(new Vector3(px, World.GetLevelHeight(px, pz, 0), pz));
+                        Vector3 destination = new Vector3(px, World.GetLevelHeight(px, pz, 0), pz);
+                        who.SetPosition(destination);
                         if (q.Length > 3)
                         {
                             who.SetForward(new Vector3(float.Parse(q[2], inv), 0f, float.Parse(q[3], inv)));
+                        }
+
+                        if (Array.IndexOf(PlaceProofNames, kv[0]) >= 0)
+                        {
+                            long sequence = PublishResetPosition(who);
+                            proof += (proof.Length > 0 ? "|" : "") + who.FirstName + "," + who.ObjectId.Value.ToString(inv)
+                                + "," + who.SimDescription.SimDescriptionId.ToString(inv) + "," + destination.y.ToString("R", inv)
+                                + "," + sequence.ToString(inv);
                         }
 
                         placed += (placed.Length > 0 ? "," : "") + who.FirstName;
@@ -453,6 +666,10 @@ namespace SimsOnline.Scratch
                     if (placed.Length > 0)
                     {
                         sb.Append(";placed=").Append(placed);
+                    }
+                    if (proof.Length > 0)
+                    {
+                        sb.Append(";placeProof=").Append(proof);
                     }
 
                     if (missing.Length > 0)
@@ -589,13 +806,29 @@ namespace SimsOnline.Scratch
                     // How far above its own floor the actor stands: a Sim back from another lot kept that lot's height,
                     // 3.8 m above the home floor, and an x,z check did not see it (, 2026-10-21).
                     .Append(";above=").Append((actor.Position.y - World.GetLevelHeight(actor.Position.x, actor.Position.z,
-                        actor.Level)).ToString("F2"));
+                        actor.Level)).ToString("F2"))
+                    .Append(Reactions(actor));
                 if (TypeFragment.Length == 0)
                 {
+                    if (Clear)
+                    {
+                        sb.Append(LeaveQueueSituations(actor));
+                    }
+
                     if (Clear && actor.InteractionQueue.Count > 0)
                     {
                         actor.InteractionQueue.CancelAllInteractions(); // --clear alone: an empty queue, nothing picked
                         sb.Append(";cleared=1");
+                    }
+
+                    if (Stand && actor.Posture != null && actor.Posture.GetType().Name == "SocializingPosture"
+                        && actor.InteractionQueue.RunningInteraction == null && actor.InteractionQueue.TransitionInteraction == null)
+                    {
+                        // An orphan: its conversation is gone and nothing runs, so every interaction queued on it (the
+                        // stand-up too) fails its posture transition at start. A null posture is the game's own unwind
+                        // to Standing, as the mod's RepairOrphanedSocializingPosture (two-park-meet, 20261205-234018).
+                        actor.Posture = null;
+                        sb.Append(";orphan=SocializingPosture");
                     }
 
                     if (actor.Posture != null && actor.Posture != actor.Standing)
@@ -608,6 +841,14 @@ namespace SimsOnline.Scratch
                     {
                         // The game's own way off a seat, bed or other posture (a walk would route through it too).
                         InteractionInstance stand = actor.Posture.GetStandingTransition();
+                        if (stand == null)
+                        {
+                            // A posture whose stand-up depends on the next interaction (SwimmingInPool returns none
+                            // with an empty queue): its cancel transition is the game's own way out of it, for every
+                            // posture (three-park-meet RESET-FAILED on Gunther 'left in SwimmingInPool', 20261205-063145).
+                            stand = actor.Posture.GetCancelTransition();
+                        }
+
                         if (stand != null)
                         {
                             sInstance = stand;
@@ -616,6 +857,11 @@ namespace SimsOnline.Scratch
                         }
 
                         sb.Append(";stand=").Append(stand == null ? "none:" : "queued:").Append(actor.Posture.GetType().Name);
+                    }
+
+                    if (Clear && actor.InteractionQueue.Count == 0 && (actor.Posture == null || actor.Posture == actor.Standing))
+                    {
+                        sb.Append(HoldIdleLogic(actor));
                     }
 
                     return sb.ToString();
@@ -810,6 +1056,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("interaction", nargs="?", default="", help="fragment of the interaction definition's type name")
     p.add_argument("--name", default="", help="fragment of the pie-menu text")
     p.add_argument("--clear", action="store_true", help="cancel the actor's queue first")
+    p.add_argument("--place-proof", default="", metavar="NAMES",
+                   help="report reset identities and target heights for these comma-separated Sims and publish their server positions")
     p.add_argument("--hold", nargs="?", const="@actor", default="", help="autonomy off for the actor, or these first names (comma)")
     p.add_argument("--release", default="", help="autonomy back for these first names (comma), or 'all'")
     p.add_argument("--needs", default="", help="max|static|restore[:first names]: fill motives, also freeze them, or let them decay")
@@ -833,9 +1081,20 @@ def main(argv: list[str] | None = None) -> int:
         "NAME": cs_string(a.name), "CLEAR": "true" if a.clear else "false", "LIST": "true" if a.list else "false",
         "HOLD": cs_string(hold), "RELEASE": cs_string(a.release), "NEEDS": cs_string(a.needs), "MOVE": cs_string(a.move), "FIRE": cs_string(a.fire), "REPAIR": cs_string(a.repair), "BOOTHS": cs_string(a.booths), "PLACE": cs_string(a.place), "PLACEALL": cs_string(a.place_all), "OWN": "true" if a.own_machines else "false", "STAND": "true" if a.stand else "false",
     }
+    values["PLACEPROOF"] = cs_string(",".join(name.strip() for name in a.place_proof.split(",")))
     body = run_probe(a.endpoint, values)
     fields = report_fields(body)
     summary = " ".join(f"{k}={v}" for k, v in fields.items() if k in ("actor", "was", "queued", "autonomyOff", "room", "at", "target", "picked", "name", "cleared", "held", "released", "needs", "moved", "fire", "firesOut", "boothsOff", "repaired", "placed", "placeMissing", "own", "posture", "stand", "err"))
+    if "placeProof" in fields:
+        summary += " placeProof=" + fields["placeProof"]
+    if "idleLogic" in fields:
+        summary += " idleLogic=" + fields["idleLogic"]  # the game's idle check the reset took off an idle Sim (HoldIdleLogic)
+    if "left" in fields:
+        summary += " left=" + fields["left"]  # the situations the reset took the actor out of (LeaveQueueSituations)
+    if "reaction" in fields:
+        # The queued reaction's source (Reactions in the template), one token so act_fields still reads the line. Suite 14
+        # conv-client-cancel: the reset logged was=ReactionInteraction with no source, because this list dropped it.
+        summary += " reaction=" + fields["reaction"].replace(" ", "/")
     print(summary or body.strip()[-800:])
     for line in body.splitlines():
         if line.strip().startswith(("candidates:", "offered:", "err=")):

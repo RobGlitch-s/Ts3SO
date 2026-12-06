@@ -355,6 +355,37 @@ class PreflightAndLifecycleTests(unittest.TestCase):
                 '.\\join.ps1 -Server "100.64.5.6:34019" -Wire line -Player 2 -Sim "777"',
             )
 
+    def test_attach_distinguishes_bootstrap_refusal_from_rust_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe, ts3, saves = self._setup_fixture_tree(root)
+            args = self._default_start_args(attach_pid=4444)
+            for accepted in (False, True):
+                with self.subTest(accepted=accepted):
+                    reply = {"ok": True, "accepted": accepted,
+                             "reason": None if accepted else "Unknown bridge command: FRONT_DOOR_STATE"}
+                    admin = mock.Mock(return_value=reply)
+                    push_off, stop = mock.Mock(), mock.Mock()
+                    result = ho.run_start(
+                        args, preflight_fn=lambda **_: self._ok_preflight(exe, ts3, saves),
+                        claim_checker=lambda _: None, port_open_fn=lambda _: True,
+                        admin_ask=admin, controller_pids_fn=lambda _: [2001],
+                        stop_controller_fn=stop, push_off_fn=push_off, port_close_waiter=mock.Mock(),
+                        spawner=mock.Mock(return_value=_FakeProc(pid=2002)),
+                        rust_waiter=lambda *_: ("WELCOME|1|1|mods", {"ok": True, "accepted": True}),
+                        bootstrap_state_file=root / "server.state.json", state_writer=mock.Mock(),
+                    )
+                    self.assertTrue(result["ok"])
+                    verbs = [call.args[1] for call in admin.call_args_list]
+                    if accepted:
+                        self.assertEqual(verbs, ["FRONT_DOOR_STATE", "QUIT"])
+                        push_off.assert_not_called()
+                        stop.assert_not_called()
+                    else:
+                        self.assertEqual(verbs, ["FRONT_DOOR_STATE"])
+                        push_off.assert_called_once()
+                        stop.assert_called_once_with(2001, graceful=False)
+
     def test_run_start_dry_run_skips_spawning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             exe, ts3, saves = self._setup_fixture_tree(Path(tmp))

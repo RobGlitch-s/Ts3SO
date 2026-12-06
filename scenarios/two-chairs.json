@@ -6,8 +6,7 @@
     2
   ],
   "steps": [
-    "cpick:1:ChairDining Sit --near Jennifer",
-    "cpick:2:ChairDining Sit --near Jennifer --rank 1",
+    "paired-pick:ChairDining:Sit:Jennifer",
     "until:server:Jennifer:SittingPosture:45",
     "until:server:Pablo:SittingPosture:45",
     "sleep:6"

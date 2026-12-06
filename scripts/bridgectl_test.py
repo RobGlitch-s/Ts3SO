@@ -69,6 +69,109 @@ class BridgectlTopLevelHelpTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
 
 
+class ProbeCompileCacheTests(unittest.TestCase):
+    def test_cache_stamp_distinguishes_probe_compiler_backend_path_and_contents(self) -> None:
+        import tempfile
+        from unittest import mock
+        sys.path.insert(0, str(BRIDGECTL.parent))
+        import bridgectl
+        import probe_compiler
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "Probe.cs"
+            source.write_text("class Probe {}")
+            stamps = []
+            for name, contents in [(None, None), ("mono-a", b"v1"), ("mono-b", b"v1"), ("mono-b", b"v2")]:
+                compiler = None
+                if name:
+                    path = root / name
+                    path.write_bytes(contents)
+                    compiler = [str(path)]
+                with mock.patch.object(probe_compiler, "linux_compiler", return_value=compiler):
+                    stamps.append(bridgectl._probe_stamp(str(source)))
+            self.assertEqual(len(set(stamps)), 4)
+
+    def test_cached_probe_tracks_the_selected_runtime_and_shares_one_cold_build(self) -> None:
+        import concurrent.futures
+        import os
+        import tempfile
+        import threading
+        import time
+        from unittest import mock
+        sys.path.insert(0, str(BRIDGECTL.parent))
+        import bridgectl
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            refs = root / "refs"
+            refs.mkdir()
+            source = root / "Probe.cs"
+            source.write_text("class Probe {}")
+            cache = root / "cache" / "probe-dlls.json"
+            stamps = []
+
+            def compile_one(path, stamp):
+                stamps.append(stamp)
+                time.sleep(0.05)
+                dll = root / f"Probe_{stamp}.dll"
+                dll.write_bytes(b"built")
+                return str(dll)
+
+            barrier = threading.Barrier(3)
+
+            def worker(_):
+                barrier.wait(timeout=5)
+                return bridgectl.cached_probe(str(source))
+
+            with mock.patch.dict(os.environ, {"SIMSONLINE_GAME_ASSEMBLIES": str(refs)}), \
+                    mock.patch.object(bridgectl, "PROBE_CACHE", cache), \
+                    mock.patch.object(bridgectl, "compile_probe", side_effect=compile_one):
+                with concurrent.futures.ThreadPoolExecutor(3) as pool:
+                    paths = list(pool.map(worker, range(3)))
+                self.assertEqual(len(stamps), 1)
+                self.assertEqual(len(set(paths)), 1)
+                ref = refs / "simcore_02.dll"
+                ref.write_bytes(b"game runtime A")
+                a = bridgectl.cached_probe(str(source))
+                self.assertNotEqual(a, paths[0])
+                self.assertEqual(bridgectl.cached_probe(str(source)), a)
+                ref.write_bytes(b"game runtime B")
+                self.assertNotEqual(bridgectl.cached_probe(str(source)), a)
+                self.assertEqual(len(stamps), 3)
+
+    def test_game_reference_compile_accepts_game_api_and_rejects_desktop_only_api(self) -> None:
+        import os
+        import tempfile
+        from unittest import mock
+        sys.path.insert(0, str(BRIDGECTL.parent))
+        import check_mod_runtime
+        import probe_check
+        import probe_compiler
+
+        refs = Path(os.environ.get("SIMSONLINE_GAME_ASSEMBLIES") or REPO_ROOT / "refs" / "sims3")
+        if not all((refs / (name + ".dll")).is_file()
+                   for name in check_mod_runtime.RUNTIME + check_mod_runtime.ENGINE):
+            self.skipTest("full local Sims 3 reference set not provisioned")
+        if os.name == "nt":
+            if not (Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework/v2.0.50727/csc.exe").is_file():
+                self.skipTest(".NET 2 compiler not installed")
+        elif not probe_compiler.linux_compiler():
+            self.skipTest("direct Mono probe compiler not installed")
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.dict(os.environ, {"SIMSONLINE_GAME_ASSEMBLIES": str(refs)}):
+            src = Path(directory) / "RuntimeProbe.cs"
+            src.write_text('class Probe { public static string Run(){return Sims3.Gameplay.Actors.Sim.ActiveActor.FullName;} }')
+            self.assertTrue(probe_check.compile_source(src)[0])
+            src.write_text('class Probe { public static string Run(){return System.Convert.ToBase64String(new byte[0]);}'
+                           ' public static int Pid(){return System.Diagnostics.Process.GetCurrentProcess().Id;} }')
+            ok, errors, other = probe_check.compile_source(src)
+            self.assertFalse(ok)
+            messages = " ".join(error[2] for error in errors)
+            self.assertIn("ToBase64String", messages, other)
+            self.assertIn("Process", messages, other)
+
+
 class JournalTests(unittest.TestCase):
     """Each command a script sends is one JSON line in the journal, before it goes out."""
 

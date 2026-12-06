@@ -29,7 +29,16 @@ internal static class Program
         public Queue<string> Pages = new();
         public Dictionary<string, int> Calls = new();
         public Dictionary<string, int> LastNext = new();
-        public Queue<(string[] Args, string Report)> Recorded = new();
+        public List<(string[] Args, string Report)> Recorded = new();
+        private readonly object _recordedLock = new();
+        public bool HasUnusedRecorded()
+        {
+            lock (_recordedLock) return Recorded.Count != 0;
+        }
+        public void SetRecorded(IEnumerable<(string[] Args, string Report)> packets)
+        {
+            lock (_recordedLock) Recorded = packets.ToList();
+        }
         public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
         public Task LoadSaveAsync(string save, CancellationToken ct) => Task.CompletedTask;
         public Task LoadSaveViaMenuAsync(string save, CancellationToken ct) => Task.CompletedTask;
@@ -44,20 +53,47 @@ internal static class Program
         public Task ClearAutonomyGateAsync(ulong sim, CancellationToken ct) => Task.CompletedTask;
         public Task StopAsync(CancellationToken ct) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-        public Task<string?> SacsRecorderAsync(IReadOnlyList<string> args, CancellationToken ct)
+        private static bool MatchesPacket(IReadOnlyList<string> args, string[] scripted) =>
+            args.SequenceEqual(scripted)
+            || (args.Count > scripted.Length && scripted.Length >= 3 && args[0] == "snapshot-driver"
+                && args.Take(scripted.Length).SequenceEqual(scripted))
+            || (args.Count == scripted.Length + 1 && scripted.Length >= 3 && args[0] == "dump"
+                && args.Take(scripted.Length).SequenceEqual(scripted)
+                && args[scripted.Length].StartsWith("posture-entry=", StringComparison.Ordinal));
+        public async Task<string?> SacsRecorderAsync(IReadOnlyList<string> args, CancellationToken ct)
         {
-            if (Recorded.Count > 0)
+            if (args[0] == "snapshot-drivers") return null;
+            if (args[0] == "dump")
             {
-                var packet = Recorded.Dequeue();
-                if (!args.SequenceEqual(packet.Args)) throw new IOException("recorder request mismatch: " + string.Join(",", args));
-                return Task.FromResult<string?>(packet.Report);
+                bool waited = false;
+                for (int i = 0; i < 200; i++)
+                {
+                    bool pendingDriver;
+                    lock (_recordedLock)
+                        pendingDriver = Recorded.Any(p => p.Args.Length > 0 && p.Args[0] == "snapshot-driver");
+                    if (!pendingDriver) break;
+                    waited = true;
+                    await Task.Delay(1, ct);
+                }
+                if (waited) await Task.Delay(10, ct);
             }
-            if (args[0] == "snapshot") return Task.FromResult<string?>(Drivers);
+            lock (_recordedLock)
+            {
+                if (Recorded.Count > 0)
+                {
+                    int index = Recorded.FindIndex(p => MatchesPacket(args, p.Args));
+                    if (index < 0) throw new IOException("recorder request mismatch: " + string.Join(",", args));
+                    string report = Recorded[index].Report;
+                    Recorded.RemoveAt(index);
+                    return report;
+                }
+            }
+            if (args[0] == "snapshot") return Drivers;
             string page = Pages.Dequeue();
             Calls[args[1]] = Calls.GetValueOrDefault(args[1]) + 1;
             PresentationStream.ParseSnapshotDriver(page, out int next);
             LastNext[args[1]] = next;
-            return Task.FromResult<string?>(page);
+            return page;
         }
     }
 
@@ -286,7 +322,7 @@ internal static class Program
                     continue;
                 case "pump":
                 {
-                    host.Recorded = new(row.GetProperty("recorder").EnumerateArray().Select(p => (
+                    host.SetRecorded(row.GetProperty("recorder").EnumerateArray().Select(p => (
                         p.GetProperty("args").EnumerateArray().Select(v => v.GetString()!).ToArray(), Text(p, "report"))));
                     await session.PublishPresentationAsync(async (events, ct) => {
                         foreach (var evt in events) await listener.BroadcastEventAsync(evt, ct);
@@ -295,7 +331,7 @@ internal static class Program
                         foreach (var evt in events) await listener.SendEventToPlayerAsync(player, evt, ct);
                         return true;
                     });
-                    if (host.Recorded.Count != 0) throw new IOException("unused recorder inputs");
+                    if (host.HasUnusedRecorded()) throw new IOException("unused recorder inputs");
                     break;
                 }
                 case "event":
@@ -323,12 +359,21 @@ internal static class Program
                     host.Pages = new(row.GetProperty("pages").EnumerateArray().Select(p => Text(p, "report")));
                     host.Calls.Clear(); host.LastNext.Clear();
                     var method = typeof(AuthoritativeSession).GetMethod("PresentationHistoryAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-                    var history = await (Task<List<string>>)method.Invoke(session, new object?[] { new ulong[] { 55 }, Ct, null })!;
-                    int trimmed = host.Calls.Count(p => p.Value == PresentationStream.MaxDumpPages && host.LastNext[p.Key] >= 0);
-                    Emit(new { history_trimmed = trimmed });
-                    int player = Peers[Int(row, "connection")].Player;
-                    for (int offset = 0; offset < history.Count; offset += PresentationStream.MaxLinesPerEvent)
-                        await listener.SendEventToPlayerAsync(player, new ServerEvent.SimAnimation(history.Skip(offset).Take(PresentationStream.MaxLinesPerEvent).ToArray()), Ct);
+                    try
+                    {
+                        var historyTask = (Task)method.Invoke(session, new object?[] { new ulong[] { 55 }, Ct, null })!;
+                        await historyTask;
+                        var history = (List<string>)historyTask.GetType().GetProperty("Result")!.GetValue(historyTask)!;
+                        int trimmed = host.Calls.Count(p => p.Value == PresentationStream.MaxDumpPages && host.LastNext[p.Key] >= 0);
+                        Emit(new { history_trimmed = trimmed });
+                        int player = Peers[Int(row, "connection")].Player;
+                        for (int offset = 0; offset < history.Count; offset += PresentationStream.MaxLinesPerEvent)
+                            await listener.SendEventToPlayerAsync(player, new ServerEvent.SimAnimation(history.Skip(offset).Take(PresentationStream.MaxLinesPerEvent).ToArray()), Ct);
+                    }
+                    catch (InvalidDataException error) when (error.Message == "Driver history exceeded its page limit.")
+                    {
+                        Emit(new { history_trimmed = 0, history_failed = true });
+                    }
                     break;
                 }
                 case "snapshot":

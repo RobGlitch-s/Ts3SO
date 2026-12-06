@@ -294,7 +294,11 @@ def test(args: argparse.Namespace) -> int:
 def check(args: argparse.Namespace) -> int:
     lint_code = lint(args)
     test_code = test(args)
-    return lint_code or test_code
+    # A tool this branch adds that no page names fails the check; the standing backlog only prints.
+    print("\n== doc gaps")
+    gaps_code = subprocess.run([sys.executable, "scripts/doc_gaps.py", "--base", "origin/main", "--fail-new",
+                                "--limit", "5"], cwd=ROOT, check=False).returncode
+    return lint_code or test_code or gaps_code
 
 
 def main() -> int:
